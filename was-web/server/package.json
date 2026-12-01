@@ -18,21 +18,21 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@aws-sdk/client-s3": "^3.1156.0",
-    "@aws-sdk/s3-request-presigner": "^3.1156.0",
-    "@hono/node-server": "^2.1.6",
+    "@aws-sdk/client-s3": "^3.1176.0",
+    "@aws-sdk/s3-request-presigner": "^3.1176.0",
+    "@hono/node-server": "^2.1.11",
     "@wallandshadow/shared": "*",
     "bcrypt": "^6.0.0",
     "dayjs": "^1.8.36",
     "drizzle-orm": "^0.45.4",
-    "hono": "^4.13.5",
+    "hono": "^4.13.21",
     "hono-rate-limiter": "^0.5.3",
-    "jose": "^6.2.13",
+    "jose": "^6.2.18",
     "pg": "^8.13.0",
     "sharp": "^0.35.4",
     "unstorage": "^1.17.6",
     "uuid": "^14.0.3",
-    "ws": "^8.21.0"
+    "ws": "^8.23.0"
   },
   "devDependencies": {
     "@types/bcrypt": "^6.0.0",
@@ -42,6 +42,6 @@
     "tsup": "^9.0.0",
     "tsx": "^4.23.1",
     "typescript": "~6.0.3",
-    "vitest": "^5.0.5"
+    "vitest": "^5.1.1"
   }
 }
