@@ -55,7 +55,7 @@ jobs:
       # matter here.
       - name: Build the dev container image
         run: >-
-          npx --yes @devcontainers/cli@0.89.0 build
+          npx --yes @devcontainers/cli@0.91.0 build
           --workspace-folder .
           --config .devcontainer/devcontainer.json
           --image-name wallandshadow-devcontainer:ci

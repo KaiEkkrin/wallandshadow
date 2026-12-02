@@ -175,7 +175,7 @@ jobs:
             -p 9000:9000 \
             -e RUSTFS_ACCESS_KEY=wasdev \
             -e RUSTFS_SECRET_KEY=wasdevpass \
-            rustfs/rustfs:1.0.4
+            rustfs/rustfs:1.0.7
           for i in $(seq 1 30); do
             if curl -sf -o /dev/null http://127.0.0.1:9000/health; then
               echo "RustFS is ready"
@@ -188,10 +188,12 @@ jobs:
           docker logs rustfs
           exit 1
 
+      # /health answers before the S3 layer does, so the first PUT can get a
+      # 503. curl's --retry treats 503 as transient.
       - name: Create RustFS buckets
         run: |
           for bucket in wallandshadow wallandshadow-test; do
-            curl -fsS -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user wasdev:wasdevpass \
+            curl -fsS -o /dev/null --retry 30 --retry-delay 1 --aws-sigv4 "aws:amz:us-east-1:s3" --user wasdev:wasdevpass \
               -X PUT "http://127.0.0.1:9000/$bucket"
           done
 
@@ -358,7 +360,7 @@ jobs:
       - name: Install OpenTofu
         uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
         with:
-          tofu_version: "1.12"
+          tofu_version: "1.13"
           tofu_wrapper: false
 
       - name: Check formatting

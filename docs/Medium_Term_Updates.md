@@ -80,6 +80,16 @@ ranges would refuse. Each entry is temporary:
 
 All of these reach dev tooling only; none ships in the server image or the bundle.
 
+### Advisories we accept
+
+An advisory goes here when no override can fix it and the vulnerable code can't be
+reached. Its Dependabot alert is dismissed as "vulnerable code is not actually used",
+pointing back to this table.
+
+| Package | Advisory | Why it's safe | Revisit when |
+| --- | --- | --- | --- |
+| `tar` 7.x | [GHSA-25mm-r35j-6hgm](https://github.com/advisories/GHSA-25mm-r35j-6hgm): synchronous extraction hangs on a damaged archive | Reached only through license-checker → `@npmcli/arborist` → pacote and node-gyp. license-checker reads the installed tree and never extracts an archive. The fix is only in tar 8, a rewritten API that pacote and node-gyp can't call, so overriding it would break them. | pacote and node-gyp accept tar 8 |
+
 **Before overriding across a major**, check that the new version keeps the export shape
 callers expect. brace-expansion is the cautionary case: a major changed its export from a
 bare function to `{ expand }`, so forcing it would have broken its callers at runtime.
