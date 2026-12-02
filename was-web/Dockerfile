@@ -29,7 +29,7 @@
 # =============================================================================
 
 # ── Stage 1: Install all dependencies ─────────────────────────────────────────
-FROM node:24-slim AS deps
+FROM node:26-slim AS deps
 
 WORKDIR /app
 
@@ -74,7 +74,7 @@ WORKDIR /app/server
 RUN npm run build
 
 # ── Stage 4: Production image ─────────────────────────────────────────────────
-FROM node:24-slim AS production
+FROM node:26-slim AS production
 
 WORKDIR /app
 

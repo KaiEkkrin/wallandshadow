@@ -1,7 +1,7 @@
 # Wall & Shadow Dev Container
-# Node 24 LTS with development dependencies
+# Node 26 LTS with development dependencies
 
-FROM mcr.microsoft.com/devcontainers/typescript-node:24-trixie
+FROM mcr.microsoft.com/devcontainers/typescript-node:26-trixie
 
 # Install system dependencies and GitHub CLI
 RUN apt-get update && export DEBIAN_FRONTEND=noninteractive \
