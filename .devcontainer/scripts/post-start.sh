@@ -73,11 +73,13 @@ fi
 # applies to its buckets (ansible/templates/bucket_cors.json.j2) but allowing the
 # Vite dev origin. The client loads images with crossOrigin="anonymous", so
 # without this every image fails to load. Both calls are idempotent, so this is
-# safe on every start. curl signs the requests itself.
+# safe on every start. curl signs the requests itself. /health answers before
+# the S3 layer does, so the first PUT can get a 503: --retry treats that as
+# transient.
 CORS_XML='<CORSConfiguration><CORSRule><AllowedOrigin>http://localhost:5000</AllowedOrigin><AllowedMethod>GET</AllowedMethod><AllowedMethod>HEAD</AllowedMethod><AllowedHeader>*</AllowedHeader><ExposeHeader>ETag</ExposeHeader><ExposeHeader>Content-Length</ExposeHeader><ExposeHeader>Content-Type</ExposeHeader><MaxAgeSeconds>3600</MaxAgeSeconds></CORSRule></CORSConfiguration>'
 CORS_MD5=$(printf '%s' "$CORS_XML" | openssl dgst -md5 -binary | base64)
 s3_put() {
-    curl -fsS -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user wasdev:wasdevpass -X PUT "$@"
+    curl -fsS -o /dev/null --retry 30 --retry-delay 1 --aws-sigv4 "aws:amz:us-east-1:s3" --user wasdev:wasdevpass -X PUT "$@"
 }
 for bucket in wallandshadow wallandshadow-test; do
     if ! s3_put "http://localhost:9000/$bucket"; then
