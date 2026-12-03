@@ -3,7 +3,7 @@ import { defineConfig } from 'tsup';
 export default defineConfig({
   entry: ['src/index.ts', 'src/db/migrate.ts'],
   format: ['esm'],
-  target: 'node24',
+  target: 'node26',
   sourcemap: true,
   clean: true,
   outDir: 'dist',
