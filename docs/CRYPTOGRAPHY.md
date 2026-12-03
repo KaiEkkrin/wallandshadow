@@ -208,10 +208,19 @@ webkey ListWebKeys '{}' | jq '.webKeys[] | {id, state, creationDate, ecdsa, rsa}
    Expect `{"changeDate": "…"}`, and the list to show the P-384 key as
    `STATE_ACTIVE` and the RSA key as `STATE_INACTIVE`.
 4. **Check sign-in** on test and production: sign out and in again, then use
-   the app. In the browser's dev tools, the `Authorization` header's token
-   should have `"alg":"ES384"` in its header (the first, base64url-encoded,
-   part). If sign-in fails, activate the RSA key again the same way and look
-   at the server logs.
+   the app. Copy the token from an API request's `Authorization: Bearer …`
+   header in the browser's network panel. It is a JWT (`eyJ…`, three
+   base64url parts joined by dots), and the first part is its header. Decode
+   that in the same tab's console, not on a website, because the token is a
+   live credential:
+
+   ```js
+   t = 'eyJ…'   // the token, without "Bearer "
+   JSON.parse(atob(t.split('.')[0].replace(/-/g, '+').replace(/_/g, '/')))
+   ```
+
+   Expect `"alg": "ES384"` and the P-384 key's ID as `kid`. If sign-in fails,
+   activate the RSA key again the same way and look at the server logs.
 5. **Wait out the old tokens**: at least the access token lifetime in
    Zitadel's OIDC token settings (12 hours by default). Deleting a key
    invalidates every token it signed, so deleting early signs everyone out.
