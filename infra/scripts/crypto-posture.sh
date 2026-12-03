@@ -58,12 +58,23 @@ strong_key() {  # bits type
 }
 
 # ── TLS ──────────────────────────────────────────────────────────────────────
+# OpenSSL before 3.5 has no ML-KEM and rejects the group outright, which
+# would read as the server failing the check.
+if ! openssl list -kem-algorithms 2>/dev/null | grep -qi 'mlkem768'; then
+  fail "TLS: this OpenSSL ($(openssl version)) can't offer X25519MLKEM768; the TLS key exchange checks need 3.5 or later"
+  tls_pq_supported=false
+else
+  tls_pq_supported=true
+fi
+
 for host in "$DOMAIN" "test.$DOMAIN"; do
-  if echo | timeout 15 openssl s_client -connect "$host:443" -servername "$host" \
-      -groups X25519MLKEM768 >/dev/null 2>&1; then
-    pass "TLS $host: X25519MLKEM768 key exchange"
-  else
-    fail "TLS $host: no handshake with X25519MLKEM768 alone"
+  if $tls_pq_supported; then
+    if echo | timeout 15 openssl s_client -connect "$host:443" -servername "$host" \
+        -groups X25519MLKEM768 >/dev/null 2>&1; then
+      pass "TLS $host: X25519MLKEM768 key exchange"
+    else
+      fail "TLS $host: no handshake with X25519MLKEM768 alone"
+    fi
   fi
 
   read -r bits type < <(echo | timeout 15 openssl s_client -connect "$host:443" \

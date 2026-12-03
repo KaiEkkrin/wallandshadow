@@ -158,27 +158,65 @@ active one. Our server looks keys up by `kid` and refetches the JWKS when it
 meets a new one, so it needs no restart. The SPA (oidc-client-ts) doesn't
 check token signatures itself, so it needs no change either.
 
-1. **Create the key.** In the Zitadel console, create a web key: ECDSA,
-   P-384. Don't activate it yet. The posture check lists it as a P-384 OIDC
-   key once it's published.
+Zitadel's console can create web keys but not activate or delete them, so
+those two steps go through its Web Key API. The API needs a token with
+the `iam.web_key.*` permissions, which only the **Instance Owner**
+(`IAM_OWNER`) administrator role has:
+
+- Create a service account (Users → Service Accounts) and give it a
+  personal access token with a short expiry.
+- On the **Instance**, open **Administrators** (in the details on the
+  right; older consoles call them Managers) and add the service account
+  with `IAM_OWNER`. This is not a project role assignment, which needs
+  project roles of your own.
+- Remove it from Administrators, or delete it, when the rollover is done:
+  the token can administer the whole instance.
+
+```bash
+ISSUER=https://<instance>.zitadel.cloud   # OIDC_ISSUER
+TOKEN=<the personal access token>
+curl -sS "$ISSUER/v2/web_keys" -H "Authorization: Bearer $TOKEN" \
+  | jq '.webKeys[] | {id, state, creationDate, ecdsa, rsa}'
+```
+
+1. **Create the key.** In the Zitadel console (Instance → OIDC keys),
+   create a web key: ECDSA, P-384. The list above shows it as not active,
+   and the posture check lists it as a P-384 OIDC key once it's published.
 2. **Deploy a server that accepts ES384.** `OIDC_ALGORITHMS` in
-   `was-web/server/src/auth/oidc.ts` lists `ES384` and `RS256`. Check that
-   both test and production are running a build with it (it ships with the
-   change that added this document).
-3. **Activate the new key** in Zitadel. New tokens are signed ES384; tokens
-   already issued stay RS256 and remain valid until they expire.
+   `was-web/server/src/auth/oidc.ts` lists `ES384` and `RS256`. Before this
+   change the server accepted any algorithm, so this only matters once the
+   change is deployed.
+3. **Activate the new key**, at least 5 minutes after creating it, so caches
+   have its public key. This also deactivates the RSA key. New tokens are
+   signed ES384; tokens already issued stay RS256 and remain valid until they
+   expire.
+
+   ```bash
+   curl -sS -X POST "$ISSUER/v2/web_keys/<P-384 key id>/_activate" \
+     -H "Authorization: Bearer $TOKEN" -H 'Accept: application/json'
+   ```
+
+   Expect `{"changeDate": "…"}`, and the list to show the P-384 key as
+   `STATE_ACTIVE`.
 4. **Check sign-in** on test and production: sign out and in again, then use
    the app. In the browser's dev tools, the `Authorization` header's token
    should have `"alg":"ES384"` in its header (the first, base64url-encoded,
-   part). If sign-in fails, re-activate the old key and look at the server
-   logs.
+   part). If sign-in fails, activate the RSA key again the same way and look
+   at the server logs.
 5. **Wait out the old tokens**: at least the access token lifetime in
-   Zitadel's OIDC token settings (12 hours by default). Renewed tokens come
-   from the active key.
-6. **Delete the RSA keys** in Zitadel.
+   Zitadel's OIDC token settings (12 hours by default). Deleting a key
+   invalidates every token it signed, so deleting early signs everyone out.
+6. **Delete the RSA keys** (both: Zitadel created two when web keys were
+   first enabled). Only inactive keys can be deleted.
+
+   ```bash
+   curl -sS -X DELETE "$ISSUER/v2/web_keys/<RSA key id>" \
+     -H "Authorization: Bearer $TOKEN" -H 'Accept: application/json'
+   ```
+
 7. **Remove `RS256`** from `OIDC_ALGORITHMS` and deploy, so a token signed with
    RSA-2048 is refused even if such a key reappears. The posture check's OIDC
-   lines now all pass.
+   lines now all pass. Then remove the service account's `IAM_OWNER`.
 
 ## Rotating SSH client keys
 

@@ -15,8 +15,10 @@ KexAlgorithms {{ ssh_offered_kex | join(',') }}
 HostKey {{ key }}
 {% endfor %}
 HostKeyAlgorithms {{ ssh_host_key_algorithms | join(',') }}
-RequiredRSASize {{ ssh_min_rsa_bits }}
 {% if ssh_restrict_client_keys %}
 
+# Client keys. RequiredRSASize applies to client keys too, so it waits for
+# the same switch, behind the playbook's check of authorized_keys.
 PubkeyAcceptedAlgorithms {{ ssh_client_key_algorithms | join(',') }}
+RequiredRSASize {{ ssh_min_rsa_bits }}
 {% endif %}

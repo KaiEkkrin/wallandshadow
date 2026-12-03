@@ -39,10 +39,11 @@ jobs:
 
       - name: Check TLS, OIDC signing keys and SSH
         run: |
-          # Steps run under bash -eo pipefail: record the failure rather than
-          # stop on it, so the summary is written either way.
-          status=0
-          infra/scripts/crypto-posture.sh | tee "$RUNNER_TEMP/posture.txt" || status=$?
+          # Without an explicit `shell: bash`, steps run under `bash -e`
+          # without pipefail, so a pipeline's status is tee's. Take the
+          # script's own status, and write the summary either way.
+          infra/scripts/crypto-posture.sh | tee "$RUNNER_TEMP/posture.txt"
+          status=${PIPESTATUS[0]}
           {
             echo '### Cryptographic posture'
             echo

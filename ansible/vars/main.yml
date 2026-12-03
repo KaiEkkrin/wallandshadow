@@ -52,9 +52,9 @@ ssh_host_key_algorithms:
   - rsa-sha2-512
   - rsa-sha2-256
 
-# Client keys accepted for login, and the smallest RSA key allowed (for host
-# keys too). Only enforced once ssh_restrict_client_keys is true: switch it
-# on after rotating every key in root's authorized_keys to P-384 or RSA-3072+
+# Client keys accepted for login, and the smallest RSA client key. Neither
+# is enforced until ssh_restrict_client_keys is true: switch it on after
+# rotating every key in root's authorized_keys to P-384 or RSA-3072+
 # (docs/CRYPTOGRAPHY.md). The playbook refuses to switch it on while a weaker
 # key is still authorized, so it can't lock anyone out.
 ssh_restrict_client_keys: false
