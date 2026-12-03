@@ -25,7 +25,7 @@ function peekPayload(token: string): Record<string, unknown> | undefined {
 
 /**
  * Resolve a Bearer token to a user ID.
- * Auto-detects whether the token is a local HS256 JWT or an OIDC RS256 JWT
+ * Auto-detects whether the token is a local HS256 JWT or an OIDC JWT
  * by peeking at the `iss` claim.
  *
  * For OIDC tokens, creates the user on first login (upsert by provider_sub).

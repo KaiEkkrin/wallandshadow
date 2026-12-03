@@ -8,6 +8,12 @@
 {
     email admin@wallandshadow.com
 
+    # Certificate keys are ECDSA P-384, not Caddy's default P-256, so the
+    # whole chain up to the Let's Encrypt root is P-384 (CNSA 1.0). Caddy
+    # keeps serving a certificate it already holds until renewal; see
+    # docs/CRYPTOGRAPHY.md for forcing a re-issue.
+    key_type p384
+
     # Certificates and the ACME account live on the persistent volume, so a
     # rebuilt or rescaled server keeps them (docs/SERVER_OPERATIONS.md).
     storage file_system {

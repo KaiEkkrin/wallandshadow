@@ -13,8 +13,17 @@ export interface OidcVerifier {
 }
 
 /**
+ * Signature algorithms accepted on OIDC tokens, whatever else the issuer's
+ * JWKS publishes. ES384 (ECDSA P-384) is the target. RS256 stays only until
+ * Zitadel's signing key has rolled over to P-384: remove it then
+ * (docs/CRYPTOGRAPHY.md).
+ */
+export const OIDC_ALGORITHMS = ['ES384', 'RS256'];
+
+/**
  * Create an OIDC token verifier for the given issuer.
- * Uses the issuer's JWKS endpoint to validate RS256 tokens.
+ * Uses the issuer's JWKS endpoint to validate tokens signed with one of
+ * OIDC_ALGORITHMS.
  *
  * Accepts an optional jwks parameter for testing (inject a local key set
  * instead of fetching from a remote URL).
@@ -25,7 +34,7 @@ export function createOidcVerifier(issuer: string, audience: string, jwks?: JWTV
   return {
     issuer,
     async verify(token: string): Promise<OidcClaims> {
-      const { payload } = await jwtVerify(token, keySet, { issuer, audience });
+      const { payload } = await jwtVerify(token, keySet, { issuer, audience, algorithms: OIDC_ALGORITHMS });
       if (!payload.sub) {
         throw new Error('OIDC token missing sub claim');
       }

@@ -30,6 +30,8 @@
 #   STATS_BASIC_AUTH_PASSWORD — Password for HTTP basic auth on /stats (goaccess)
 #   ADMIN_USER_ID             — (optional) OIDC subject of the user to auto-promote
 #                                to admin tier on the production server
+#   BACKUP_PASSPHRASE         — passphrase the nightly database backups are
+#                                encrypted with; keep a copy off GitHub too
 #
 # First-time setup: see docs/INFRASTRUCTURE_BOOTSTRAP.md.
 # =============================================================================
@@ -191,13 +193,16 @@ jobs:
           VPS_IP: ${{ needs.opentofu.outputs.vps_ip }}
         run: |
           mkdir -p ~/.ssh
-          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_ed25519
-          chmod 600 ~/.ssh/id_ed25519
+          # Any key type: ssh reads the type from the key itself. The VPS's
+          # sshd decides which types it accepts (ansible/vars/main.yml).
+          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf 'IdentityFile ~/.ssh/deploy_key\nIdentitiesOnly yes\n' > ~/.ssh/config
           # A freshly created or rebuilt server takes a minute or two to start
           # sshd, so wait for it rather than failing the run.
           KNOWN_HOST=""
           for _ in $(seq 1 36); do
-            KNOWN_HOST=$(ssh-keyscan -t rsa,ecdsa,ed25519 "$VPS_IP" 2>/dev/null || true)
+            KNOWN_HOST=$(ssh-keyscan "$VPS_IP" 2>/dev/null || true)
             [ -n "$KNOWN_HOST" ] && break
             sleep 5
           done
@@ -207,12 +212,6 @@ jobs:
           fi
           printf '%s\n' "$KNOWN_HOST" > ~/.ssh/known_hosts
           chmod 644 ~/.ssh/known_hosts
-          # Expose to later steps via a multi-line $GITHUB_ENV entry.
-          {
-            echo "VPS_KNOWN_HOST<<KNOWN_HOST_EOF"
-            printf '%s\n' "$KNOWN_HOST"
-            echo "KNOWN_HOST_EOF"
-          } >> "$GITHUB_ENV"
 
       - name: Run Ansible playbook
         working-directory: ansible
@@ -228,10 +227,21 @@ jobs:
             -e 'oidc_prod_client_id=${{ secrets.OIDC_PROD_CLIENT_ID }}' \
             -e 'stats_basic_auth_user=${{ secrets.STATS_BASIC_AUTH_USER }}' \
             -e 'stats_basic_auth_password=${{ secrets.STATS_BASIC_AUTH_PASSWORD }}' \
-            -e 'admin_user_id=${{ secrets.ADMIN_USER_ID }}'
+            -e 'admin_user_id=${{ secrets.ADMIN_USER_ID }}' \
+            -e 'backup_passphrase=${{ secrets.BACKUP_PASSPHRASE }}'
 
+      # Scanned again after the playbook, because the playbook decides which
+      # host keys sshd offers (ansible/vars/main.yml): the keys scanned before
+      # it ran can include ones sshd no longer offers.
       - name: Display VPS_KNOWN_HOST secret value
+        env:
+          VPS_IP: ${{ needs.opentofu.outputs.vps_ip }}
         run: |
+          VPS_KNOWN_HOST=$(ssh-keyscan "$VPS_IP" 2>/dev/null)
+          if [ -z "$VPS_KNOWN_HOST" ]; then
+            echo "::error::ssh-keyscan returned no host keys for $VPS_IP after the playbook ran"
+            exit 1
+          fi
           echo "╔══════════════════════════════════════════════════════════════════╗"
           echo "║  Set this GitHub Secret in the 'hetzner' environment:             "
           echo "║                                                                   "

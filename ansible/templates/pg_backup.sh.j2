@@ -5,9 +5,15 @@
 # Managed by Ansible. Do not edit directly on the VPS.
 # Source: ansible/templates/pg_backup.sh.j2
 #
-# Dumps the production database and uploads to S3-compatible object storage.
-# Run nightly via cron. Keeps date-stamped backups (lifecycle/cleanup is
-# configured on the bucket side).
+# Dumps the production database, encrypts it and uploads it to S3-compatible
+# object storage. Run nightly via cron. Keeps date-stamped backups
+# (lifecycle/cleanup is configured on the bucket side).
+#
+# Encryption is symmetric (gpg, AES-256) with BACKUP_PASSPHRASE from the
+# secrets file, so a dump captured in transit or read from the bucket stays
+# unreadable even if the TLS key exchange to the bucket is broken later.
+# Decrypting needs only gpg and the passphrase: see ansible/verify_backup.sh
+# and docs/SERVER_OPERATIONS.md.
 # =============================================================================
 
 set -euo pipefail
@@ -18,17 +24,29 @@ S3_SECRET_KEY=$(grep ^S3_SECRET_KEY {{ secrets_file }} | cut -d= -f2-)
 export AWS_ACCESS_KEY_ID="$S3_ACCESS_KEY"
 export AWS_SECRET_ACCESS_KEY="$S3_SECRET_KEY"
 
-BACKUP_FILE="/tmp/wallandshadow-$(date +%Y%m%d-%H%M%S).sql.gz"
+BACKUP_PASSPHRASE=$(grep ^BACKUP_PASSPHRASE= {{ secrets_file }} | cut -d= -f2-)
+if [ -z "$BACKUP_PASSPHRASE" ]; then
+  echo "BACKUP_PASSPHRASE is missing from {{ secrets_file }}; refusing to upload an unencrypted backup" >&2
+  exit 1
+fi
 
-# Dump production database (uses peer auth via local socket as postgres user)
-sudo -u postgres pg_dump {{ pg_db_prod }} | gzip > "$BACKUP_FILE"
+BACKUP_FILE="/tmp/wallandshadow-$(date +%Y%m%d-%H%M%S).sql.gz.gpg"
+trap 'rm -f "$BACKUP_FILE"' EXIT
 
-# Upload to S3
+# The passphrase goes in on file descriptor 3, never on a command line.
+# --compress-algo none: the dump is already gzipped.
+sudo -u postgres pg_dump {{ pg_db_prod }} | gzip |
+  gpg --batch --yes --no-symkey-cache --pinentry-mode loopback \
+    --passphrase-fd 3 --symmetric --cipher-algo AES256 --compress-algo none \
+    --output "$BACKUP_FILE" 3<<<"$BACKUP_PASSPHRASE"
+
+# Prove the file decrypts with the passphrase and holds a whole gzip stream
+# before it replaces anything as the latest backup.
+gpg --batch --quiet --no-symkey-cache --pinentry-mode loopback \
+  --passphrase-fd 3 --decrypt "$BACKUP_FILE" 3<<<"$BACKUP_PASSPHRASE" | gzip -t
+
 aws s3 cp "$BACKUP_FILE" \
   "s3://{{ s3_bucket_backups }}/db/$(basename "$BACKUP_FILE")" \
   --endpoint-url "{{ s3_endpoint }}"
-
-# Clean up local file
-rm -f "$BACKUP_FILE"
 
 echo "Backup complete: $(basename "$BACKUP_FILE")"
