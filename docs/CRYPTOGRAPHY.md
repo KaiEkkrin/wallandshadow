@@ -172,11 +172,21 @@ the `iam.web_key.*` permissions, which only the **Instance Owner**
 - Remove it from Administrators, or delete it, when the rollover is done:
   the token can administer the whole instance.
 
+The calls below use the API's Connect form (`POST` to
+`/zitadel.webkey.v2.WebKeyService/<Method>`). Zitadel's docs also show REST
+paths (`/v2/web_keys/…`), but our Zitadel Cloud instance didn't answer those.
+`ISSUER` must be exactly `OIDC_ISSUER`, including `https://`: without the
+scheme curl speaks plain HTTP, and the token goes out unencrypted.
+
 ```bash
-ISSUER=https://<instance>.zitadel.cloud   # OIDC_ISSUER
+ISSUER=https://<instance>.zitadel.cloud   # exactly OIDC_ISSUER
 TOKEN=<the personal access token>
-curl -sS "$ISSUER/v2/web_keys" -H "Authorization: Bearer $TOKEN" \
-  | jq '.webKeys[] | {id, state, creationDate, ecdsa, rsa}'
+webkey() {  # webkey <Method> <JSON body>
+  curl -sS -X POST "$ISSUER/zitadel.webkey.v2.WebKeyService/$1" \
+    -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+    -H 'Connect-Protocol-Version: 1' -d "$2"; echo
+}
+webkey ListWebKeys '{}' | jq '.webKeys[] | {id, state, creationDate, ecdsa, rsa}'
 ```
 
 1. **Create the key.** In the Zitadel console (Instance → OIDC keys),
@@ -192,12 +202,11 @@ curl -sS "$ISSUER/v2/web_keys" -H "Authorization: Bearer $TOKEN" \
    expire.
 
    ```bash
-   curl -sS -X POST "$ISSUER/v2/web_keys/<P-384 key id>/_activate" \
-     -H "Authorization: Bearer $TOKEN" -H 'Accept: application/json'
+   webkey ActivateWebKey '{"id":"<P-384 key id>"}'
    ```
 
    Expect `{"changeDate": "…"}`, and the list to show the P-384 key as
-   `STATE_ACTIVE`.
+   `STATE_ACTIVE` and the RSA key as `STATE_INACTIVE`.
 4. **Check sign-in** on test and production: sign out and in again, then use
    the app. In the browser's dev tools, the `Authorization` header's token
    should have `"alg":"ES384"` in its header (the first, base64url-encoded,
@@ -210,8 +219,7 @@ curl -sS "$ISSUER/v2/web_keys" -H "Authorization: Bearer $TOKEN" \
    first enabled). Only inactive keys can be deleted.
 
    ```bash
-   curl -sS -X DELETE "$ISSUER/v2/web_keys/<RSA key id>" \
-     -H "Authorization: Bearer $TOKEN" -H 'Accept: application/json'
+   webkey DeleteWebKey '{"id":"<RSA key id>"}'
    ```
 
 7. **Remove `RS256`** from `OIDC_ALGORITHMS` and deploy, so a token signed with
