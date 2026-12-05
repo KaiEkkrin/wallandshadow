@@ -24,6 +24,7 @@ contents), or off the server entirely.
 | Env files, systemd units, Caddyfile, cron, firewall | root disk, rendered by Ansible | re-rendered by the provision workflow |
 | Image tags (`/etc/wallandshadow/<env>.image`) | root disk | re-seeded to `latest-test` / `latest-prod`, which each deploy moves to what it deployed |
 | SSH host keys | root disk | **new** — update the `VPS_KNOWN_HOST` secret |
+| Root's `authorized_keys` | root disk, written by Ansible from `SSH_PRIVATE_KEY` and `OPERATOR_SSH_KEYS` | Hetzner installs the same keys when it creates the server; Ansible rewrites the file |
 | Logs and traffic stats history | root disk | lost |
 
 The volume has `prevent_destroy`, and systemd won't start PostgreSQL or Caddy
@@ -337,9 +338,10 @@ Reindex any database whose two versions differ, then record the new version:
 
 4. Run the workflow again with **replace_server** and **apply** on. OpenTofu
    destroys the old server and creates a new one with the same addresses and
-   the volume attached. Ansible then mounts the volume, reuses the secrets on
-   it, points PostgreSQL at the real data (checked before any database
-   change) and gives Caddy its stored certificates.
+   the volume attached. Your machines' keys (`OPERATOR_SSH_KEYS`) work from
+   the new server's first boot. Ansible then mounts the volume, reuses the
+   secrets on it, points PostgreSQL at the real data (checked before any
+   database change) and gives Caddy its stored certificates.
 
    If the Ansible job fails (for example on an apt lock while the new server
    is still finishing its first boot), re-run with **apply** on and
@@ -434,20 +436,30 @@ reindexing one kind of index. The
 
 ## Rotating the deploy SSH key
 
-Hetzner only installs SSH keys when it creates a server, and OpenTofu ignores
-key changes on the existing one, so:
+Provisioning writes root's `authorized_keys` from the deploy key and
+`OPERATOR_SSH_KEYS` (see
+[CRYPTOGRAPHY.md](CRYPTOGRAPHY.md#rotating-ssh-client-keys)), and the
+provision run itself logs in with the deploy key. So the server has to accept
+the new key before the run that switches to it:
 
 1. Generate a new key:
    `ssh-keygen -t ecdsa -b 384 -C wallandshadow-deploy -f ~/.ssh/wallandshadow_deploy_new`
    (ECDSA P-384: see [CRYPTOGRAPHY.md](CRYPTOGRAPHY.md#rotating-ssh-client-keys))
-2. **(on the server)** Append the new public key to `/root/.ssh/authorized_keys`.
+2. **(on the server)** Append the new public key, so the next run can log in
+   with it. Don't put it in `OPERATOR_SSH_KEYS`: Hetzner refuses to hold the
+   same key twice.
+
+   ```bash
+   echo '<the line from wallandshadow_deploy_new.pub>' >> /root/.ssh/authorized_keys
+   ```
+
 3. Put the new private key in the `SSH_PRIVATE_KEY` secret.
 4. Plan (apply off). Expect only `hcloud_ssh_key.deploy` to be replaced. The
    guard step fails on that, as designed.
-5. Apply with **apply** and **allow_replace** on.
-6. Check that a deploy still works (for example, re-run the latest test deploy),
-   then **(on the server)** remove the old key from
-   `/root/.ssh/authorized_keys`.
+5. Apply with **apply** and **allow_replace** on. Ansible rewrites
+   `authorized_keys` with the new deploy key and `OPERATOR_SSH_KEYS`, which
+   removes the old deploy key.
+6. Check that a deploy still works: re-run the latest test deploy.
 
 To rotate the database password and JWT secret instead, use
 `ansible/rotate_secrets.sh` on the server; it edits the secrets file on the

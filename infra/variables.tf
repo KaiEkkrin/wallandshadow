@@ -30,3 +30,13 @@ variable "ssh_public_key" {
   description = "SSH public key content (derived from private key in CI)"
   type        = string
 }
+
+variable "operator_ssh_keys" {
+  description = "Public keys of the operators' own machines, one per entry (the OPERATOR_SSH_KEYS variable in CI). Installed on the server when it is created; Ansible keeps root's authorized_keys in step afterwards"
+  type        = list(string)
+
+  validation {
+    condition     = length(var.operator_ssh_keys) > 0
+    error_message = "operator_ssh_keys must hold at least one key, or a rebuilt server would let only CI log in."
+  }
+}

@@ -7,13 +7,31 @@ resource "hcloud_ssh_key" "deploy" {
   public_key = var.ssh_public_key
 }
 
+# The operators' own machines, so a newly created server lets them in from
+# its first boot, before Ansible has run (and if it fails). Keyed by the key
+# itself, not its comment, so editing a comment doesn't replace the record.
+# Hetzner refuses a key it already holds, so a key uploaded by hand in the
+# Console must be deleted there first.
+resource "hcloud_ssh_key" "operator" {
+  for_each = {
+    for key in var.operator_ssh_keys :
+    substr(sha256(split(" ", trimspace(key))[1]), 0, 12) => trimspace(key)
+  }
+
+  name       = "wallandshadow-operator-${each.key}"
+  public_key = each.value
+}
+
 resource "hcloud_server" "main" {
   name        = "wallandshadow"
   server_type = var.server_type
   image       = var.server_image
   location    = var.location
 
-  ssh_keys = [hcloud_ssh_key.deploy.id]
+  ssh_keys = concat(
+    [hcloud_ssh_key.deploy.id],
+    [for key in hcloud_ssh_key.operator : key.id],
+  )
 
   firewall_ids = [hcloud_firewall.main.id]
 
@@ -37,8 +55,9 @@ resource "hcloud_server" "main" {
     # image: OS upgrades happen via apt, or by a deliberate rebuild after
     # changing server_image (docs/SERVER_OPERATIONS.md).
     # ssh_keys: Hetzner only sets SSH keys when it creates a server, so any
-    # change here would destroy and recreate it. Rotating the deploy key is a
-    # manual procedure instead (docs/SERVER_OPERATIONS.md).
+    # change here would destroy and recreate it. On the running server,
+    # Ansible keeps root's authorized_keys in step with the deploy key and
+    # OPERATOR_SSH_KEYS instead (docs/CRYPTOGRAPHY.md).
     # public_net: the provider never reads it back, and an in-place change
     # powers the server off and re-assigns its addresses — deleting the one
     # it holds when the old state didn't name it (as for the adopted IPv6).

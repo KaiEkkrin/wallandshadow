@@ -79,6 +79,18 @@ openssl rand -base64 32
 
 Provisioning refuses to run without it. See [CRYPTOGRAPHY.md](CRYPTOGRAPHY.md#verifying-a-backup) for checking that a backup restores.
 
+**10. Operator SSH keys**
+
+Root's `authorized_keys` on the VPS is written by provisioning: the deploy key, plus your own machines' public keys from the `OPERATOR_SSH_KEYS` variable. Generate a P-384 key on each machine you log in from:
+
+```bash
+ssh-keygen -t ecdsa -b 384 -f ~/.ssh/wallandshadow_ecdsa384
+```
+
+- Save the `.pub` files' lines, one per line, as a GitHub **Variable** (not a secret) in the `hetzner` environment: `OPERATOR_SSH_KEYS`
+
+Provisioning refuses to run without one. See [CRYPTOGRAPHY.md](CRYPTOGRAPHY.md#rotating-ssh-client-keys) for changing them.
+
 ## GitHub Secrets summary
 
 | Secret                      | Source                     | Used by                                      |
@@ -95,6 +107,8 @@ Provisioning refuses to run without it. See [CRYPTOGRAPHY.md](CRYPTOGRAPHY.md#ve
 | `STATS_BASIC_AUTH_PASSWORD` | You choose                 | Provision workflow (Caddy basic auth on /stats) |
 | `ADMIN_USER_ID`             | Zitadel user (optional)    | Provision workflow (Hono auto-promotes to admin) |
 | `BACKUP_PASSPHRASE`         | You generate once          | Provision workflow (encrypts the nightly database backups) |
+
+Plus one GitHub **Variable** in the `hetzner` environment: `OPERATOR_SSH_KEYS` (your machines' SSH public keys, used by the provision workflow).
 
 The application's `DATABASE_URL` and `JWT_SECRET` are **not** GitHub Secrets. Ansible generates the database password and JWT secret on the first provision, keeps them in a secrets file on the VPS's persistent volume, and renders them (with the S3 credentials) into the per-environment env files the application containers read.
 
