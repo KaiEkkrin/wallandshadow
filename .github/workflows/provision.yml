@@ -23,9 +23,6 @@
 #   SSH_PRIVATE_KEY           — SSH key for VPS access
 #   HCLOUD_S3_ACCESS_KEY      — Hetzner Object Storage access key (state backend + app)
 #   HCLOUD_S3_SECRET_KEY      — Hetzner Object Storage secret key (state backend + app)
-#   OIDC_ISSUER               — Zitadel OIDC issuer URL
-#   OIDC_TEST_CLIENT_ID       — Zitadel OIDC client ID (test environment)
-#   OIDC_PROD_CLIENT_ID       — Zitadel OIDC client ID (production environment)
 #   STATS_BASIC_AUTH_USER     — Username for HTTP basic auth on /stats (goaccess)
 #   STATS_BASIC_AUTH_PASSWORD — Password for HTTP basic auth on /stats (goaccess)
 #   ADMIN_USER_ID             — (optional) OIDC subject of the user to auto-promote
@@ -34,6 +31,9 @@
 #                                encrypted with; keep a copy off GitHub too
 #
 # Prerequisites (GitHub Variables, in the hetzner environment):
+#   OIDC_ISSUER               — Zitadel OIDC issuer URL
+#   OIDC_TEST_CLIENT_ID       — Zitadel OIDC client ID (test environment)
+#   OIDC_PROD_CLIENT_ID       — Zitadel OIDC client ID (production environment)
 #   OPERATOR_SSH_KEYS         — public keys of the operators' own machines, one
 #                                per line. With the deploy key, these are
 #                                exactly the keys that can log in as root.
@@ -80,6 +80,23 @@ jobs:
       volume_id: ${{ steps.output.outputs.volume_id }}
 
     steps:
+      # Variables, not secrets: none of these is secret. A variable that
+      # doesn't exist reads as an empty string instead of failing, so check.
+      - name: Require the deployment variables
+        env:
+          OIDC_ISSUER: ${{ vars.OIDC_ISSUER }}
+          OIDC_TEST_CLIENT_ID: ${{ vars.OIDC_TEST_CLIENT_ID }}
+          OIDC_PROD_CLIENT_ID: ${{ vars.OIDC_PROD_CLIENT_ID }}
+        run: |
+          missing=0
+          for name in OIDC_ISSUER OIDC_TEST_CLIENT_ID OIDC_PROD_CLIENT_ID; do
+            if [ -z "${!name}" ]; then
+              echo "::error::The $name variable (hetzner environment) is empty or missing."
+              missing=1
+            fi
+          done
+          exit "$missing"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install OpenTofu
@@ -254,9 +271,9 @@ jobs:
             -e 'volume_id=${{ needs.opentofu.outputs.volume_id }}' \
             -e 's3_access_key=${{ secrets.HCLOUD_S3_ACCESS_KEY }}' \
             -e 's3_secret_key=${{ secrets.HCLOUD_S3_SECRET_KEY }}' \
-            -e 'oidc_issuer=${{ secrets.OIDC_ISSUER }}' \
-            -e 'oidc_test_client_id=${{ secrets.OIDC_TEST_CLIENT_ID }}' \
-            -e 'oidc_prod_client_id=${{ secrets.OIDC_PROD_CLIENT_ID }}' \
+            -e 'oidc_issuer=${{ vars.OIDC_ISSUER }}' \
+            -e 'oidc_test_client_id=${{ vars.OIDC_TEST_CLIENT_ID }}' \
+            -e 'oidc_prod_client_id=${{ vars.OIDC_PROD_CLIENT_ID }}' \
             -e 'stats_basic_auth_user=${{ secrets.STATS_BASIC_AUTH_USER }}' \
             -e 'stats_basic_auth_password=${{ secrets.STATS_BASIC_AUTH_PASSWORD }}' \
             -e 'admin_user_id=${{ secrets.ADMIN_USER_ID }}' \
@@ -266,17 +283,25 @@ jobs:
       # Scanned again after the playbook, because the playbook decides which
       # host keys sshd offers (ansible/vars/main.yml): the keys scanned before
       # it ran can include ones sshd no longer offers.
-      - name: Display VPS_KNOWN_HOST secret value
+      - name: Display the VPS_KNOWN_HOST value
         env:
           VPS_IP: ${{ needs.opentofu.outputs.vps_ip }}
+          CURRENT_KNOWN_HOST: ${{ vars.VPS_KNOWN_HOST }}
         run: |
           VPS_KNOWN_HOST=$(ssh-keyscan "$VPS_IP" 2>/dev/null)
           if [ -z "$VPS_KNOWN_HOST" ]; then
             echo "::error::ssh-keyscan returned no host keys for $VPS_IP after the playbook ran"
             exit 1
           fi
+          # Compare the keys only: ssh-keyscan's order and comments vary.
+          keys() { grep -v '^#' | awk 'NF >= 3 { print $2, $3 }' | sort -u; }
+          if [ "$(keys <<<"$VPS_KNOWN_HOST")" = "$(keys <<<"$CURRENT_KNOWN_HOST")" ]; then
+            echo "The VPS_KNOWN_HOST variable already holds these host keys."
+          else
+            echo "::warning::The VPS_KNOWN_HOST variable doesn't match the server's host keys: update it from the block below, or deploys fail at SSH."
+          fi
           echo "╔══════════════════════════════════════════════════════════════════╗"
-          echo "║  Set this GitHub Secret in the 'hetzner' environment:             "
+          echo "║  Set this GitHub Variable in the 'hetzner' environment:           "
           echo "║                                                                   "
           echo "║    VPS_KNOWN_HOST                                                 "
           echo "║                                                                   "

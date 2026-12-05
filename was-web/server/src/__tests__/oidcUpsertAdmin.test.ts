@@ -23,10 +23,10 @@ let privateKey: CryptoKey;
 let app: ReturnType<typeof createApp>;
 
 beforeAll(async () => {
-  const kp = await generateKeyPair('RS256');
+  const kp = await generateKeyPair('ES384');
   privateKey = kp.privateKey;
   const pubJwk = await exportJWK(kp.publicKey);
-  pubJwk.alg = 'RS256';
+  pubJwk.alg = 'ES384';
   pubJwk.use = 'sig';
   pubJwk.kid = 'test-key-1';
   const jwks = createLocalJWKSet({ keys: [pubJwk] });
@@ -55,7 +55,7 @@ async function signOidcToken(claims: {
   name?: string;
 }): Promise<string> {
   return new SignJWT({ ...claims })
-    .setProtectedHeader({ alg: 'RS256', kid: 'test-key-1' })
+    .setProtectedHeader({ alg: 'ES384', kid: 'test-key-1' })
     .setIssuer(TEST_ISSUER)
     .setAudience(TEST_AUDIENCE)
     .setIssuedAt()

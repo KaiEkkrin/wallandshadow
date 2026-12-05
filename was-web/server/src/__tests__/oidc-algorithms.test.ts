@@ -2,9 +2,9 @@ import { describe, test, expect, beforeAll } from 'vitest';
 import { SignJWT, exportJWK, generateKeyPair, createLocalJWKSet, type JWK } from 'jose';
 import { createOidcVerifier, type OidcVerifier } from '../auth/oidc.js';
 
-// Which signature algorithms the OIDC verifier accepts. The issuer's JWKS
-// mid-rollover holds both the outgoing RS256 key and the incoming ES384 key
-// (docs/CRYPTOGRAPHY.md); this file stands in for it.
+// Which signature algorithms the OIDC verifier accepts: ES384 only, even when
+// the issuer's JWKS also publishes weaker keys (docs/CRYPTOGRAPHY.md). The
+// local JWKS here stands in for such an issuer.
 
 const ISSUER = 'https://test-oidc-algorithms.example.com';
 const AUDIENCE = 'test-client-id';
@@ -42,9 +42,8 @@ describe('OIDC signature algorithms', () => {
     expect(claims.sub).toBe('oidc-alg-ES384');
   });
 
-  test('accepts an RS256 token, for the rollover from RS256', async () => {
-    const claims = await verifier.verify(await signWith('RS256'));
-    expect(claims.sub).toBe('oidc-alg-RS256');
+  test('rejects an RS256 (RSA-2048) token even when the issuer publishes its key', async () => {
+    await expect(verifier.verify(await signWith('RS256'))).rejects.toThrow();
   });
 
   test('rejects an ES256 (P-256) token even when the issuer publishes its key', async () => {

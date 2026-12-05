@@ -14,11 +14,11 @@ export interface OidcVerifier {
 
 /**
  * Signature algorithms accepted on OIDC tokens, whatever else the issuer's
- * JWKS publishes. ES384 (ECDSA P-384) is the target. RS256 stays only until
- * Zitadel's signing key has rolled over to P-384: remove it then
- * (docs/CRYPTOGRAPHY.md).
+ * JWKS publishes: ECDSA P-384 only, so a token signed with a weaker key is
+ * refused even if the issuer publishes one again. Rolling the issuer over to
+ * a new algorithm means adding it here first (docs/CRYPTOGRAPHY.md).
  */
-export const OIDC_ALGORITHMS = ['ES384', 'RS256'];
+export const OIDC_ALGORITHMS = ['ES384'];
 
 /**
  * Create an OIDC token verifier for the given issuer.

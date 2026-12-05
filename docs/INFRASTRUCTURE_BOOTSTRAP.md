@@ -44,7 +44,7 @@ Edit `infra/main.tf` and `ansible/vars/main.yml` — replace `hel1.your-objectst
 **6. OIDC provider** (when ready for auth)
 
 - Set up Zitadel (see [Zitadel OIDC Setup](#zitadel-oidc-setup) above)
-- Save as GitHub Secrets: `OIDC_ISSUER`, `OIDC_CLIENT_ID`
+- Save as GitHub **Variables** in the `hetzner` environment (none of them is secret): `OIDC_ISSUER`, `OIDC_TEST_CLIENT_ID`, `OIDC_PROD_CLIENT_ID`
 - `OIDC_ISSUER` is consumed by both deploy workflows (runtime client config) and the provision workflow (rendered into the Caddy `Content-Security-Policy` header so the SPA can call the issuer's discovery / token endpoints). If you ever change the Zitadel instance, re-run the provision workflow as well as redeploying.
 
 **7. Stats dashboard credentials**
@@ -99,16 +99,21 @@ Provisioning refuses to run without one. See [CRYPTOGRAPHY.md](CRYPTOGRAPHY.md#r
 | `SSH_PRIVATE_KEY`           | You generate once          | Provision + deploy workflows                 |
 | `HCLOUD_S3_ACCESS_KEY`      | Hetzner Cloud Console      | Provision workflow (state backend + Ansible) |
 | `HCLOUD_S3_SECRET_KEY`      | Hetzner Cloud Console      | Provision workflow (state backend + Ansible) |
-| `VPS_IP`                    | First provision run output | Deploy workflows                             |
-| `VPS_KNOWN_HOST`            | Printed by the provision workflow | Deploy workflows (pinned SSH host keys)      |
-| `OIDC_ISSUER`               | Zitadel instance           | Provision + deploy workflows                 |
-| `OIDC_CLIENT_ID`            | Zitadel application        | Deploy workflows                             |
 | `STATS_BASIC_AUTH_USER`     | You choose                 | Provision workflow (Caddy basic auth on /stats) |
 | `STATS_BASIC_AUTH_PASSWORD` | You choose                 | Provision workflow (Caddy basic auth on /stats) |
 | `ADMIN_USER_ID`             | Zitadel user (optional)    | Provision workflow (Hono auto-promotes to admin) |
 | `BACKUP_PASSPHRASE`         | You generate once          | Provision workflow (encrypts the nightly database backups) |
 
-Plus one GitHub **Variable** in the `hetzner` environment: `OPERATOR_SSH_KEYS` (your machines' SSH public keys, used by the provision workflow).
+Public values are GitHub **Variables** in the `hetzner` environment, so you can read them back. A missing variable reads as empty, so the workflows check for them.
+
+| Variable                    | Source                     | Used by                                      |
+| --------------------------- | -------------------------- | -------------------------------------------- |
+| `VPS_IP`                    | First provision run output | Deploy workflows                             |
+| `VPS_KNOWN_HOST`            | Printed by the provision workflow | Deploy workflows (pinned SSH host keys) |
+| `OIDC_ISSUER`               | Zitadel instance           | Provision + deploy workflows                 |
+| `OIDC_TEST_CLIENT_ID`       | Zitadel application (test) | Provision + test deploy                      |
+| `OIDC_PROD_CLIENT_ID`       | Zitadel application (production) | Provision + production deploy          |
+| `OPERATOR_SSH_KEYS`         | Your machines' `.pub` files | Provision workflow (root's `authorized_keys`) |
 
 The application's `DATABASE_URL` and `JWT_SECRET` are **not** GitHub Secrets. Ansible generates the database password and JWT secret on the first provision, keeps them in a secrets file on the VPS's persistent volume, and renders them (with the S3 credentials) into the per-environment env files the application containers read.
 
@@ -117,7 +122,7 @@ The application's `DATABASE_URL` and `JWT_SECRET` are **not** GitHub Secrets. An
 1. Go to **Actions** > **Provision Infrastructure** > **Run workflow**. Leave **apply** unticked the first time: the run only shows the OpenTofu plan (in the run summary) and changes nothing.
 2. Read the plan, then run the workflow again with **apply** ticked. OpenTofu creates the VPS, volume, static IPv4 and IPv6 addresses, and firewall.
 3. Ansible configures PostgreSQL, Caddy, Docker and backups. PostgreSQL's data, the generated secrets and Caddy's certificates all live on the volume.
-4. On first run: copy the displayed `VPS_IP` to GitHub Secrets, and the displayed `VPS_KNOWN_HOST` block to a secret of that name in the `hetzner` environment.
+4. On first run: save the displayed `VPS_IP`, and the displayed `VPS_KNOWN_HOST` block, as variables of those names in the `hetzner` environment.
 5. Point your DNS records at the VPS addresses (see below — only needed once; both addresses are reserved).
 
 Every run is safe to repeat. OpenTofu and Ansible are idempotent, and the workflow refuses any plan that deletes or replaces a resource unless you tick **allow_replace**. Rescaling, rebuilding, key rotation and restores are in [SERVER_OPERATIONS.md](SERVER_OPERATIONS.md).
