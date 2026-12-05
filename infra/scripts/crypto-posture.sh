@@ -111,10 +111,12 @@ fi
 
 # ── SSH ──────────────────────────────────────────────────────────────────────
 # Log the server's KEXINIT proposal, then stop: BatchMode with no key means
-# authentication fails, which is fine — the proposal comes first.
+# authentication fails, which is fine — the proposal comes first. ssh ends
+# its debug lines with \r\n; the \r would end up in the last algorithm.
 kexinit=$(timeout 30 ssh -vv -o BatchMode=yes -o StrictHostKeyChecking=no \
   -o UserKnownHostsFile=/dev/null -o ConnectTimeout=15 \
-  "posture-check@$DOMAIN" true 2>&1 | sed -n '/peer server KEXINIT proposal/,/host key algorithms/p')
+  "posture-check@$DOMAIN" true 2>&1 | tr -d '\r' |
+  sed -n '/peer server KEXINIT proposal/,/host key algorithms/p')
 server_kex=$(sed -n 's/^debug2: KEX algorithms: //p' <<<"$kexinit")
 server_hostkey=$(sed -n 's/^debug2: host key algorithms: //p' <<<"$kexinit")
 # OpenSSH's protocol-extension markers ride in the key exchange list.
