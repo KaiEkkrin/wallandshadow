@@ -1,0 +1,24 @@
+# =============================================================================
+# sshd cryptographic policy — Wall & Shadow
+# =============================================================================
+# Managed by Ansible. Do not edit directly on the VPS.
+# Source: ansible/templates/sshd_crypto.conf.j2
+#
+# sshd takes the first value it reads for most options, and Ubuntu's
+# sshd_config includes sshd_config.d/*.conf at the top, so this file's low
+# number makes it win. The policy and its reasoning: docs/CRYPTOGRAPHY.md.
+# =============================================================================
+
+KexAlgorithms {{ ssh_offered_kex | join(',') }}
+
+{% for key in ssh_host_keys %}
+HostKey {{ key }}
+{% endfor %}
+HostKeyAlgorithms {{ ssh_host_key_algorithms | join(',') }}
+{% if ssh_restrict_client_keys %}
+
+# Client keys. RequiredRSASize applies to client keys too, so it waits for
+# the same switch, behind the playbook's check of authorized_keys.
+PubkeyAcceptedAlgorithms {{ ssh_client_key_algorithms | join(',') }}
+RequiredRSASize {{ ssh_min_rsa_bits }}
+{% endif %}

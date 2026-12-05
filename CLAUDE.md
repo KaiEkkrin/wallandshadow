@@ -251,5 +251,6 @@ Ban is permanent and irreversible from the UI: it soft-deletes the target's adve
 - @docs/ANALYTICS.md — future analytics options (Plausible / Umami / GoAccess)
 - @docs/INFRASTRUCTURE_BOOTSTRAP.md — first-time Hetzner VPS provisioning
 - @docs/SERVER_OPERATIONS.md — what persists on the VPS; rescaling, rebuilding, key rotation, restores
+- @docs/CRYPTOGRAPHY.md — cryptographic policy (post-quantum key exchange, P-384 / RSA-3072+ signatures), inventory, migration runbooks
 - @docs/Medium_Term_Updates.md — pending dependency updates
 - @.devcontainer/README.md — dev container setup

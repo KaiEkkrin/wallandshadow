@@ -28,6 +28,43 @@ domain_test: "test.wallandshadow.com"
 # Caddyfile against the caddy:<series> image.
 caddy_series: "2.11"
 
+# ── SSH ───────────────────────────────────────────────────────────────────────
+# Cryptographic policy for sshd; the reasoning is in docs/CRYPTOGRAPHY.md.
+#
+# Post-quantum hybrid key exchanges, most preferred first. The playbook offers
+# whichever of these the installed OpenSSH supports (`ssh -Q kex`) and refuses
+# to continue if that is none of them: Ubuntu 24.04's OpenSSH 9.6 has only
+# sntrup761x25519; ML-KEM arrives with OpenSSH 9.9. Clients need OpenSSH 9.0
+# or later.
+ssh_kex_algorithms:
+  - mlkem768x25519-sha256
+  - sntrup761x25519-sha512
+  - sntrup761x25519-sha512@openssh.com
+
+# Host keys the server offers: a P-384 key the playbook generates, and the
+# RSA-3072 key Ubuntu generates at install. The P-256 ECDSA and Ed25519 host
+# keys are no longer offered.
+ssh_host_keys:
+  - /etc/ssh/ssh_host_ecdsa384_key
+  - /etc/ssh/ssh_host_rsa_key
+ssh_host_key_algorithms:
+  - ecdsa-sha2-nistp384
+  - rsa-sha2-512
+  - rsa-sha2-256
+
+# Client keys accepted for login, and the smallest RSA client key. Neither
+# is enforced until ssh_restrict_client_keys is true: switch it on after
+# rotating every key in root's authorized_keys to P-384 or RSA-3072+
+# (docs/CRYPTOGRAPHY.md). The playbook refuses to switch it on while a weaker
+# key is still authorized, so it can't lock anyone out.
+ssh_restrict_client_keys: false
+ssh_client_key_algorithms:
+  - ecdsa-sha2-nistp384
+  - ecdsa-sha2-nistp521
+  - rsa-sha2-512
+  - rsa-sha2-256
+ssh_min_rsa_bits: 3072
+
 # ── Rendered configuration on the VPS ────────────────────────────────────────
 # Env files, image tags, CORS policies and the goaccess config. The playbook
 # re-renders all of it (the deploy workflows rewrite the image tags), so it

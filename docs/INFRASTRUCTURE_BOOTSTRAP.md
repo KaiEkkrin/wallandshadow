@@ -30,7 +30,7 @@ Hetzner only shows the S3 credentials UI after you've created your first bucket.
 **4. SSH key pair**
 
 ```bash
-ssh-keygen -t ed25519 -C "wallandshadow-deploy" -f ~/.ssh/wallandshadow_deploy
+ssh-keygen -t ecdsa -b 384 -C "wallandshadow-deploy" -f ~/.ssh/wallandshadow_deploy
 # Save the private key as GitHub Secret: SSH_PRIVATE_KEY
 # The public key is derived automatically by the provision workflow
 ```
@@ -67,6 +67,18 @@ detail page).
 To change later: update the secret and re-run the provision workflow,
 then restart the prod systemd unit so the new env-file is sourced.
 
+**9. Backup passphrase**
+
+The nightly database backups are encrypted (gpg, AES-256) before they leave the server. Generate a passphrase and keep it in your password manager: GitHub can't show a secret's value again, and without the passphrase the backups can't be restored.
+
+```bash
+openssl rand -base64 32
+```
+
+- Save as GitHub Secret: `BACKUP_PASSPHRASE`
+
+Provisioning refuses to run without it. See [CRYPTOGRAPHY.md](CRYPTOGRAPHY.md#verifying-a-backup) for checking that a backup restores.
+
 ## GitHub Secrets summary
 
 | Secret                      | Source                     | Used by                                      |
@@ -82,6 +94,7 @@ then restart the prod systemd unit so the new env-file is sourced.
 | `STATS_BASIC_AUTH_USER`     | You choose                 | Provision workflow (Caddy basic auth on /stats) |
 | `STATS_BASIC_AUTH_PASSWORD` | You choose                 | Provision workflow (Caddy basic auth on /stats) |
 | `ADMIN_USER_ID`             | Zitadel user (optional)    | Provision workflow (Hono auto-promotes to admin) |
+| `BACKUP_PASSPHRASE`         | You generate once          | Provision workflow (encrypts the nightly database backups) |
 
 The application's `DATABASE_URL` and `JWT_SECRET` are **not** GitHub Secrets. Ansible generates the database password and JWT secret on the first provision, keeps them in a secrets file on the VPS's persistent volume, and renders them (with the S3 credentials) into the per-environment env files the application containers read.
 

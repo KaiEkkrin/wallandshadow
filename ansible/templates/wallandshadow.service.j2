@@ -4,9 +4,11 @@
 # Managed by Ansible. Do not edit directly on the VPS.
 # Source: ansible/templates/wallandshadow.service.j2
 #
-# The image tag lives in /etc/wallandshadow/{{ env_name }}.image as a
-# KEY=VALUE line: `IMAGE=ghcr.io/kaiekkrin/wallandshadow:<sha>-{{ env_name }}`.
-# CI updates that file and runs `systemctl restart` to roll a new version.
+# The image lives in /etc/wallandshadow/{{ env_name }}.image as a KEY=VALUE
+# line: `IMAGE=ghcr.io/kaiekkrin/wallandshadow:<sha>-{{ env_name }}@sha256:<digest>`,
+# pinned by digest (docker pulls by the digest; the tag is for people). The
+# playbook seeds it with the `latest-{{ env_name }}` tag alone. CI updates that
+# file and runs `systemctl restart` to roll a new version.
 #
 # The container uses host networking so it can reach PostgreSQL at
 # localhost:5432 and be reached by Caddy at localhost:{{ app_port }}.
@@ -26,7 +28,7 @@ RestartSec=5s
 TimeoutStartSec=180
 TimeoutStopSec=30
 
-# IMAGE=ghcr.io/kaiekkrin/wallandshadow:<sha>-{{ env_name }}
+# IMAGE=ghcr.io/kaiekkrin/wallandshadow:<sha>-{{ env_name }}@sha256:<digest>
 EnvironmentFile=/etc/wallandshadow/{{ env_name }}.image
 
 ExecStartPre=-/usr/bin/docker rm -f wallandshadow-{{ env_name }}

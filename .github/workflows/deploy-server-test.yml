@@ -66,6 +66,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push Docker image
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: was-web/
@@ -84,8 +85,11 @@ jobs:
       - name: Setup SSH key
         run: |
           mkdir -p ~/.ssh
-          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_ed25519
-          chmod 600 ~/.ssh/id_ed25519
+          # Any key type: ssh reads the type from the key itself. The VPS's
+          # sshd decides which types it accepts (ansible/vars/main.yml).
+          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf 'IdentityFile ~/.ssh/deploy_key\nIdentitiesOnly yes\n' > ~/.ssh/config
           printf '%s\n' "${{ secrets.VPS_KNOWN_HOST }}" > ~/.ssh/known_hosts
           chmod 644 ~/.ssh/known_hosts
 
@@ -93,7 +97,10 @@ jobs:
         run: |
           ssh "root@${{ secrets.VPS_IP }}" bash -se <<EOF
           set -euo pipefail
-          printf 'IMAGE=%s\n' '${{ env.IMAGE }}' > /etc/wallandshadow/test.image
+          # Pinned by digest: the VPS runs exactly the image built above,
+          # whatever the registry or the connection to it serves. The tag is
+          # there for people reading the file; docker pulls by the digest.
+          printf 'IMAGE=%s\n' '${{ env.IMAGE }}@${{ steps.build.outputs.digest }}' > /etc/wallandshadow/test.image
           systemctl restart wallandshadow-test.service
           # Type=exec reports success as soon as docker run exec()'s; give the
           # container a few seconds to actually come up before re-checking.

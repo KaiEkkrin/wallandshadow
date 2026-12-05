@@ -438,7 +438,8 @@ Hetzner only installs SSH keys when it creates a server, and OpenTofu ignores
 key changes on the existing one, so:
 
 1. Generate a new key:
-   `ssh-keygen -t ed25519 -C wallandshadow-deploy -f ~/.ssh/wallandshadow_deploy_new`
+   `ssh-keygen -t ecdsa -b 384 -C wallandshadow-deploy -f ~/.ssh/wallandshadow_deploy_new`
+   (ECDSA P-384: see [CRYPTOGRAPHY.md](CRYPTOGRAPHY.md#rotating-ssh-client-keys))
 2. **(on the server)** Append the new public key to `/root/.ssh/authorized_keys`.
 3. Put the new private key in the `SSH_PRIVATE_KEY` secret.
 4. Plan (apply off). Expect only `hcloud_ssh_key.deploy` to be replaced. The
@@ -457,6 +458,12 @@ volume.
 Not yet rehearsed; rehearse it with the scratch-database variant below before
 you need it. The nightly dumps cover the production database only.
 
+Dumps are encrypted with `BACKUP_PASSPHRASE` (gpg, AES-256). The commands
+below read it from the secrets file on the volume; if the volume is lost, use
+the copy in your password manager. To check a backup on your own machine
+instead, see [CRYPTOGRAPHY.md](CRYPTOGRAPHY.md#verifying-a-backup). Dumps from
+before encryption are plain `.sql.gz`: restore those with `gunzip -c` alone.
+
 **(on the server)**
 
 ```bash
@@ -465,11 +472,16 @@ export AWS_SECRET_ACCESS_KEY=$(grep '^S3_SECRET_KEY=' /mnt/pgdata/wallandshadow/
 aws s3 ls s3://wallandshadow-backups/db/ --endpoint-url https://hel1.your-objectstorage.com | tail -n 3
 ```
 
-Pick the dump to restore (`DUMP=wallandshadow-YYYYMMDD-HHMMSS.sql.gz`), then
-download it:
+Pick the dump to restore (`DUMP=wallandshadow-YYYYMMDD-HHMMSS.sql.gz.gpg`),
+then download and decrypt it. gpg fails on a wrong passphrase or a damaged
+file:
 
 ```bash
 aws s3 cp "s3://wallandshadow-backups/db/$DUMP" /root/ --endpoint-url https://hel1.your-objectstorage.com
+gpg --batch --quiet --pinentry-mode loopback --passphrase-fd 3 \
+  --decrypt "/root/$DUMP" > "/root/${DUMP%.gpg}" \
+  3< <(grep '^BACKUP_PASSPHRASE=' /mnt/pgdata/wallandshadow/secrets | cut -d= -f2-)
+DUMP=${DUMP%.gpg}
 ```
 
 **Rehearsal** (leaves production alone): restore the dump into a scratch

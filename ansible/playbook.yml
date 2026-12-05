@@ -44,6 +44,24 @@
           workflow passes its ID from OpenTofu.
         quiet: true
 
+    # Every backup is encrypted with this passphrase. It comes from the
+    # BACKUP_PASSPHRASE GitHub Secret, never generated here, so a copy exists
+    # off the server (the operator's) before the first backup that needs it:
+    # a passphrase that lived only on the volume would be lost with it.
+    - name: Require the backup passphrase
+      ansible.builtin.assert:
+        that:
+          - backup_passphrase is defined
+          - backup_passphrase | length >= 32
+          - backup_passphrase is match('^[A-Za-z0-9+/=]+$')
+        fail_msg: >-
+          backup_passphrase is required: at least 32 characters of base64
+          (letters, digits, + / =), which also keeps it safe in the provision
+          workflow's shell quoting. Generate one with `openssl rand -base64 32`, keep it in
+          your password manager, and save it as the BACKUP_PASSPHRASE GitHub
+          Secret (docs/SERVER_OPERATIONS.md).
+        quiet: true
+
     # ── System packages ─────────────────────────────────────────────────────
 
     - name: Install prerequisite packages
@@ -291,6 +309,124 @@
         path: /etc/ssh/sshd_config
         regexp: "^#?PasswordAuthentication"
         line: "PasswordAuthentication no"
+      notify: Restart sshd
+
+    # Cryptographic policy: post-quantum key exchange only, P-384 / RSA-3072
+    # host keys, and (once ssh_restrict_client_keys is on) P-384 / RSA-3072
+    # client keys. See vars/main.yml and docs/CRYPTOGRAPHY.md.
+    - name: Generate an ECDSA P-384 host key
+      ansible.builtin.command:
+        cmd: ssh-keygen -q -t ecdsa -b 384 -N "" -C "" -f /etc/ssh/ssh_host_ecdsa384_key
+        creates: /etc/ssh/ssh_host_ecdsa384_key
+      notify: Restart sshd
+
+    - name: List the key exchanges the installed OpenSSH supports
+      ansible.builtin.command: ssh -Q kex
+      register: ssh_supported_kex
+      changed_when: false
+
+    - name: Choose the post-quantum key exchanges to offer
+      ansible.builtin.set_fact:
+        ssh_offered_kex: "{{ ssh_kex_algorithms | select('in', ssh_supported_kex.stdout_lines) | list }}"
+
+    - name: Refuse to configure sshd without a post-quantum key exchange
+      ansible.builtin.assert:
+        that: ssh_offered_kex | length > 0
+        fail_msg: >-
+          The installed OpenSSH supports none of ssh_kex_algorithms
+          ({{ ssh_kex_algorithms | join(', ') }}). It needs OpenSSH 9.0 or
+          later.
+
+    # Every key that can log in now must still be able to once the policy
+    # applies, so a weaker key still in authorized_keys stops the run instead
+    # of silently ceasing to work. ssh-keygen -l prints "<bits> <fingerprint>
+    # <comment> (<TYPE>)", one line per key.
+    - name: List authorized keys weaker than the client-key policy
+      ansible.builtin.shell:
+        cmd: >-
+          set -o pipefail &&
+          ssh-keygen -lf /root/.ssh/authorized_keys |
+          awk '!(($NF == "(RSA)" && $1 >= {{ ssh_min_rsa_bits }}) || ($NF == "(ECDSA)" && $1 >= 384))'
+        executable: /bin/bash
+      register: ssh_weak_authorized_keys
+      changed_when: false
+      when: ssh_restrict_client_keys
+
+    - name: Refuse to restrict client keys while a weaker key is authorized
+      ansible.builtin.assert:
+        that: ssh_weak_authorized_keys.stdout | length == 0
+        fail_msg: |
+          ssh_restrict_client_keys is on, but /root/.ssh/authorized_keys still
+          holds keys the policy would refuse. Rotate or remove them first
+          (docs/CRYPTOGRAPHY.md):
+          {{ ssh_weak_authorized_keys.stdout }}
+      when: ssh_restrict_client_keys
+
+    # Install the policy and check sshd's effective configuration before
+    # anything restarts sshd. validate checks the file on its own; sshd -T
+    # checks the whole configuration, catching another drop-in or sshd_config
+    # setting the same options first. If either fails, the previous file is
+    # put back before the run stops: the play has force_handlers on, so a
+    # restart queued here would otherwise still happen, into the rejected
+    # configuration, and lock everyone out.
+    - name: Install the sshd cryptographic policy
+      block:
+        - name: Deploy the sshd cryptographic policy
+          ansible.builtin.template:
+            src: templates/sshd_crypto.conf.j2
+            dest: /etc/ssh/sshd_config.d/10-wallandshadow-crypto.conf
+            owner: root
+            group: root
+            mode: "0644"
+            validate: /usr/sbin/sshd -t -f %s
+            backup: true
+          register: sshd_policy
+
+        - name: Read sshd's effective configuration
+          ansible.builtin.command: /usr/sbin/sshd -T
+          register: sshd_effective
+          changed_when: false
+
+        - name: Check the policy is what sshd will use
+          ansible.builtin.assert:
+            that:
+              - ("kexalgorithms " ~ (ssh_offered_kex | join(','))) in sshd_effective.stdout_lines
+              - ("hostkeyalgorithms " ~ (ssh_host_key_algorithms | join(','))) in sshd_effective.stdout_lines
+            fail_msg: >-
+              sshd's effective KexAlgorithms or HostKeyAlgorithms differ from
+              10-wallandshadow-crypto.conf: something read earlier sets them.
+              Check /etc/ssh/sshd_config and /etc/ssh/sshd_config.d/.
+
+      rescue:
+        # The backup's name doesn't end in .conf, so sshd never reads it.
+        - name: Put back the previous sshd policy
+          ansible.builtin.copy:
+            src: "{{ sshd_policy.backup_file }}"
+            dest: /etc/ssh/sshd_config.d/10-wallandshadow-crypto.conf
+            remote_src: true
+            owner: root
+            group: root
+            mode: "0644"
+          when: sshd_policy.backup_file is defined
+
+        - name: Remove the new sshd policy (there was no previous one)
+          ansible.builtin.file:
+            path: /etc/ssh/sshd_config.d/10-wallandshadow-crypto.conf
+            state: absent
+          when:
+            - sshd_policy is changed
+            - sshd_policy.backup_file is not defined
+
+        - name: Stop without applying the sshd policy
+          ansible.builtin.fail:
+            msg: >-
+              The sshd policy failed its checks and was not applied:
+              {{ ansible_failed_result.msg | default('see the failed task above') }}
+
+    - name: Restart sshd once the new policy has passed its checks
+      ansible.builtin.debug:
+        msg: The sshd policy changed; sshd restarts at the end of the play.
+      changed_when: sshd_policy is changed
       notify: Restart sshd
 
     # ── Persistent volume ───────────────────────────────────────────────────

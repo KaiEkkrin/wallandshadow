@@ -195,7 +195,9 @@ The VPS is provisioned by Ansible (`ansible/playbook.yml`): installs Docker, ren
 systemd unit per environment from `ansible/templates/wallandshadow.service.j2`.
 
 Each unit runs `docker run --network host --env-file /etc/wallandshadow/<env>.env`
-and reads its image tag from `/etc/wallandshadow/<env>.image` via `EnvironmentFile`.
+and reads its image from `/etc/wallandshadow/<env>.image` via `EnvironmentFile`. Deploys
+write the image pinned by digest (`…:<sha>-<env>@sha256:<digest>`), so the VPS runs
+exactly the image CI built.
 
 Deploy is a three-line shell operation over SSH:
 
@@ -282,6 +284,13 @@ ours. It is a separate workflow because `anchore/scan-action` needs an entry on
 the repository's Actions allowlist, and GitHub rejects a whole workflow at
 startup when one of its actions isn't allowed: kept apart, a missing entry
 stops only the scan.
+
+`crypto-posture.yml` also runs weekly (and by hand). It checks the live
+deployment, not the code, against the cryptographic policy in
+@docs/CRYPTOGRAPHY.md: post-quantum key exchange for TLS and SSH, and P-384 or
+RSA-3072+ for the TLS certificate, the OIDC issuer's signing keys and the SSH
+host keys. It needs no secrets, and doesn't run on pull requests because a
+pull request hasn't changed what is deployed.
 
 GitHub disables scheduled workflows in public repositories after 60 days
 without activity; re-enable them from the Actions tab if the weekly runs stop.
