@@ -23,7 +23,7 @@ contents), or off the server entirely.
 | Nightly production DB dumps | `wallandshadow-backups` bucket | kept |
 | Env files, systemd units, Caddyfile, cron, firewall | root disk, rendered by Ansible | re-rendered by the provision workflow |
 | Image tags (`/etc/wallandshadow/<env>.image`) | root disk | re-seeded to `latest-test` / `latest-prod`, which each deploy moves to what it deployed |
-| SSH host keys | root disk | **new** — update the `VPS_KNOWN_HOST` secret |
+| SSH host keys | root disk | **new** — update the `VPS_KNOWN_HOST` variable |
 | Root's `authorized_keys` | root disk, written by Ansible from `SSH_PRIVATE_KEY` and `OPERATOR_SSH_KEYS` | Hetzner installs the same keys when it creates the server; Ansible rewrites the file |
 | Logs and traffic stats history | root disk | lost |
 
@@ -348,7 +348,7 @@ Reindex any database whose two versions differ, then record the new version:
    **replace_server off**. Leaving replace_server on would rebuild the server
    again.
 5. Copy the `VPS_KNOWN_HOST` block printed at the end of the run into that
-   secret in the `hetzner` environment. Deploys fail at SSH until you do.
+   variable in the `hetzner` environment. Deploys fail at SSH until you do.
 6. **(on the server)** Start the applications. They come up on the last
    deployed images (`latest-test`, `latest-prod`):
 

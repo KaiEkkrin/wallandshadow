@@ -33,7 +33,7 @@ policy weekly (and on demand), using `infra/scripts/crypto-posture.sh`.
 | Use | Key exchange | Signatures | Who controls it |
 | --- | --- | --- | --- |
 | Browser → our site (TLS, Caddy) | X25519MLKEM768 (Caddy's default) | Certificate key P-384 (`key_type` in `ansible/templates/Caddyfile.j2`); Let's Encrypt chain P-384 | Us; the chain is Let's Encrypt's |
-| Login tokens (Zitadel → our server) | — | Zitadel's web key: moving from RSA-2048 to P-384 ([runbook](#zitadel-signing-key-rollover)); accepted algorithms in `OIDC_ALGORITHMS` (`was-web/server/src/auth/oidc.ts`) | Us, in the Zitadel console |
+| Login tokens (Zitadel → our server) | — | Zitadel's web key: P-384 ([rollover runbook](#zitadel-signing-key-rollover)); our server accepts only the algorithms in `OIDC_ALGORITHMS` (`was-web/server/src/auth/oidc.ts`) | Us, in the Zitadel console |
 | Browser / server → Zitadel (TLS) | X25519MLKEM768 | Zitadel's certificate | Zitadel |
 | SSH to the VPS | Post-quantum hybrids only (`ssh_kex_algorithms` in `ansible/vars/main.yml`) | Host keys P-384 + RSA-3072; client keys P-384 / RSA-3072+ once [rotated](#rotating-ssh-client-keys) | Us |
 | Database backups → Hetzner Object Storage | X25519 only (Hetzner's side) | — | Hetzner; the dumps are encrypted with AES-256 before upload, so it doesn't matter |
@@ -74,7 +74,7 @@ The order matters: some steps need the one before.
 3. **Provision** (plan, then apply: see
    [SERVER_OPERATIONS.md](SERVER_OPERATIONS.md#the-provision-workflow)). This
    installs the sshd policy, Caddy's `key_type`, and the encrypting backup
-   script. Copy the `VPS_KNOWN_HOST` block the run prints into that secret.
+   script. Copy the `VPS_KNOWN_HOST` block the run prints into that variable.
    Your own `known_hosts` most likely carries the RSA host key already
    (OpenSSH learns all of a server's host keys by default), so logging in still
    works and picks up the new P-384 key. If it asks you to accept a host key
@@ -163,8 +163,10 @@ the bucket.
 
 ## Zitadel signing-key rollover
 
-Zitadel signs the access tokens our server verifies. Its keys were RSA-2048;
-the target is an ECDSA P-384 web key. Zitadel publishes every web key in its
+Zitadel signs the access tokens our server verifies. Its keys were RSA-2048
+until December 2026, when they rolled over to an ECDSA P-384 web key by the
+steps below. The next rollover (to ML-DSA, once it's available) follows the
+same steps. Zitadel publishes every web key in its
 JWKS (`<issuer>/oauth/v2/keys`), whether active or not, and signs with the
 active one. Our server looks keys up by `kid` and refetches the JWKS when it
 meets a new one, so it needs no restart. The SPA (oidc-client-ts) doesn't
@@ -204,10 +206,11 @@ webkey ListWebKeys '{}' | jq '.webKeys[] | {id, state, creationDate, ecdsa, rsa}
 1. **Create the key.** In the Zitadel console (Instance → OIDC keys),
    create a web key: ECDSA, P-384. The list above shows it as not active,
    and the posture check lists it as a P-384 OIDC key once it's published.
-2. **Deploy a server that accepts ES384.** `OIDC_ALGORITHMS` in
-   `was-web/server/src/auth/oidc.ts` lists `ES384` and `RS256`. Before this
-   change the server accepted any algorithm, so this only matters once the
-   change is deployed.
+2. **Deploy a server that accepts the new key's algorithm.** Add it to
+   `OIDC_ALGORITHMS` in `was-web/server/src/auth/oidc.ts`, alongside the
+   current one, and deploy to test and production. The server refuses any
+   algorithm not listed, so activating the key before this signs everyone
+   out.
 3. **Activate the new key**, at least 5 minutes after creating it, so caches
    have its public key. This also deactivates the RSA key. New tokens are
    signed ES384; tokens already issued stay RS256 and remain valid until they
@@ -243,8 +246,8 @@ webkey ListWebKeys '{}' | jq '.webKeys[] | {id, state, creationDate, ecdsa, rsa}
    webkey DeleteWebKey '{"id":"<RSA key id>"}'
    ```
 
-7. **Remove `RS256`** from `OIDC_ALGORITHMS` and deploy, so a token signed with
-   RSA-2048 is refused even if such a key reappears. The posture check's OIDC
+7. **Remove the old algorithm** from `OIDC_ALGORITHMS` and deploy, so a token
+   signed with the old kind of key is refused even if one reappears. The posture check's OIDC
    lines now all pass. Then remove the service account's `IAM_OWNER`.
 
 ## Rotating SSH client keys

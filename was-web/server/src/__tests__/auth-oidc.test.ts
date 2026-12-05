@@ -17,12 +17,12 @@ let privateKey: CryptoKey;
 let app: ReturnType<typeof createApp>;
 
 beforeAll(async () => {
-  const kp = await generateKeyPair('RS256');
+  const kp = await generateKeyPair('ES384');
   privateKey = kp.privateKey;
 
   // Build a local JWKS from the public key
   const pubJwk = await exportJWK(kp.publicKey);
-  pubJwk.alg = 'RS256';
+  pubJwk.alg = 'ES384';
   pubJwk.use = 'sig';
   pubJwk.kid = 'test-key-1';
   const jwks = createLocalJWKSet({ keys: [pubJwk] });
@@ -44,7 +44,7 @@ async function signOidcToken(claims: {
   name?: string;
 }): Promise<string> {
   return new SignJWT({ ...claims })
-    .setProtectedHeader({ alg: 'RS256', kid: 'test-key-1' })
+    .setProtectedHeader({ alg: 'ES384', kid: 'test-key-1' })
     .setIssuer(TEST_ISSUER)
     .setAudience(TEST_AUDIENCE)
     .setIssuedAt()
@@ -130,9 +130,9 @@ describe('OIDC authentication', () => {
 
   test('OIDC token with invalid signature is rejected', async () => {
     // Sign with a different key
-    const { privateKey: badKey } = await generateKeyPair('RS256');
+    const { privateKey: badKey } = await generateKeyPair('ES384');
     const badToken = await new SignJWT({ sub: 'bad-user' })
-      .setProtectedHeader({ alg: 'RS256', kid: 'test-key-1' })
+      .setProtectedHeader({ alg: 'ES384', kid: 'test-key-1' })
       .setIssuer(TEST_ISSUER)
       .setIssuedAt()
       .setExpirationTime('1h')
@@ -144,7 +144,7 @@ describe('OIDC authentication', () => {
 
   test('OIDC token with wrong audience is rejected', async () => {
     const badToken = await new SignJWT({ sub: 'aud-test-user' })
-      .setProtectedHeader({ alg: 'RS256', kid: 'test-key-1' })
+      .setProtectedHeader({ alg: 'ES384', kid: 'test-key-1' })
       .setIssuer(TEST_ISSUER)
       .setAudience('wrong-client-id')
       .setIssuedAt()
@@ -157,14 +157,14 @@ describe('OIDC authentication', () => {
 
   test('OIDC token with wrong issuer falls through to local verification (and fails)', async () => {
     const token = await new SignJWT({ sub: 'wrong-issuer-user' })
-      .setProtectedHeader({ alg: 'RS256', kid: 'test-key-1' })
+      .setProtectedHeader({ alg: 'ES384', kid: 'test-key-1' })
       .setIssuer('https://wrong-issuer.example.com')
       .setAudience(TEST_AUDIENCE)
       .setIssuedAt()
       .setExpirationTime('1h')
       .sign(privateKey);
 
-    // Falls through to local HS256 verification, which fails because it's RS256
+    // Falls through to local HS256 verification, which fails because it's ES384
     const res = await apiGet(app, '/api/auth/me', token);
     expect(res.status).toBe(401);
   });
