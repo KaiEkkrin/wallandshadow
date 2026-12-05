@@ -9,8 +9,10 @@
 #   2. Trigger this workflow manually from GitHub Actions UI
 #   3. Monitor via: ssh root@VPS journalctl -u wallandshadow-prod -f
 #
-# Prerequisites (GitHub Secrets):
+# Prerequisites (GitHub Secrets, in the hetzner environment):
 #   SSH_PRIVATE_KEY       — SSH key for VPS access
+#
+# Prerequisites (GitHub Variables, in the hetzner environment):
 #   VPS_IP                — Hetzner VPS public IPv4 address
 #   VPS_KNOWN_HOST        — pinned SSH host keys (captured by provision.yml)
 #   OIDC_ISSUER           — Zitadel OIDC issuer URL
@@ -47,6 +49,24 @@ jobs:
       IMAGE: ghcr.io/kaiekkrin/wallandshadow:${{ github.sha }}-prod
 
     steps:
+      # Variables, not secrets: none of these is secret. A variable that
+      # doesn't exist reads as an empty string instead of failing, so check.
+      - name: Require the deployment variables
+        env:
+          VPS_IP: ${{ vars.VPS_IP }}
+          VPS_KNOWN_HOST: ${{ vars.VPS_KNOWN_HOST }}
+          OIDC_ISSUER: ${{ vars.OIDC_ISSUER }}
+          OIDC_PROD_CLIENT_ID: ${{ vars.OIDC_PROD_CLIENT_ID }}
+        run: |
+          missing=0
+          for name in VPS_IP VPS_KNOWN_HOST OIDC_ISSUER OIDC_PROD_CLIENT_ID; do
+            if [ -z "${!name}" ]; then
+              echo "::error::The $name variable (hetzner environment) is empty or missing."
+              missing=1
+            fi
+          done
+          exit "$missing"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Docker Buildx
@@ -70,8 +90,8 @@ jobs:
             ghcr.io/kaiekkrin/wallandshadow:latest-prod
           build-args: |
             VITE_DEPLOY_ENV=production
-            VITE_OIDC_ISSUER=${{ secrets.OIDC_ISSUER }}
-            VITE_OIDC_CLIENT_ID=${{ secrets.OIDC_PROD_CLIENT_ID }}
+            VITE_OIDC_ISSUER=${{ vars.OIDC_ISSUER }}
+            VITE_OIDC_CLIENT_ID=${{ vars.OIDC_PROD_CLIENT_ID }}
             GIT_COMMIT=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
@@ -84,12 +104,12 @@ jobs:
           echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
           printf 'IdentityFile ~/.ssh/deploy_key\nIdentitiesOnly yes\n' > ~/.ssh/config
-          printf '%s\n' "${{ secrets.VPS_KNOWN_HOST }}" > ~/.ssh/known_hosts
+          printf '%s\n' "${{ vars.VPS_KNOWN_HOST }}" > ~/.ssh/known_hosts
           chmod 644 ~/.ssh/known_hosts
 
       - name: Flip image tag and restart wallandshadow-prod
         run: |
-          ssh "root@${{ secrets.VPS_IP }}" bash -se <<EOF
+          ssh "root@${{ vars.VPS_IP }}" bash -se <<EOF
           set -euo pipefail
           # Pinned by digest: the VPS runs exactly the image built above,
           # whatever the registry or the connection to it serves. The tag is
