@@ -52,13 +52,12 @@ ssh_host_key_algorithms:
   - rsa-sha2-512
   - rsa-sha2-256
 
-# Client keys accepted for login, and the smallest RSA client key. Neither
-# is enforced until ssh_restrict_client_keys is true: switch it on once the
-# deploy key (SSH_PRIVATE_KEY) and every key in OPERATOR_SSH_KEYS is P-384 or
-# RSA-3072+ (docs/CRYPTOGRAPHY.md). The playbook writes root's
-# authorized_keys from exactly those, and refuses to while one is weaker, so
-# the switch can't lock anyone out.
-ssh_restrict_client_keys: false
+# Client keys accepted for login, and the smallest RSA client key, enforced
+# while ssh_restrict_client_keys is true. The playbook writes root's
+# authorized_keys from the deploy key (SSH_PRIVATE_KEY) and OPERATOR_SSH_KEYS,
+# and refuses to while any of them is weaker, so a weak key added later
+# stops the provision run instead of locking anyone out (docs/CRYPTOGRAPHY.md).
+ssh_restrict_client_keys: true
 ssh_client_key_algorithms:
   - ecdsa-sha2-nistp384
   - ecdsa-sha2-nistp521

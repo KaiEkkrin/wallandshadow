@@ -35,7 +35,7 @@ policy weekly (and on demand), using `infra/scripts/crypto-posture.sh`.
 | Browser → our site (TLS, Caddy) | X25519MLKEM768 (Caddy's default) | Certificate key P-384 (`key_type` in `ansible/templates/Caddyfile.j2`); Let's Encrypt chain P-384 | Us; the chain is Let's Encrypt's |
 | Login tokens (Zitadel → our server) | — | Zitadel's web key: moving from RSA-2048 to P-384 ([runbook](#zitadel-signing-key-rollover)); accepted algorithms in `OIDC_ALGORITHMS` (`was-web/server/src/auth/oidc.ts`) | Us, in the Zitadel console |
 | Browser / server → Zitadel (TLS) | X25519MLKEM768 | Zitadel's certificate | Zitadel |
-| SSH to the VPS | Post-quantum hybrids only (`ssh_kex_algorithms` in `ansible/vars/main.yml`) | Host keys P-384 + RSA-3072; client keys P-384 / RSA-3072+ once [rotated](#rotating-ssh-client-keys) | Us |
+| SSH to the VPS | Post-quantum hybrids only (`ssh_kex_algorithms` in `ansible/vars/main.yml`) | Host keys P-384 + RSA-3072; client keys P-384 / RSA-3072+ (`ssh_restrict_client_keys`; [rotating them](#rotating-ssh-client-keys)) | Us |
 | Database backups → Hetzner Object Storage | X25519 only (Hetzner's side) | — | Hetzner; the dumps are encrypted with AES-256 before upload, so it doesn't matter |
 | User images: browser / server → Hetzner Object Storage | X25519 only | P-256 certificate | Hetzner |
 | VPS → GHCR (image pulls) | X25519 only | RSA-4096 certificate | GitHub; deploys pin images by digest, so integrity doesn't rest on it |
@@ -301,10 +301,10 @@ Point each machine's `~/.ssh/config` entry for the server at the new key
 `ssh-keygen` line makes a P-384 key. The workflows don't care what type the
 key is.
 
-**Switch on the restriction.** Set `ssh_restrict_client_keys: true` in
-`ansible/vars/main.yml` in a pull request, merge it, and provision. If the run
-stops at "Refuse to restrict client keys while a weaker key is authorized", it
-lists the keys still in the way.
+**The restriction.** `ssh_restrict_client_keys` in `ansible/vars/main.yml` is
+on (since December 2026). If a provision run stops at "Refuse to restrict
+client keys while a weaker key is authorized", a key in `OPERATOR_SSH_KEYS` or
+`SSH_PRIVATE_KEY` is weaker than the policy allows; the message lists it.
 
 A server **rebuild** has new host keys, so each machine warns that the host
 key has changed. Remove the old entries with `ssh-keygen -R wallandshadow.com`
