@@ -336,13 +336,12 @@
           {{ ([deploy_ssh_public_key] + operator_ssh_keys)
              | map('trim') | reject('equalto', '') | unique | list }}
 
+    # A template, one key per line from a loop: join('\n') in a task's
+    # content wrote a literal backslash-n, putting every key on one line.
     - name: Write the candidate authorized_keys
-      ansible.builtin.copy:
+      ansible.builtin.template:
+        src: templates/authorized_keys.j2
         dest: /root/.ssh/authorized_keys.candidate
-        content: |
-          # Managed by Ansible: the deploy key and OPERATOR_SSH_KEYS. Edits here
-          # are lost at the next provision run (docs/CRYPTOGRAPHY.md).
-          {{ ssh_authorized_keys | join('\n') }}
         owner: root
         group: root
         mode: "0600"

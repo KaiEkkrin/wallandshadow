@@ -1,0 +1,5 @@
+# Managed by Ansible: the deploy key and OPERATOR_SSH_KEYS. Edits here
+# are lost at the next provision run (docs/CRYPTOGRAPHY.md).
+{% for key in ssh_authorized_keys %}
+{{ key }}
+{% endfor %}
