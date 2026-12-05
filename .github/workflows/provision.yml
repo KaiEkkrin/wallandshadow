@@ -33,6 +33,11 @@
 #   BACKUP_PASSPHRASE         — passphrase the nightly database backups are
 #                                encrypted with; keep a copy off GitHub too
 #
+# Prerequisites (GitHub Variables, in the hetzner environment):
+#   OPERATOR_SSH_KEYS         — public keys of the operators' own machines, one
+#                                per line. With the deploy key, these are
+#                                exactly the keys that can log in as root.
+#
 # First-time setup: see docs/INFRASTRUCTURE_BOOTSTRAP.md.
 # =============================================================================
 
@@ -69,6 +74,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: hetzner
     outputs:
+      operator_ssh_keys: ${{ steps.operator_keys.outputs.json }}
       vps_ip: ${{ steps.output.outputs.vps_ip }}
       vps_ipv6: ${{ steps.output.outputs.vps_ipv6 }}
       volume_id: ${{ steps.output.outputs.volume_id }}
@@ -93,6 +99,21 @@ jobs:
           rm /tmp/ssh_key
           echo "value=$SSH_PUBLIC_KEY" >> "$GITHUB_OUTPUT"
 
+      # One key per line; blank lines and # comments are skipped. Validated
+      # properly (every line a parseable public key) by the playbook, which
+      # writes them into root's authorized_keys.
+      - name: Read the operator SSH keys
+        id: operator_keys
+        env:
+          OPERATOR_SSH_KEYS: ${{ vars.OPERATOR_SSH_KEYS }}
+        run: |
+          keys=$(jq -cRn '[inputs | gsub("^\\s+|\\s+$"; "") | select(length > 0 and (startswith("#") | not))]' <<<"$OPERATOR_SSH_KEYS")
+          if [ "$keys" = "[]" ]; then
+            echo "::error::The OPERATOR_SSH_KEYS variable (hetzner environment) holds no keys. Without one, only CI could log in to the server."
+            exit 1
+          fi
+          echo "json=$keys" >> "$GITHUB_OUTPUT"
+
       - name: OpenTofu init
         working-directory: infra
         env:
@@ -103,6 +124,7 @@ jobs:
       - name: OpenTofu plan
         working-directory: infra
         env:
+          TF_VAR_operator_ssh_keys: ${{ steps.operator_keys.outputs.json }}
           HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
           AWS_ACCESS_KEY_ID: ${{ secrets.HCLOUD_S3_ACCESS_KEY }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.HCLOUD_S3_SECRET_KEY }}
@@ -213,6 +235,16 @@ jobs:
           printf '%s\n' "$KNOWN_HOST" > ~/.ssh/known_hosts
           chmod 644 ~/.ssh/known_hosts
 
+      # A file, not -e key=value, so the keys need no shell quoting.
+      - name: Write the SSH keys to authorize
+        env:
+          OPERATOR_SSH_KEYS_JSON: ${{ needs.opentofu.outputs.operator_ssh_keys }}
+        run: |
+          jq -n --arg deploy "$(ssh-keygen -y -f ~/.ssh/deploy_key)" \
+            --argjson operators "$OPERATOR_SSH_KEYS_JSON" \
+            '{deploy_ssh_public_key: $deploy, operator_ssh_keys: $operators}' \
+            > "$RUNNER_TEMP/ssh_keys.json"
+
       - name: Run Ansible playbook
         working-directory: ansible
         env:
@@ -228,7 +260,8 @@ jobs:
             -e 'stats_basic_auth_user=${{ secrets.STATS_BASIC_AUTH_USER }}' \
             -e 'stats_basic_auth_password=${{ secrets.STATS_BASIC_AUTH_PASSWORD }}' \
             -e 'admin_user_id=${{ secrets.ADMIN_USER_ID }}' \
-            -e 'backup_passphrase=${{ secrets.BACKUP_PASSPHRASE }}'
+            -e 'backup_passphrase=${{ secrets.BACKUP_PASSPHRASE }}' \
+            -e "@$RUNNER_TEMP/ssh_keys.json"
 
       # Scanned again after the playbook, because the playbook decides which
       # host keys sshd offers (ansible/vars/main.yml): the keys scanned before

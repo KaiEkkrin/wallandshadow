@@ -53,9 +53,21 @@ X25519MLKEM768 on Object Storage: browsers load user images from it directly.
 
 The order matters: some steps need the one before.
 
-1. **Check your SSH client.** `ssh -V` on every machine that logs in to the
-   VPS must report OpenSSH 9.0 or later, or it can't agree a key exchange once
-   the policy applies. (GitHub's runners have 10.2.)
+1. **Check your SSH client.** Every machine that logs in to the VPS must offer
+   one of the server's key exchanges. Today that is only
+   `sntrup761x25519-sha512@openssh.com`, until the server runs OpenSSH 9.9 or
+   later (Ubuntu 26.04), which adds `mlkem768x25519-sha256`. OpenSSH 9.0 and
+   later offer sntrup761 by default, but **Fedora and RHEL** don't: their
+   system-wide crypto-policies drop it in favour of ML-KEM. Check with
+   `ssh -G wallandshadow.com | grep -i '^kexalgorithms'`. If sntrup761 is
+   missing, add it for this server in `~/.ssh/config`:
+
+   ```
+   Host wallandshadow.com test.wallandshadow.com
+       KexAlgorithms +sntrup761x25519-sha512@openssh.com
+   ```
+
+   (GitHub's runners have OpenSSH 10.2 and offer both.)
 2. **Create the backup passphrase.** `openssl rand -base64 32`, keep it in your
    password manager, and save it as the `BACKUP_PASSPHRASE` secret in the
    `hetzner` environment. Provisioning refuses to run without it.
@@ -237,40 +249,67 @@ webkey ListWebKeys '{}' | jq '.webKeys[] | {id, state, creationDate, ecdsa, rsa}
 
 ## Rotating SSH client keys
 
-Every key in root's `authorized_keys` is one of: your own machine's, the
-deploy key in the `SSH_PRIVATE_KEY` secret, and any others you added. Each
-becomes ECDSA P-384 (or RSA-4096). Once none is weaker,
-`ssh_restrict_client_keys` makes sshd refuse anything else. The playbook
-refuses to switch it on while a weaker key is still authorized, so the switch
-can't lock anyone out.
+Root's `authorized_keys` on the VPS is written by provisioning, from exactly
+two sources:
 
-**Your own machine.** Generate a key, authorize it, and check it works before
-removing the old one:
+- **The deploy key**, the public half of the `SSH_PRIVATE_KEY` secret, which
+  CI uses.
+- **`OPERATOR_SSH_KEYS`**, a variable (not a secret: public keys aren't
+  secret) in the `hetzner` environment, holding your own machines' public
+  keys, one per line, as in their `.pub` files. Blank lines and `#` comments
+  are ignored.
+
+Every provision run rewrites the file from these, so a key removed from the
+variable stops working at the next run, and hand edits on the server are
+lost. Provisioning refuses an empty variable or a line that isn't a valid
+public key. OpenTofu also gives the same keys to Hetzner, so a rebuilt server
+lets your machines in from its first boot, before Ansible has run.
+
+Each key becomes ECDSA P-384 (or RSA-4096). Once none is weaker,
+`ssh_restrict_client_keys` makes sshd refuse anything else. The playbook
+refuses to switch it on while any key it would authorize is weaker, so the
+switch can't lock anyone out.
+
+**Your own machines.** On each machine:
 
 ```bash
 ssh-keygen -t ecdsa -b 384 -f ~/.ssh/wallandshadow_ecdsa384
-ssh-copy-id -i ~/.ssh/wallandshadow_ecdsa384.pub root@wallandshadow.com
-ssh -o IdentitiesOnly=yes -i ~/.ssh/wallandshadow_ecdsa384 root@wallandshadow.com true && echo "new key works"
+cat ~/.ssh/wallandshadow_ecdsa384.pub
 ```
 
-Point your `~/.ssh/config` entry for the server at the new key
-(`IdentityFile ~/.ssh/wallandshadow_ecdsa384`). Then **(on the server)** remove
-the old key's line from `/root/.ssh/authorized_keys`. List what is left with
-`ssh-keygen -lf /root/.ssh/authorized_keys`: each line shows the bits and type.
+Put the `.pub` lines in `OPERATOR_SSH_KEYS` (**Settings → Environments →
+hetzner → Environment variables**), replacing the old keys, and run the
+provision workflow (plan, then apply). The plan shows a Hetzner key record
+created for each new key, and one deleted for each removed key: the guard
+refuses deletions, so removing a key needs **allow_replace**. The server
+itself is not replaced: its `ssh_keys` are in `ignore_changes`. Hetzner
+refuses a key it already holds, so if you uploaded one of these keys in the
+Hetzner Console by hand, delete it there first.
+
+Keep a login open while the run applies, then check each machine from a new
+terminal before closing it:
+
+```bash
+ssh -o IdentitiesOnly=yes -i ~/.ssh/wallandshadow_ecdsa384 root@wallandshadow.com true && echo ok
+```
+
+Point each machine's `~/.ssh/config` entry for the server at the new key
+(`IdentityFile ~/.ssh/wallandshadow_ecdsa384`).
 
 **The deploy key.** Follow
 [SERVER_OPERATIONS.md](SERVER_OPERATIONS.md#rotating-the-deploy-ssh-key). Its
-`ssh-keygen` line already makes a P-384 key. The workflows don't care what type
-the key is.
+`ssh-keygen` line makes a P-384 key. The workflows don't care what type the
+key is.
 
 **Switch on the restriction.** Set `ssh_restrict_client_keys: true` in
 `ansible/vars/main.yml` in a pull request, merge it, and provision. If the run
 stops at "Refuse to restrict client keys while a weaker key is authorized", it
 lists the keys still in the way.
 
-A server **rebuild** creates the new server with only the deploy key
-authorized. Add your own key again afterwards (with `ssh-copy-id`, from the
-deploy key's session, or through the Hetzner console).
+A server **rebuild** has new host keys, so each machine warns that the host
+key has changed. Remove the old entries with `ssh-keygen -R wallandshadow.com`
+(and the same for `test.wallandshadow.com`), and check the new fingerprint
+against the `VPS_KNOWN_HOST` block the provision run prints.
 
 ## Next steps, when they're available
 

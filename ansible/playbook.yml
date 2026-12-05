@@ -311,6 +311,101 @@
         line: "PasswordAuthentication no"
       notify: Restart sshd
 
+    # Who can log in as root: exactly the deploy key (the public half of
+    # SSH_PRIVATE_KEY, which the provision workflow derives) plus
+    # OPERATOR_SSH_KEYS, the operators' own machines. The file is rewritten
+    # on every run, so a key removed from the variable stops working, and a
+    # hand edit can't drop the deploy key for good. See docs/CRYPTOGRAPHY.md.
+    - name: Require the SSH keys to authorize
+      ansible.builtin.assert:
+        that:
+          - deploy_ssh_public_key is defined
+          - deploy_ssh_public_key | trim | length > 0
+          - operator_ssh_keys is defined
+          - operator_ssh_keys | length > 0
+        fail_msg: >-
+          deploy_ssh_public_key and a non-empty operator_ssh_keys list are
+          required: the provision workflow passes them, from SSH_PRIVATE_KEY
+          and the OPERATOR_SSH_KEYS variable of the hetzner environment.
+          Without operator keys only CI could log in.
+        quiet: true
+
+    - name: Choose the authorized keys
+      ansible.builtin.set_fact:
+        ssh_authorized_keys: >-
+          {{ ([deploy_ssh_public_key] + operator_ssh_keys)
+             | map('trim') | reject('equalto', '') | unique | list }}
+
+    - name: Write the candidate authorized_keys
+      ansible.builtin.copy:
+        dest: /root/.ssh/authorized_keys.candidate
+        content: |
+          # Managed by Ansible: the deploy key and OPERATOR_SSH_KEYS. Edits here
+          # are lost at the next provision run (docs/CRYPTOGRAPHY.md).
+          {{ ssh_authorized_keys | join('\n') }}
+        owner: root
+        group: root
+        mode: "0600"
+
+    # ssh-keygen -l prints "<bits> <fingerprint> <comment> (<TYPE>)" for each
+    # key it can read, and skips a malformed line without failing, so count
+    # the lines rather than trust its exit status.
+    - name: Read the candidate authorized keys
+      ansible.builtin.command: ssh-keygen -lf /root/.ssh/authorized_keys.candidate
+      register: ssh_candidate_keys
+      changed_when: false
+      failed_when: false
+
+    - name: Refuse authorized keys that don't parse
+      ansible.builtin.assert:
+        that:
+          - ssh_candidate_keys.rc == 0
+          - ssh_candidate_keys.stdout_lines | length == ssh_authorized_keys | length
+        fail_msg: |
+          Only {{ ssh_candidate_keys.stdout_lines | length }} of the
+          {{ ssh_authorized_keys | length }} keys to authorize are valid public
+          keys. Check OPERATOR_SSH_KEYS: one key per line, as in a .pub file.
+          The keys that did parse:
+          {{ ssh_candidate_keys.stdout }}
+
+    # Every key authorized must be able to log in once the client-key policy
+    # applies, so a weaker one stops the run rather than silently ceasing to
+    # work.
+    - name: List authorized keys weaker than the client-key policy
+      ansible.builtin.shell:
+        cmd: >-
+          set -o pipefail &&
+          ssh-keygen -lf /root/.ssh/authorized_keys.candidate |
+          awk '!(($NF == "(RSA)" && $1 >= {{ ssh_min_rsa_bits }}) || ($NF == "(ECDSA)" && $1 >= 384))'
+        executable: /bin/bash
+      register: ssh_weak_authorized_keys
+      changed_when: false
+      when: ssh_restrict_client_keys
+
+    - name: Refuse to restrict client keys while a weaker key is authorized
+      ansible.builtin.assert:
+        that: ssh_weak_authorized_keys.stdout | length == 0
+        fail_msg: |
+          ssh_restrict_client_keys is on, but these keys to authorize are
+          weaker than the policy allows. Rotate them first: the deploy key
+          (SSH_PRIVATE_KEY) or OPERATOR_SSH_KEYS (docs/CRYPTOGRAPHY.md):
+          {{ ssh_weak_authorized_keys.stdout }}
+      when: ssh_restrict_client_keys
+
+    - name: Install authorized_keys
+      ansible.builtin.copy:
+        src: /root/.ssh/authorized_keys.candidate
+        dest: /root/.ssh/authorized_keys
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Remove the candidate authorized_keys
+      ansible.builtin.file:
+        path: /root/.ssh/authorized_keys.candidate
+        state: absent
+
     # Cryptographic policy: post-quantum key exchange only, P-384 / RSA-3072
     # host keys, and (once ssh_restrict_client_keys is on) P-384 / RSA-3072
     # client keys. See vars/main.yml and docs/CRYPTOGRAPHY.md.
@@ -336,31 +431,6 @@
           The installed OpenSSH supports none of ssh_kex_algorithms
           ({{ ssh_kex_algorithms | join(', ') }}). It needs OpenSSH 9.0 or
           later.
-
-    # Every key that can log in now must still be able to once the policy
-    # applies, so a weaker key still in authorized_keys stops the run instead
-    # of silently ceasing to work. ssh-keygen -l prints "<bits> <fingerprint>
-    # <comment> (<TYPE>)", one line per key.
-    - name: List authorized keys weaker than the client-key policy
-      ansible.builtin.shell:
-        cmd: >-
-          set -o pipefail &&
-          ssh-keygen -lf /root/.ssh/authorized_keys |
-          awk '!(($NF == "(RSA)" && $1 >= {{ ssh_min_rsa_bits }}) || ($NF == "(ECDSA)" && $1 >= 384))'
-        executable: /bin/bash
-      register: ssh_weak_authorized_keys
-      changed_when: false
-      when: ssh_restrict_client_keys
-
-    - name: Refuse to restrict client keys while a weaker key is authorized
-      ansible.builtin.assert:
-        that: ssh_weak_authorized_keys.stdout | length == 0
-        fail_msg: |
-          ssh_restrict_client_keys is on, but /root/.ssh/authorized_keys still
-          holds keys the policy would refuse. Rotate or remove them first
-          (docs/CRYPTOGRAPHY.md):
-          {{ ssh_weak_authorized_keys.stdout }}
-      when: ssh_restrict_client_keys
 
     # Install the policy and check sshd's effective configuration before
     # anything restarts sshd. validate checks the file on its own; sshd -T
