@@ -14,6 +14,7 @@ RUN apt-get update && export DEBIAN_FRONTEND=noninteractive \
     gnupg \
     curl \
     unzip \
+    kitty-terminfo \
     postgresql-17 \
     && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | gpg --dearmor -o /usr/share/keyrings/githubcli-archive-keyring.gpg \
     && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | tee /etc/apt/sources.list.d/github-cli.list \
@@ -28,7 +29,7 @@ ENV PATH="/usr/lib/postgresql/17/bin:${PATH}"
 # binary, no dependencies). It replaced MinIO, which no longer distributes binaries.
 # Buckets are created with curl's built-in SigV4 signing (post-start.sh), so no
 # separate S3 CLI is needed.
-ARG RUSTFS_VERSION=1.0.7
+ARG RUSTFS_VERSION=1.1.0
 RUN case "$(dpkg --print-architecture)" in \
         amd64) RUSTFS_ARCH=x86_64 ;; \
         arm64) RUSTFS_ARCH=aarch64 ;; \
@@ -66,7 +67,7 @@ RUN NONINTERACTIVE=1 /bin/bash -c \
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
     | sh -s -- -y --no-modify-path
 
-# PATH: brew, cargo, claude local bin, plus inherited system path
+# PATH: brew, cargo, user local bin (claude, agy), plus inherited system path
 ENV PATH="/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin:/home/node/.cargo/bin:/home/node/.local/bin:${PATH}"
 
 # Install CLI tools via Homebrew
@@ -81,6 +82,9 @@ RUN echo 'eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"' >> ~/.bashrc \
 
 # Install Claude Code CLI as node user (native binary installs to ~/.local/bin)
 RUN curl -fsSL https://claude.ai/install.sh | bash
+
+# Install Antigravity CLI as node user (native binary installs to ~/.local/bin)
+RUN curl -fsSL https://antigravity.google/cli/install.sh | bash
 
 # GitHub CLI extensions. Runs as node, so they land in ~/.local/share/gh/extensions
 # (post-create.sh only replaces the nvim directories under ~/.local/share).

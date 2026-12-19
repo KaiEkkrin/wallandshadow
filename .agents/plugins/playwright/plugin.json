@@ -1,0 +1,7 @@
+{
+  "name": "playwright",
+  "displayName": "Playwright MCP",
+  "version": "1.0.0",
+  "description": "Headless Chromium Playwright MCP server matching the repository's .mcp.json configuration.",
+  "disabled": true
+}

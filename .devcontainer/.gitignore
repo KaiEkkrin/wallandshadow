@@ -1,12 +1,13 @@
 # Ignore cache, config, and credential directories
 # These are created via symlinks in post-create.sh and contain:
-# - Claude Code CLI credentials and settings
+# - Claude Code and Antigravity CLI credentials, settings, and state
 # - VS Code config, Neovim plugins and state, Playwright browser cache
 
 .cache/
 .claude/
 .claude.json
 .config/
+.gemini/
 .local/
 .pgdata/
 .rustfs-data/
