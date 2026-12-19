@@ -1,7 +1,6 @@
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 
-import { init, type ModuleInfos } from 'license-checker-rseidelsohn';
 import type { Plugin } from 'vite';
 
 // The acknowledgements page (`src/About.tsx`) imports this virtual module and
@@ -26,81 +25,224 @@ export interface LicenseRecord {
   readonly licenseText: string;
 }
 
-/**
- * Run `license-checker-rseidelsohn` over the production dependency graph of the
- * package at `rootDir`. `production: true` walks only the `dependencies` field
- * (transitively), so server-only and dev-only packages are excluded even though
- * the workspace hoists every package into a single flat `node_modules`.
- * `excludePrivatePackages` drops the first-party `was-web` / `@wallandshadow/*`
- * packages, which carry their own Apache-2.0 licence and need no attribution.
- */
-function runLicenseChecker(rootDir: string): Promise<ModuleInfos> {
-  return new Promise((resolvePromise, rejectPromise) => {
-    init(
-      {
-        start: rootDir,
-        production: true,
-        excludePrivatePackages: true,
-        // `licenseText` is only populated when `customFormat` is supplied — see
-        // lib/index.js in the package. The standard fields are still included.
-        customFormat: { licenseText: '' },
-      },
-      (err, packages) => {
-        if (err) {
-          rejectPromise(err);
-        } else {
-          resolvePromise(packages);
-        }
-      },
-    );
-  });
+interface PackageJson {
+  readonly name?: string;
+  readonly version?: string;
+  readonly private?: boolean;
+  readonly license?: string | { readonly type?: string };
+  readonly licenses?: ReadonlyArray<string | { readonly type?: string }>;
+  readonly repository?: string | { readonly url?: string };
+  readonly dependencies?: Record<string, string>;
+  readonly optionalDependencies?: Record<string, string>;
 }
 
-function normalizeLicenseId(licenses: string | string[] | undefined): string {
-  if (licenses === undefined) {
-    return 'UNKNOWN';
+function readPackageJson(pkgDir: string): PackageJson {
+  return JSON.parse(readFileSync(join(pkgDir, 'package.json'), 'utf-8')) as PackageJson;
+}
+
+/**
+ * Resolve `depName` from `fromDir` using Node's standard upward `node_modules`
+ * directory walk. Returns the package directory path, or `undefined` if not
+ * installed (e.g. an optional dependency skipped for this platform).
+ */
+function resolveInstalledPackageDir(fromDir: string, depName: string): string | undefined {
+  let current = fromDir;
+  while (true) {
+    const candidate = join(current, 'node_modules', depName);
+    if (existsSync(join(candidate, 'package.json'))) {
+      return candidate;
+    }
+    const parent = dirname(current);
+    if (parent === current) {
+      return undefined;
+    }
+    current = parent;
   }
-  return Array.isArray(licenses) ? licenses.join(' / ') : licenses;
 }
 
 /**
- * Convert the raw license-checker output into validated records. A package with
- * no licence text, or one marked UNLICENSED (proprietary — no redistribution
- * right), is a genuine compliance gap and fails the build rather than shipping
- * an incomplete notices page.
+ * Extract an SPDX or human-readable licence identifier from a package.json.
+ * Handles the modern string `license` field as well as the legacy `{ type }`
+ * object and `licenses` array forms.
  */
-function toRecords(packages: ModuleInfos): LicenseRecord[] {
-  const records: LicenseRecord[] = [];
+export function extractLicenseId(pkg: PackageJson): string {
+  if (typeof pkg.license === 'string') {
+    const trimmed = pkg.license.trim();
+    return trimmed === '' ? 'UNKNOWN' : trimmed;
+  }
+  if (pkg.license !== undefined && typeof pkg.license.type === 'string') {
+    const trimmed = pkg.license.type.trim();
+    return trimmed === '' ? 'UNKNOWN' : trimmed;
+  }
+  if (Array.isArray(pkg.licenses) && pkg.licenses.length > 0) {
+    const ids = pkg.licenses
+      .map((entry) => (typeof entry === 'string' ? entry : entry.type ?? '').trim())
+      .filter((id) => id !== '');
+    if (ids.length > 0) {
+      return ids.join(' / ');
+    }
+  }
+  return 'UNKNOWN';
+}
+
+/**
+ * Normalise npm's `repository` field (string, `{ url }`, `git+https://`,
+ * `git://`, SSH URLs, and `github:` / `owner/repo` shorthands) into a browsable
+ * HTTP(S) URL, or `undefined` if absent or non-HTTP.
+ */
+export function normalizeRepositoryUrl(
+  repository: PackageJson['repository'],
+): string | undefined {
+  const raw = (typeof repository === 'string' ? repository : repository?.url)?.trim();
+  if (raw === undefined || raw === '') {
+    return undefined;
+  }
+
+  let url = raw.replace(/^git\+/, '');
+
+  if (url.startsWith('git://')) {
+    url = 'https://' + url.slice('git://'.length);
+  } else if (url.startsWith('ssh://git@')) {
+    url = 'https://' + url.slice('ssh://git@'.length);
+  } else if (url.startsWith('git@')) {
+    // e.g. git@github.com:owner/repo.git
+    url = 'https://' + url.slice('git@'.length).replace(':', '/');
+  } else if (/^github:/i.test(url)) {
+    url = 'https://github.com/' + url.slice('github:'.length);
+  } else if (/^gitlab:/i.test(url)) {
+    url = 'https://gitlab.com/' + url.slice('gitlab:'.length);
+  } else if (/^bitbucket:/i.test(url)) {
+    url = 'https://bitbucket.org/' + url.slice('bitbucket:'.length);
+  } else if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(url)) {
+    // Bare npm shorthand `owner/repo` defaults to GitHub.
+    url = 'https://github.com/' + url;
+  }
+
+  url = url.replace(/\.git$/i, '').replace(/\/+$/, '');
+  return /^https?:\/\//i.test(url) ? url : undefined;
+}
+
+const LICENSE_FILE_PATTERNS: readonly RegExp[] = [
+  /^licen[cs]e$/i,
+  /^licen[cs]e\.(md|txt|markdown|rst)$/i,
+  /^licen[cs]e[-_.]/i,
+  /^copying(\.(md|txt|markdown|rst))?$/i,
+  /^unlicense(\.(md|txt|markdown|rst))?$/i,
+];
+
+/**
+ * Find the best licence text file inside `pkgDir`. Picks deterministically by
+ * matching `LICENSE_FILE_PATTERNS` in priority order, breaking ties by filename.
+ */
+function findLicenseFile(pkgDir: string): string | undefined {
+  const files = readdirSync(pkgDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => entry.name)
+    .sort(compareStrings);
+
+  for (const pattern of LICENSE_FILE_PATTERNS) {
+    const match = files.find((name) => pattern.test(name));
+    if (match !== undefined) {
+      return join(pkgDir, match);
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Walk the production dependency graph of `rootDir` (transitively from its
+ * `dependencies` and `optionalDependencies`), skipping `private` packages (like
+ * `was-web` and `@wallandshadow/*`) and validating that every shipped package
+ * has a redistributable licence and licence text.
+ *
+ * Walking `node_modules` directly avoids pulling in heavy archive/registry
+ * toolchains (`@npmcli/arborist` → `pacote` / `node-gyp` → `tar`) just to read
+ * metadata that is already installed on disk.
+ */
+export function scanProductionLicenses(rootDir: string): LicenseRecord[] {
+  const rootPkg = readPackageJson(rootDir);
+  const visitedDirs = new Set<string>();
+  const seenKeys = new Map<string, LicenseRecord>();
+  const missingDeps: string[] = [];
   const missingText: string[] = [];
   const unlicensed: string[] = [];
 
-  for (const [key, info] of Object.entries(packages)) {
-    // license-checker keys entries as `name@version`; prefer the explicit
-    // fields and fall back to splitting the key (scoped names contain '@', so
-    // split on the last one).
-    const atIndex = key.lastIndexOf('@');
-    const name = info.name ?? key.slice(0, atIndex);
-    const version = info.version ?? key.slice(atIndex + 1);
-    const licenseId = normalizeLicenseId(info.licenses);
-    const licenseText = (info.licenseText ?? '').trim();
+  const queue: Array<{ fromDir: string; depName: string; optional: boolean }> = [];
+  const enqueue = (fromDir: string, pkg: PackageJson) => {
+    const optionalSet = new Set(Object.keys(pkg.optionalDependencies ?? {}));
+    for (const depName of Object.keys(pkg.dependencies ?? {})) {
+      queue.push({ fromDir, depName, optional: optionalSet.has(depName) });
+    }
+    for (const depName of optionalSet) {
+      if (!(depName in (pkg.dependencies ?? {}))) {
+        queue.push({ fromDir, depName, optional: true });
+      }
+    }
+  };
+
+  enqueue(rootDir, rootPkg);
+
+  while (queue.length > 0) {
+    const item = queue.shift()!;
+    const resolvedDir = resolveInstalledPackageDir(item.fromDir, item.depName);
+    if (resolvedDir === undefined) {
+      if (!item.optional) {
+        missingDeps.push(`${item.depName} (from ${item.fromDir})`);
+      }
+      continue;
+    }
+
+    const realDir = realpathSync(resolvedDir);
+    if (visitedDirs.has(realDir)) {
+      continue;
+    }
+    visitedDirs.add(realDir);
+
+    const pkg = readPackageJson(realDir);
+    enqueue(realDir, pkg);
+
+    if (pkg.private === true) {
+      continue;
+    }
+
+    const name = pkg.name ?? item.depName;
+    const version = pkg.version ?? '0.0.0';
+    const key = `${name}@${version}`;
+    if (seenKeys.has(key)) {
+      continue;
+    }
+
+    const licenseId = extractLicenseId(pkg);
+    const licenseFile = findLicenseFile(realDir);
+    const licenseText = licenseFile === undefined ? '' : readFileSync(licenseFile, 'utf-8').trim();
 
     if (licenseId === 'UNLICENSED') {
-      unlicensed.push(`${name}@${version}`);
+      unlicensed.push(key);
     }
     if (licenseText === '') {
-      missingText.push(`${name}@${version}`);
+      missingText.push(key);
     }
 
-    records.push({ name, version, licenseId, repository: info.repository, licenseText });
+    seenKeys.set(key, {
+      name,
+      version,
+      licenseId,
+      repository: normalizeRepositoryUrl(pkg.repository),
+      licenseText,
+    });
   }
 
+  if (missingDeps.length > 0) {
+    fail(`installed packages missing for production dependencies: ${missingDeps.join(', ')}`);
+  }
   if (unlicensed.length > 0) {
     fail(`UNLICENSED (proprietary) packages cannot be redistributed: ${unlicensed.join(', ')}`);
   }
   if (missingText.length > 0) {
     fail(`no licence text found for: ${missingText.join(', ')}`);
   }
-  return records;
+
+  return [...seenKeys.values()];
 }
 
 /**
@@ -209,9 +351,8 @@ export function renderNoticesMarkdown(records: readonly LicenseRecord[]): string
   return lines.join('\n').trimEnd() + '\n';
 }
 
-async function generateNotices(rootDir: string): Promise<string> {
-  const packages = await runLicenseChecker(rootDir);
-  const records = toRecords(packages);
+function generateNotices(rootDir: string): string {
+  const records = scanProductionLicenses(rootDir);
   if (records.length === 0) {
     fail('licence scan returned no packages — expected the production dependencies of was-web');
   }
@@ -226,7 +367,7 @@ async function generateNotices(rootDir: string): Promise<string> {
  */
 export function thirdPartyNotices(): Plugin {
   let rootDir = process.cwd();
-  let cache: Promise<string> | undefined;
+  let cache: string | undefined;
 
   return {
     name: 'wallandshadow:third-party-notices',
@@ -241,15 +382,9 @@ export function thirdPartyNotices(): Plugin {
         return undefined;
       }
       if (cache === undefined) {
-        // Clear the cache if the scan fails so that, in `vite dev`, a fixed
-        // cause (e.g. a reinstalled dependency) is retried on the next request
-        // rather than the stale error persisting until the server restarts.
-        cache = generateNotices(rootDir).catch((err: unknown) => {
-          cache = undefined;
-          throw err;
-        });
+        cache = generateNotices(rootDir);
       }
-      return cache.then((markdown) => `export default ${JSON.stringify(markdown)};\n`);
+      return `export default ${JSON.stringify(cache)};\n`;
     },
   };
 }

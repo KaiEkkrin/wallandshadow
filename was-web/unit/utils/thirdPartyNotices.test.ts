@@ -1,7 +1,17 @@
-import { describe, it, expect } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterEach, describe, expect, it } from 'vitest';
 
 import { injectThirdPartyNotices } from '../../src/utils/thirdPartyNotices';
-import { renderNoticesMarkdown, type LicenseRecord } from '../../vite-plugins/third-party-notices';
+import {
+  extractLicenseId,
+  normalizeRepositoryUrl,
+  renderNoticesMarkdown,
+  scanProductionLicenses,
+  type LicenseRecord,
+} from '../../vite-plugins/third-party-notices';
 
 describe('injectThirdPartyNotices', () => {
   const doc = [
@@ -66,5 +76,138 @@ describe('renderNoticesMarkdown', () => {
     const md = renderNoticesMarkdown(tricky);
     // The text contains a run of 3 backticks, so the fence must be 4.
     expect(md).toContain('````');
+  });
+});
+
+describe('extractLicenseId', () => {
+  it('handles string, object, legacy array, and missing license fields', () => {
+    expect(extractLicenseId({ license: 'MIT' })).toBe('MIT');
+    expect(extractLicenseId({ license: { type: 'Apache-2.0' } })).toBe('Apache-2.0');
+    expect(extractLicenseId({ licenses: [{ type: 'MIT' }, 'ISC'] })).toBe('MIT / ISC');
+    expect(extractLicenseId({})).toBe('UNKNOWN');
+  });
+});
+
+describe('normalizeRepositoryUrl', () => {
+  it('normalises git+, git://, ssh, and shorthand repository formats', () => {
+    expect(normalizeRepositoryUrl({ url: 'git+https://github.com/org/repo.git' })).toBe(
+      'https://github.com/org/repo',
+    );
+    expect(normalizeRepositoryUrl('git://github.com/org/repo.git')).toBe(
+      'https://github.com/org/repo',
+    );
+    expect(normalizeRepositoryUrl('git@github.com:org/repo.git')).toBe(
+      'https://github.com/org/repo',
+    );
+    expect(normalizeRepositoryUrl('github:org/repo')).toBe('https://github.com/org/repo');
+    expect(normalizeRepositoryUrl('org/repo')).toBe('https://github.com/org/repo');
+    expect(normalizeRepositoryUrl(undefined)).toBeUndefined();
+  });
+});
+
+describe('scanProductionLicenses', () => {
+  const tempDirs: string[] = [];
+
+  function makeProject(): string {
+    const dir = mkdtempSync(join(tmpdir(), 'was-notices-test-'));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  function writePkg(
+    dir: string,
+    pkgJson: Record<string, unknown>,
+    licenseFile?: { name: string; content: string },
+  ): void {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'package.json'), JSON.stringify(pkgJson));
+    if (licenseFile !== undefined) {
+      writeFileSync(join(dir, licenseFile.name), licenseFile.content);
+    }
+  }
+
+  afterEach(() => {
+    for (const dir of tempDirs.splice(0)) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('walks transitive production dependencies, excludes dev/private packages, and tolerates cycles and missing optional deps', () => {
+    const root = makeProject();
+    writePkg(root, {
+      name: 'app',
+      version: '1.0.0',
+      private: true,
+      dependencies: { alpha: '^1.0.0', '@internal/private': '*' },
+      optionalDependencies: { 'not-installed-optional': '^1.0.0' },
+      devDependencies: { 'dev-only': '^1.0.0' },
+    });
+    writePkg(
+      join(root, 'node_modules/alpha'),
+      {
+        name: 'alpha',
+        version: '1.0.0',
+        license: 'MIT',
+        repository: 'git+https://github.com/example/alpha.git',
+        dependencies: { '@scope/beta': '^2.0.0' },
+      },
+      { name: 'LICENSE.md', content: 'MIT License (alpha)\n' },
+    );
+    writePkg(
+      join(root, 'node_modules/@scope/beta'),
+      {
+        name: '@scope/beta',
+        version: '2.0.0',
+        license: 'ISC',
+        dependencies: { alpha: '^1.0.0' }, // cycle back to alpha
+      },
+      { name: 'LICENSE', content: 'ISC License (beta)' },
+    );
+    writePkg(
+      join(root, 'node_modules/@internal/private'),
+      {
+        name: '@internal/private',
+        version: '0.0.1',
+        private: true,
+        dependencies: { gamma: '^1.0.0' },
+      },
+    );
+    writePkg(
+      join(root, 'node_modules/gamma'),
+      { name: 'gamma', version: '1.0.0', license: 'Apache-2.0' },
+      { name: 'COPYING', content: 'Apache 2.0' },
+    );
+    writePkg(
+      join(root, 'node_modules/dev-only'),
+      { name: 'dev-only', version: '1.0.0', license: 'MIT' },
+      { name: 'LICENSE', content: 'Should not be scanned' },
+    );
+
+    const records = scanProductionLicenses(root);
+    const names = records.map((r) => r.name).sort();
+    expect(names).toEqual(['@scope/beta', 'alpha', 'gamma']);
+    expect(records.find((r) => r.name === 'alpha')?.repository).toBe(
+      'https://github.com/example/alpha',
+    );
+  });
+
+  it('fails loudly when a package is UNLICENSED or lacks licence text', () => {
+    const unlicensedRoot = makeProject();
+    writePkg(unlicensedRoot, { name: 'app', private: true, dependencies: { prop: '^1.0.0' } });
+    writePkg(
+      join(unlicensedRoot, 'node_modules/prop'),
+      { name: 'prop', version: '1.0.0', license: 'UNLICENSED' },
+      { name: 'LICENSE', content: 'All rights reserved' },
+    );
+    expect(() => scanProductionLicenses(unlicensedRoot)).toThrow(/UNLICENSED/);
+
+    const missingTextRoot = makeProject();
+    writePkg(missingTextRoot, { name: 'app', private: true, dependencies: { bare: '^1.0.0' } });
+    writePkg(join(missingTextRoot, 'node_modules/bare'), {
+      name: 'bare',
+      version: '1.0.0',
+      license: 'MIT',
+    });
+    expect(() => scanProductionLicenses(missingTextRoot)).toThrow(/no licence text found/);
   });
 });

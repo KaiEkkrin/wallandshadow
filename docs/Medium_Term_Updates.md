@@ -45,6 +45,13 @@ When stable ships:
 4. Run `npm run test:server`.
 5. Remove the `@esbuild-kit/core-utils` [override](#overrides).
 
+### Hono 5
+
+Hono 5 is out, while Hono 4 receives security fixes until the end of April 2027.
+Upgrading is a major-version migration across `was-web/server/` (plus checking
+`hono-rate-limiter` and `@hono/node-server` compatibility). Plan and run the full
+server integration and E2E suites before cutting over.
+
 ### React Compiler lint rules
 
 `eslint-plugin-react-hooks` folds the React Compiler rules into `recommended`. Most pass
@@ -75,10 +82,8 @@ ranges would refuse. Each entry is temporary:
 | Override | Why | Remove when |
 | --- | --- | --- |
 | `@esbuild-kit/core-utils` → `esbuild` | The archived chain under drizzle-kit pins an esbuild with a dev-server CORS advisory ([GHSA-67mh-4wv8-2f99](https://github.com/advisories/GHSA-67mh-4wv8-2f99)). That pin also made Dependabot's security job fail with `security_update_not_possible`, because Dependabot treats esbuild as one dependency across the tree. | drizzle-kit drops the chain (see above) |
-| `minimatch` | [GHSA-g3hv-75wg-m249](https://github.com/advisories/GHSA-g3hv-75wg-m249) (DoS) is only fixed in a major that eslint, typescript-eslint and the npm libraries under license-checker don't accept yet. | Those parents' ranges admit the fixed major |
-| `glob` | [GHSA-3g3m-2fjr-6pw4](https://github.com/advisories/GHSA-3g3m-2fjr-6pw4) is only fixed in a major that the npm libraries under license-checker don't accept yet. | Those parents' ranges admit the fixed major |
 
-All of these reach dev tooling only; none ships in the server image or the bundle.
+This reaches dev tooling only; it does not ship in the server image or the bundle.
 
 ### Advisories we accept
 
@@ -86,9 +91,9 @@ An advisory goes here when no override can fix it and the vulnerable code can't 
 reached. Its Dependabot alert is dismissed as "vulnerable code is not actually used",
 pointing back to this table.
 
-| Package | Advisory | Why it's safe | Revisit when |
-| --- | --- | --- | --- |
-| `tar` 7.x | [GHSA-25mm-r35j-6hgm](https://github.com/advisories/GHSA-25mm-r35j-6hgm): synchronous extraction hangs on a damaged archive | Reached only through license-checker → `@npmcli/arborist` → pacote and node-gyp. license-checker reads the installed tree and never extracts an archive. The fix is only in tar 8, a rewritten API that pacote and node-gyp can't call, so overriding it would break them. | pacote and node-gyp accept tar 8 |
+_(None currently — replacing `license-checker-rseidelsohn` with the in-repo walker in
+`was-web/vite-plugins/third-party-notices.ts` removed `@npmcli/arborist` and `tar`
+from the tree.)_
 
 **Before overriding across a major**, check that the new version keeps the export shape
 callers expect. brace-expansion is the cautionary case: a major changed its export from a
