@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "pw": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@playwright/mcp@latest",
+        "--headless",
+        "--browser=chromium",
+        "--isolated"
+      ]
+    }
+  }
+}

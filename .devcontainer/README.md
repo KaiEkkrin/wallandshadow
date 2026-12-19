@@ -116,6 +116,8 @@ git -C ~/.config remote set-url origin git@github.com:KaiEkkrin/dot-config.git
 | `cargo` / `rustup` | rustup | `rustup update` |
 | `gh` (GitHub CLI) | apt, from cli.github.com | `sudo apt-get update && sudo apt-get install --only-upgrade gh` |
 | `gh stack` | gh extension (Dockerfile) | `gh extension upgrade gh-stack` |
+| `claude` (Claude Code CLI) | curl installer (Dockerfile) | `claude update` |
+| `agy` (Antigravity CLI) | curl installer (Dockerfile) | `agy update` |
 | `brew` itself | — | `brew update && brew upgrade` |
 
 Neovim opens with LazyVim (from dot-config). Mason installs LSPs on first use — neovim will prompt on first open.
@@ -291,6 +293,7 @@ The repository is mounted as a bind mount at `/workspaces/wallandshadow`. Cache 
 
 - `~/.config` → `.devcontainer/.config`
 - `~/.claude` → `.devcontainer/.claude`
+- `~/.gemini` → `.devcontainer/.gemini`
 - `~/.cache/ms-playwright` → `.devcontainer/.cache/ms-playwright`
 - `~/.local/share/nvim` → `.devcontainer/.local/share/nvim` (lazy.nvim plugins, Mason LSPs, treesitter parsers)
 - `~/.local/state/nvim` → `.devcontainer/.local/state/nvim` (undo, shada, lazy readme cache)

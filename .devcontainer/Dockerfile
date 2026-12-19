@@ -66,7 +66,7 @@ RUN NONINTERACTIVE=1 /bin/bash -c \
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
     | sh -s -- -y --no-modify-path
 
-# PATH: brew, cargo, claude local bin, plus inherited system path
+# PATH: brew, cargo, user local bin (claude, agy), plus inherited system path
 ENV PATH="/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin:/home/node/.cargo/bin:/home/node/.local/bin:${PATH}"
 
 # Install CLI tools via Homebrew
@@ -81,6 +81,9 @@ RUN echo 'eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"' >> ~/.bashrc \
 
 # Install Claude Code CLI as node user (native binary installs to ~/.local/bin)
 RUN curl -fsSL https://claude.ai/install.sh | bash
+
+# Install Antigravity CLI as node user (native binary installs to ~/.local/bin)
+RUN curl -fsSL https://antigravity.google/cli/install.sh | bash
 
 # GitHub CLI extensions. Runs as node, so they land in ~/.local/share/gh/extensions
 # (post-create.sh only replaces the nvim directories under ~/.local/share).

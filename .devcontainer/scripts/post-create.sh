@@ -25,6 +25,7 @@ DEVCONTAINER_DIR="/workspaces/wallandshadow/.devcontainer"
 # Create actual directories within .devcontainer
 mkdir -p "$DEVCONTAINER_DIR/.config"
 mkdir -p "$DEVCONTAINER_DIR/.claude"
+mkdir -p "$DEVCONTAINER_DIR/.gemini"
 mkdir -p "$DEVCONTAINER_DIR/.local/share/nvim"
 mkdir -p "$DEVCONTAINER_DIR/.local/state/nvim"
 
@@ -35,18 +36,20 @@ mkdir -p "$HOME/.cache" "$HOME/.local/share" "$HOME/.local/state"
 # Use $HOME instead of /home/node for Podman rootless compatibility
 # (updateRemoteUserUID may remap the node user's UID, but HOME stays /home/node)
 #
-# IMPORTANT: The Claude CLI installer (Dockerfile) creates ~/.claude as a real
-# directory during the image build. ln -sfn cannot replace a directory — it creates
-# the symlink *inside* the directory instead. We must remove any real directory
-# first so the symlink points where we expect. Same precaution for ~/.config and
-# the nvim data/state dirs (a previous container life may have populated them).
-for dir in "$HOME/.claude" "$HOME/.config" "$HOME/.local/share/nvim" "$HOME/.local/state/nvim"; do
+# IMPORTANT: The Claude and Antigravity CLI installers (Dockerfile) may create
+# ~/.claude or ~/.gemini as real directories during the image build. ln -sfn
+# cannot replace a directory — it creates the symlink *inside* the directory
+# instead. We must remove any real directory first so the symlink points where
+# we expect. Same precaution for ~/.config and the nvim data/state dirs (a
+# previous container life may have populated them).
+for dir in "$HOME/.claude" "$HOME/.gemini" "$HOME/.config" "$HOME/.local/share/nvim" "$HOME/.local/state/nvim"; do
     if [ -d "$dir" ] && [ ! -L "$dir" ]; then
         rm -rf "$dir"
     fi
 done
 ln -sfn "$DEVCONTAINER_DIR/.config" "$HOME/.config"
 ln -sfn "$DEVCONTAINER_DIR/.claude" "$HOME/.claude"
+ln -sfn "$DEVCONTAINER_DIR/.gemini" "$HOME/.gemini"
 mkdir -p "$DEVCONTAINER_DIR/.cache/ms-playwright"
 ln -sfn "$DEVCONTAINER_DIR/.cache/ms-playwright" "$HOME/.cache/ms-playwright"
 ln -sfn "$DEVCONTAINER_DIR/.local/share/nvim" "$HOME/.local/share/nvim"
@@ -54,6 +57,7 @@ ln -sfn "$DEVCONTAINER_DIR/.local/state/nvim" "$HOME/.local/state/nvim"
 
 echo "   ✅ \$HOME/.config -> .devcontainer/.config"
 echo "   ✅ \$HOME/.claude -> .devcontainer/.claude"
+echo "   ✅ \$HOME/.gemini -> .devcontainer/.gemini"
 echo "   ✅ \$HOME/.cache/ms-playwright -> .devcontainer/.cache/ms-playwright"
 echo "   ✅ \$HOME/.local/share/nvim -> .devcontainer/.local/share/nvim"
 echo "   ✅ \$HOME/.local/state/nvim -> .devcontainer/.local/state/nvim"
