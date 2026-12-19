@@ -44,6 +44,12 @@
     "S3_ACCESS_KEY": "wasdev",
     "S3_SECRET_KEY": "wasdevpass"
   },
+  // Forward host terminal capabilities into `devcontainer exec` sessions so TUIs
+  // (zellij, neovim, agy, claude) get 24-bit colour instead of falling back to xterm.
+  "remoteEnv": {
+    "TERM": "${localEnv:TERM:xterm-256color}",
+    "COLORTERM": "${localEnv:COLORTERM:truecolor}"
+  },
   "customizations": {
     "vscode": {
       "extensions": [
