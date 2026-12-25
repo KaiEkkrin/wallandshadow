@@ -1,0 +1,192 @@
+# 3D Maps Architecture Decision Record (ADR)
+
+- **Status:** Accepted (Phase 0 Spike — `#442`, Epic `#440`)
+- **Date:** 2026-12-25
+- **Supersedes / Relates to:** [GitHub Epic #440](https://github.com/KaiEkkrin/wallandshadow/issues/440), [Sub-issue #442](https://github.com/KaiEkkrin/wallandshadow/issues/442)
+- **Interactive Prototype:** `/dev/3d-sandbox` (`was-web/src/Dev3DSandbox.tsx`, `was-web/src/models/three3d/`)
+
+---
+
+## 1. Context
+
+Wall & Shadow is adding two new 3D map modes — **`square3d`** (grid of cubes) and **`hex3d`** (grid of pointy-top hexagonal prisms) — alongside the existing 2D Square and Hex maps (`#440`). The 3D renderer must:
+
+1. Stay completely isolated from the 2D `THREE.WebGLRenderer` (`src/models/three/`) stack.
+2. Deliver exact **semantic Line-of-Sight (LoS)** where visual darkness matches CPU move-legality checks with zero divergence and zero light leaks into sealed rooms.
+3. Scale smoothly to desktop Chromium browsers on Windows and Linux down to **RX 570 / Vega laptop APU** class GPUs (no hardware ray tracing required; Safari explicitly unsupported).
+4. Support a stylized, high-contrast tabletop aesthetic in builder ("see-everything") mode, 3-mode lighting (`see-everything`, `los-only`, `los-and-lights` with penumbra vs. umbra), foreground stippling around the focused target cell, and Blender `.glb` board-game piece tokens with `AnchorSphere` circular portrait cutouts.
+
+This ADR locks in the core rendering, LoS, projection, shading, and token-asset decisions validated in the `/dev/3d-sandbox` spike (`#442`).
+
+---
+
+## 2. Decision Summary
+
+| Area | Decision | Key Reason |
+| --- | --- | --- |
+| **Rendering Stack** | Three.js `0.188+` **`WebGPURenderer`** (`three/webgpu`) + **TSL** (`three/tsl`), imperative engine behind React wrapper | Native WebGPU + automatic WebGL2 fallback from a single TSL shader graph; zero R3F overhead; shared TypeScript data model with Hono server |
+| **Semantic LoS & Lighting** | **Analytical 3D Grid-DDA in TSL** (`square3d` 3-slab Amanatides-Woo + `hex3d` 4-slab Hex-Prism DDA) backed by a packed 2-bit RGBA8 `DataTexture`, paired with identical CPU DDA | **100% CPU-vs-GPU semantic parity** (zero mismatches across all test scenes), zero shadow-bias leaks, single-pass scaling to 8 viewers + 16 colored lights (`2.12 ms` uncapped on RX 9070), 128 KB GPU footprint for 64×64×8 maps |
+| **Face Occupancy Encoding** | 2 bits per canonical face (`0 = empty`, `1 = solid`, `2 = reserved translucent`) packed into `sizeX × (sizeY * sizeZ)` RGBA8 texture + infinite `Y=0` `defaultFloor` rule with explicit holes | Works identically on WebGPU WGSL and WebGL2 GLSL via `.level(0)` sampling; preserves forward compatibility for future windowed/translucent walls without committing to them in Phase 1 |
+| **Projection Defaults** | **Narrow-FOV Perspective (`32°` FOV, `50°` pitch)** default Diablo-style view, with toggleable `diablo-ortho`, `top-down`, and `free` modes | Clear multi-level depth separation (pits, balconies, towers) without wide-angle distortion; easy switching & `Reset View` |
+| **Foreground Occlusion Aid** | **4×4 Ordered Bayer Screen-Door Stippling** in TSL (`corridor` cone default, `depth-plane` and `y-slice` options) | Zero alpha-sorting artifacts, strictly visual (never alters DDA occupancy or leaks out-of-LoS geometry) |
+| **Stylized Look** | **Tabletop Diorama** default (angled warm key + cool fill + hemisphere + orientation contrast + base cavity AO + beveled edge accents), with **Luminous Rim / Reverse-AO** and **Toon / Ink-Edge** presets | High contrast and unambiguous wall/floor orientation in "see-everything" mode with basic instanced geometry and zero decorative clutter |
+| **Token Pipeline** | Standard **glTF 2.0 `.glb`** loaded via `GLTFLoader` with named **`AnchorSphere`** node + screen-space circular sprite projection; sizes `1..4` (`size` cells tall; cell-anchored for `1,3`, vertex-anchored for `2,4`) | Artists can author miniature pieces in Blender around an `AnchorSphere` with zero custom code |
+
+---
+
+## 3. ADR-1: Renderer Backend & Capability Floor
+
+### Decision
+- Use **Three.js `WebGPURenderer`** (`three/webgpu`) and **Three Shading Language (TSL)** (`three/tsl`) for all 3D maps (`three@^0.188.0`).
+- Keep all 3D rendering code under `was-web/src/models/three3d/` and UI under `was-web/src/components/map3d/` (plus dev sandbox `was-web/src/Dev3DSandbox.tsx`), with **zero imports** from the 2D stack (`src/models/three/`).
+- Do not introduce legacy GLSL `ShaderMaterial` or `onBeforeCompile` hooks.
+
+### Capability Floor & Fallback
+- **Primary path:** Chromium (Windows / Linux) with hardware WebGPU.
+- **Compatibility path:** `WebGPURenderer` automatically compiles the exact same TSL node graphs to WebGL2 GLSL when WebGPU is unavailable (verified via `forceWebGL: true` in `/dev/3d-sandbox` with identical visuals and 100% CPU/GPU DDA parity).
+- **Unsupported platforms:** Safari and devices lacking WebGL2/WebGPU will display a clear unsupported-browser message when opening a 3D map (per `#440`).
+- **Lifecycle rule:** Always `await renderer.init()` before rendering, guard against React StrictMode / unmount races, cancel or fence in-flight async GPU readbacks before `renderer.dispose()`, and maintain single-owner `.dispose()` cleanup for every `BufferGeometry`, `Material`, `Texture`, `RenderTarget`, and `InstancedMesh`.
+
+### Production Isolation of `/dev/3d-sandbox`
+- `/dev/3d-sandbox` is enabled automatically in `import.meta.env.DEV` and optionally in local preview builds via `VITE_ENABLE_3D_SANDBOX=true`.
+- Default production builds (`npm run build`) statically eliminate the lazy import so zero sandbox code or assets ship to production.
+
+---
+
+## 4. ADR-2: Semantic Line-of-Sight & Lighting (Grid-DDA vs. Cubemap Shadows)
+
+### Coordinate & Canonical Face Packing
+All 3D coordinates are **Three.js Y-up right-handed `(x, y, z)`**:
+- **`square3d`**: Unit cubes (`1×1×1`). Each cell `(x, y, z)` owns 3 canonical faces:
+  - `R` (`f0`): `X-` vertical wall separating `(x-1, y, z)` and `(x, y, z)`
+  - `G` (`f1`): `Z-` vertical wall separating `(x, y, z-1)` and `(x, y, z)`
+  - `B` (`f2`): unused (`0`)
+  - `A` (`floor`): `Y-` horizontal floor separating `(x, y-1, z)` and `(x, y, z)`
+- **`hex3d`**: Pointy-top hexagonal prisms with apothem `0.5`, circumradius `R = 1 / √3`, center-to-center distance `1.0`, height `1.0`. Each axial cell `(q, y, r)` (`x=q, z=r`) owns 4 canonical faces:
+  - `R` (`f0`): vertical wall toward `(+1, 0)`, normal `(1, 0)`
+  - `G` (`f1`): vertical wall toward `(0, +1)`, normal `(0.5, √3/2)`
+  - `B` (`f2`): vertical wall toward `(-1, +1)`, normal `(-0.5, √3/2)`
+  - `A` (`floor`): hexagonal `Y-` horizontal floor separating `(q, y-1, r)` and `(q, y, r)`
+
+Each channel stores a 2-bit value encoded with wide quantization margins (`0 → 0`, `1 → 128`, `2 → 255`; decoded as `floor(val * 2.0 + 0.5)`):
+- `0`: empty (sight & movement pass)
+- `1`: solid (blocks both sight & movement)
+- `2`: reserved translucent (blocks movement, sight passes — verified in `occlusion-gauntlet`)
+
+The bounded map grid is packed into a standard 2D RGBA8 `THREE.DataTexture` of dimensions `sizeX × (sizeY * sizeZ)` (`NearestFilter`, no mipmaps). Outside the finite bounds, querying `floor` at `y === 0` returns `1` when `defaultFloor` is enabled and `0` otherwise; inside the bounds, `Y=0` starts populated with `1` and explicit floor holes simply store `0`.
+
+> **WGSL Uniformity Rule:** Inside TSL `Loop(...)` blocks with fragment-dependent early `Break()`, texture lookups MUST use `.level(float(0.0))` (compiling to `textureSampleLevel` in WGSL and `textureLod` in GLSL). Plain `textureSample` fails WGSL uniformity validation.
+
+### Exact CPU / GPU Semantic Parity
+Both `square3d` (3-slab Amanatides-Woo DDA) and `hex3d` (exact 4-slab Hex-Prism DDA along `n0`, `n1`, `n2`, `Y`) share an identical tiny fixed asymmetric ray-origin bias:
+
+```ts
+DDA_ORIGIN_BIAS = (0.0017, 0.0011, 0.0023)
+```
+
+**Why this matters:** During the spike, our live GPU readback parity test caught a 2-cell discrepancy on `hex-citadel`: rays traveling at exact multiples of 30° between hex centers ride *coplanar* with a shared hex wall (`f2`), causing `float64` (CPU) and `float32` (GPU) to tie-break opposite sides of the wall. Applying the shared asymmetric bias separates all slab intersections by `~10⁻³` (10,000× larger than `float32` ULP) while shifting rays by less than 0.2% of a cell, achieving **100.0% CPU-vs-GPU parity (`0` mismatches across all 5 scenes and both WebGPU & WebGL2 backends)**.
+
+### Measured Benchmarks — AMD Radeon RX 9070 (RDNA 4 / RADV Vulkan, 1280×800)
+
+Measured via `/dev/3d-sandbox` automated benchmark suite inside the AMD GPU dev container (`Mesa 25.0.7`, `Chromium`, `1280×800`, DPR `1`):
+- **Uncapped GPU (ms):** 16 back-to-back full-resolution offscreen renders synchronized with a 1×1 GPU readback fence (reveals true GPU cost below the 60 Hz VSync ceiling).
+- **Parity:** Real offscreen GPU `readRenderTargetPixelsAsync` compared per-cell against CPU `isCellVisibleToAnyViewer`.
+
+#### WebGPU Backend (`WebGPURenderer` native)
+
+| Scenario | Grid | Mode | LoS Method | Uncapped GPU (ms) | Draw Calls | Instances (W/F) | CPU/GPU Parity |
+| --- | --- | --- | --- | ---: | ---: | ---: | --- |
+| Square Keep — See-Everything (Diorama) | `square3d` | `see-everything` | `grid-dda` | **0.32** | 14 | 154 / 267 | 16/16 (100%) |
+| Square Keep — LoS Only (4 viewers) | `square3d` | `los-only` | `grid-dda` | **0.49** | 16 | 154 / 267 | 16/16 (100%) |
+| Square Keep — LoS Only (4 viewers) | `square3d` | `los-only` | `cubemap-shadows` | **0.66** | 18 | 154 / 267 | 16/16 (100%) |
+| Square Keep — LoS + 4 Colored Lights | `square3d` | `los-and-lights` | `grid-dda` | **0.76** | 19 | 154 / 267 | 16/16 (100%) |
+| Hex Citadel — LoS Only (4 viewers) | `hex3d` | `los-only` | `grid-dda` | **0.48** | 17 | 109 / 118 | 14/14 (100%) |
+| Occlusion Gauntlet — Edge-Case Torture | `square3d` | `los-only` | `grid-dda` | **0.45** | 13 | 196 / 266 | 41/41 (100%) |
+| Stress Square 48×48×5 (8 viewers) | `square3d` | `los-only` | `grid-dda` | **1.65** | 19 | 2,718 / 3,489 | 49/49 (100%) |
+| Stress Square 48×48×5 (4 cubemap cap) | `square3d` | `los-only` | `cubemap-shadows` | **0.72** | 19 | 2,718 / 3,489 | 49/49 (100%) |
+| Stress Square 48×48×5 (8 viewers + 16 lights) | `square3d` | `los-and-lights` | `grid-dda` | **2.12** | 20 | 2,718 / 3,489 | 49/49 (100%) |
+| Stress Hex R=16 (8 viewers) | `hex3d` | `los-only` | `grid-dda` | **1.79** | 24 | 757 / 1,039 | 12/12 (100%) |
+
+#### WebGL2 Fallback Backend (`WebGPURenderer({ forceWebGL: true })`)
+
+| Scenario | Grid | Mode | LoS Method | Uncapped GPU (ms) | Draw Calls | CPU/GPU Parity |
+| --- | --- | --- | --- | ---: | ---: | --- |
+| Square Keep — See-Everything (Diorama) | `square3d` | `see-everything` | `grid-dda` | **1.04** | 17 | 16/16 (100%) |
+| Square Keep — LoS Only (4 viewers) | `square3d` | `los-only` | `grid-dda` | **1.05** | 18 | 16/16 (100%) |
+| Square Keep — LoS + 4 Colored Lights | `square3d` | `los-and-lights` | `grid-dda` | **1.05** | 21 | 16/16 (100%) |
+| Hex Citadel — LoS Only (4 viewers) | `hex3d` | `los-only` | `grid-dda` | **1.04** | 17 | 14/14 (100%) |
+| Stress Square 48×48×5 (8 viewers + 16 lights) | `square3d` | `los-and-lights` | `grid-dda` | **2.11** | 20 | 49/49 (100%) |
+| Stress Hex R=16 (8 viewers) | `hex3d` | `los-only` | `grid-dda` | **2.08** | 24 | 12/12 (100%) |
+
+### Why Grid-DDA Won Decisively Over Hardware Cubemap Shadows
+1. **Semantic correctness:** Cubemap shadows exhibit distance attenuation (far visible rooms fade to dark), self-shadowing unless tokens disable `castShadow`, and shadow-bias light leaks along thin wall seams (`06-square-cubemap` vs. `04-square-los-dda`). Grid-DDA produces razor-sharp architectural edges with zero leaks into sealed vaults and 100% parity with CPU move legality.
+2. **Multi-viewer & placed-light scaling:** Cubemap shadows require 6 shadow passes per dynamic light source and quickly hit GPU texture/pass budgets past 3–4 lights. Grid-DDA renders 8 simultaneous viewers + 16 colored shadow-casting lights in a single pass (~20 draw calls total). Note that in the static benchmark above, cubemap shadow maps weren't moving; moving 4–8 tokens simultaneously incurs 24–48 extra shadow passes per frame.
+3. **Hex-prism parity at zero extra cost:** The 4-slab Hex-Prism DDA ran at `0.48 ms` on `hex-citadel` and `1.79 ms` on `stress-hex` — virtually identical to `square3d` (`0.49 ms` / `1.65 ms`).
+4. **3-Option Lighting Model (`#440`):** Grid-DDA trivially cleanly separates:
+   - **Out-of-LoS (Semantic Umbra):** `rgb(0, 0, 0)` — strictly non-movable.
+   - **In-LoS, unlit by placed lights (Non-Semantic Penumbra):** Cool muted stylized tint (`~20%` luminance) — clearly readable and movable.
+   - **In-LoS, lit by placed lights:** Full colored light accumulation from shadow-tested placed lights.
+
+### Extrapolation to RX 570 & Vega Laptop APU (Pending Direct Hardware Run)
+Based on shader throughput ratios (RX 9070 vs. RX 570 ~4–5×, vs. Vega 8 APU ~12–15×):
+- **Typical dungeon (`square-rooms` / `hex-citadel`, 4 viewers + 4 lights):** `0.76 ms` on RX 9070 → estimated `3–4 ms` on RX 570 (~250 FPS), `9–12 ms` on Vega 8 APU (**>60 FPS**).
+- **Worst-case 48×48×5 stress dungeon (8 viewers + 16 lights):** `2.12 ms` on RX 9070 → estimated `9–11 ms` on RX 570 (**>60 FPS**), `25–32 ms` on Vega 8 APU (30–40 FPS; easily kept >60 FPS in production via coarse light-range culling / spatial light binning in Phase 3 `#451` and capping `devicePixelRatio` to `1` on integrated GPUs).
+
+---
+
+## 5. ADR-3: Projection & Foreground Stippling
+
+### Camera & Projection Defaults
+- **Default (`diablo-persp`):** Narrow-FOV perspective (**32° FOV**, **50° pitch**, rotatable yaw, smooth scroll zoom). Visual side-by-side comparison (`01-square-diorama` vs. `10-square-ortho`) confirmed that 32° perspective preserves crisp architectural readability while making vertical elevation (Y=-1 pits, Y=0 ground, Y=1 balconies, Y=2 decks) immediately legible — whereas pure orthographic flattens vertical layers into ambiguous overlaps.
+- **Additional modes:** `diablo-ortho` (matching framing), `top-down` (89.2° overhead), and `free` (unlocked pitch/yaw). Switching modes resets/re-frames cleanly, and `PageUp`/`PageDown` steps the active target `Y` plane.
+
+### Foreground Screen-Door Stippling
+- Implemented via a 4×4 ordered Bayer dither threshold in `screenCoordinate.xy` using TSL `Discard(...)`.
+- Default mode: **`corridor`** (conical/cylindrical sightline corridor from camera to `uTargetPos`, fading walls and tokens strictly closer than `uTargetPos` while keeping the `Y <= targetY` floor solid).
+- Additional modes tested: `depth-plane` and `y-slice` (especially effective in `top-down` mode to turn upper floors into translucent lacework over the active `Y` level).
+- **Invariant:** Stippling is strictly a fragment-display aid; it never modifies the occupancy texture, never reveals out-of-LoS geometry, and never affects move legality.
+
+---
+
+## 6. ADR-4: Stylized Shading & Geometry Snapping
+
+- **Default builder look (`diorama`):** Warm off-axis directional key (`normalize(0.52, 0.80, 0.30)`) + cool opposite fill (`normalize(-0.62, 0.45, -0.64)`) + sky/ground hemisphere + face-orientation contrast (horizontal floors > X-facing walls > Z-facing walls) + subtle wall-base crease AO + crisp beveled edge & wall-top highlights.
+- **Alternative TSL style presets validated in sandbox:**
+  - **`luminous` (Reverse-AO / Glowing Rim):** Deep charcoal interior faces with luminous cyan/gold outer seams and wall caps — dramatic "3D tabletop hologram / Star Trek 3D chess" readability against a dark void.
+  - **`toon` (Cel / Ink-Edge):** 3-band quantized diffuse + dark ink outlines along UV borders and Fresnel silhouettes.
+- **Zero corner-joint combinatorics:** Instanced wall boxes overlap their mathematical edge width by `WALL_THICKNESS * 0.96` (`0.08` world units thick), snapping 90° square junctions and 120° hex junctions cleanly without gaps or bespoke corner meshes.
+
+---
+
+## 7. ADR-5: Token `.glb` Asset & `AnchorSphere` Contract
+
+- Production 3D token silhouettes use standard **glTF 2.0 binary (`.glb`)** files authored in Blender (verified with `was-web/src/models/three3d/assets/token-pawn.glb` loaded via `GLTFLoader`).
+- **Required node contract:** Every token `.glb` includes a mesh node named **`AnchorSphere`** positioned where the token's circular portrait belongs.
+- On load, the token loader computes `AnchorSphere`'s local bounding sphere (`center`, `radius`) and scales it by the token's `size` (`1 | 2 | 3 | 4`).
+- Each frame, the renderer projects `AnchorSphere`'s world center and edge radius to screen coordinates and renders the circular token portrait cutout directly over it — gated by semantic LoS at `anchorWorldCenter` so out-of-LoS enemy portraits are never leaked.
+- **Footprints & vertical height:** A token of `size` occupies `size` vertical cells (`y..y+size-1`). Sizes `1` and `3` are cell-anchored; sizes `2` and `4` are vertex-anchored (no left/right handedness). Placement rejects any interior vertical wall OR interior horizontal floor/ceiling intersection.
+
+---
+
+## 8. Running Cross-Hardware Benchmarks (RX 570 / Vega APU / Windows / Linux)
+
+To test the exact same 10-case benchmark suite and visual presets on another machine (e.g., an RX 570 PC) without running PostgreSQL or the Hono API server:
+
+```bash
+cd was-web
+
+# Option A: Dev server
+npm run dev:vite
+# Open http://localhost:5000/dev/3d-sandbox
+
+# Option B: Standalone static preview bundle (copy was-web/build/ to any test machine!)
+VITE_ENABLE_3D_SANDBOX=true npm run build
+npm run preview -- --host
+# Open http://<host>:4173/dev/3d-sandbox
+```
+
+Inside `/dev/3d-sandbox`:
+1. Click **Run Full Benchmark Matrix (10 Cases)** to capture real GPU burst timings, VSync FPS, draw calls, and CPU/GPU DDA parity.
+2. Click **Copy Markdown** or **Download JSON** to record results for comparison against the RX 9070 baseline above.
+3. Toggle **WebGPU** vs. **WebGL2 Fallback** to verify compatibility on older drivers.
+4. All settings persist in URL query parameters (`?scene=...&style=...&lighting=...&losMethod=...&camera=...&stipple=...&backend=...&hud=0`) for repeatable screenshots.
