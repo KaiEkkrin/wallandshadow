@@ -159,21 +159,48 @@ Open **http://localhost:5000** — the Vite dev server proxies `/api/*` and `/ws
 
 ## GPU Configuration (Optional)
 
-GPU support enables hardware-accelerated WebGL rendering for Playwright tests. **This is optional** — the dev container works fine without GPU support (only the WebGL-specific Playwright test will fail).
+GPU support enables hardware-accelerated WebGL2 and WebGPU rendering for headless Playwright tests and visual verification inside the container. **This is optional** — the dev container works fine without GPU support (your host browser always uses your host GPU natively when visiting `http://localhost:5000`, and Playwright falls back to SwiftShader inside the container).
 
 ### Quick Setup
 
-The repository includes three dev container configurations. VS Code will present a picker when you have multiple configurations available. Press `F1` → **"Dev Containers: Open Folder in Container"** to choose:
+The repository includes three dev container configurations:
 
 | Configuration | File | When to use |
 | --- | --- | --- |
-| Wall & Shadow Development | `.devcontainer/devcontainer.json` | Default — no GPU |
+| Wall & Shadow Development | `.devcontainer/devcontainer.json` | Default — no GPU (SwiftShader fallback) |
+| Wall & Shadow Development (AMD GPU) | `.devcontainer/amd/devcontainer.json` | AMD (and Intel) GPUs via `/dev/dri` (Mesa + Vulkan RADV/ANV) |
 | Wall & Shadow Development (NVIDIA GPU) | `.devcontainer/nvidia/devcontainer.json` | NVIDIA GPU with CDI |
-| Wall & Shadow Development (AMD GPU) | `.devcontainer/amd/devcontainer.json` | AMD GPU with ROCm |
 
-After switching configuration, rebuild the container: `F1` → **"Dev Containers: Rebuild Container"**
+**VS Code:** Press `F1` → **"Dev Containers: Open Folder in Container"** to choose a configuration, then rebuild (`F1` → **"Dev Containers: Rebuild Container"**).
+
+**Terminal (`devcontainer` CLI):** Pass `--config` with the GPU config path. If a container from another config (e.g. the default non-GPU config) is already running, remove it first so its published ports (`3000`/`5000`/`9000`/`9001`/`9323`) do not collide:
+
+```bash
+# 1. If switching from another config, remove the existing container first
+#    (all persistent data lives in .devcontainer/ on the host bind mount)
+podman ps --filter "label=devcontainer.local_folder=$(pwd)"
+podman rm -f <container_id_or_name>
+
+# 2. Build and start with the AMD GPU config
+devcontainer build --workspace-folder . --config .devcontainer/amd/devcontainer.json
+devcontainer up --workspace-folder . --config .devcontainer/amd/devcontainer.json --remove-existing-container
+
+# 3. Connect (pass --config so exec targets the GPU container)
+devcontainer exec --workspace-folder . --config .devcontainer/amd/devcontainer.json tmux
+```
 
 ### Requirements by GPU Type
+
+**AMD (and Intel) on Linux (Mesa + Vulkan via `/dev/dri`):**
+
+- Stock Linux kernel DRM driver (`amdgpu` / `i915` / `xe`) — **ROCm and `/dev/kfd` are not required** for WebGL2 or WebGPU.
+- The container image installs `mesa-vulkan-drivers` (RADV for AMD, ANV for Intel), `vulkan-tools`, and `mesa-utils`.
+- `.devcontainer/amd/devcontainer.json` passes `--device=/dev/dri`, `--group-add=keep-groups` (preserves host `video`/`render` group membership across rootless Podman's `--userns=keep-id`), and `--security-opt=label=disable` (allows access to `/dev/dri/*` on SELinux-enforcing Fedora hosts).
+- Verify `/dev/dri` exists on the host: `ls -la /dev/dri` (should show `renderD128` etc.). If your distro sets `renderD*` to `0660`, ensure your host user is in `video` and `render` groups:
+  ```bash
+  sudo usermod -aG video,render $USER
+  # Log out and back in for group membership to take effect
+  ```
 
 **NVIDIA (Linux with Podman):**
 
@@ -186,30 +213,30 @@ After switching configuration, rebuild the container: `F1` → **"Dev Containers
   ```
 - Verify: `nvidia-ctk cdi list` should show `nvidia.com/gpu=0` (or similar)
 
-**AMD (Native Linux with ROCm):**
-
-- AMD GPU with ROCm support
-- ROCm drivers installed on Linux host ([installation guide](https://rocm.docs.amd.com/projects/install-on-linux/en/latest/))
-- Host user in `video` and `render` groups:
-  ```bash
-  sudo usermod -aG video,render $USER
-  # Log out and back in for group membership to take effect
-  ```
-- Verify GPU access: `ls -la /dev/dri /dev/kfd`
-
 ### Verifying GPU Access
+
+**AMD (Vulkan + Playwright WebGL2 & WebGPU):**
+
+From the host (or run the inner commands directly inside the container):
+
+```bash
+devcontainer exec --workspace-folder . --config .devcontainer/amd/devcontainer.json bash -lc '
+  ls -la /dev/dri &&
+  echo "=== VULKAN ===" &&
+  vulkaninfo --summary &&
+  echo "=== PLAYWRIGHT GPU PROBE ===" &&
+  node .agents/skills/3d-visual-verify/scripts/probe-gpu.mjs
+'
+```
+
+Look for:
+- `vulkaninfo --summary` listing your discrete AMD GPU (`driverName = radv`, `PHYSICAL_DEVICE_TYPE_DISCRETE_GPU`).
+- `probe-gpu.mjs` (`chromium-webgpu-vulkan`) showing your AMD GPU in `webgl2.renderer` (e.g. `ANGLE (AMD, Vulkan ..., radv)`), `webgpu.vendor: "amd"`, and `computeOk: true`.
 
 **NVIDIA:**
 
 ```bash
 nvidia-smi
-```
-
-**AMD:**
-
-```bash
-ls -la /dev/dri /dev/kfd
-groups   # should include video and render
 ```
 
 ---
@@ -379,10 +406,11 @@ npm install
 
 **AMD**:
 
-- Verify ROCm: `rocm-smi` on the host
-- Verify devices: `ls -la /dev/dri /dev/kfd`
-- Ensure your host user is in `video` and `render` groups
-- Make sure you selected the **AMD GPU** configuration; rebuild after switching
+- Verify `/dev/dri` is mounted inside the container: `ls -la /dev/dri` (should show `renderD128` etc.)
+- Verify Vulkan sees the GPU inside the container: `vulkaninfo --summary` (should list `driverName = radv`)
+- Run the Playwright probe: `node .agents/skills/3d-visual-verify/scripts/probe-gpu.mjs` (check `chromium-webgpu-vulkan` reports `vendor: "amd"` and `computeOk: true`)
+- Ensure you built and started with `--config .devcontainer/amd/devcontainer.json` (and removed any old non-GPU container first)
+- If `/dev/dri/renderD*` is `0660` on your host, ensure your host user is in `video` and `render` groups (`.devcontainer/amd/devcontainer.json` preserves them with `--group-add=keep-groups`)
 
 ### Changes Not Reflecting in Browser
 
