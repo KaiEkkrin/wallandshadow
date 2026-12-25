@@ -20,6 +20,14 @@ fi
 EOF
 fi
 
+# Wire git to use gh as its credential helper whenever persisted gh credentials
+# exist. ~/.config/gh persists across rebuilds (.devcontainer/.config/gh), while
+# ~/.gitconfig is ephemeral inside the container. `gh auth setup-git` reads
+# hosts.yml locally (no network call) and is idempotent.
+if command -v gh > /dev/null 2>&1 && [ -s "$HOME/.config/gh/hosts.yml" ]; then
+    gh auth setup-git || echo "   ⚠️  gh auth setup-git failed"
+fi
+
 # Start PostgreSQL (idempotent — skips if already running)
 # pg_ctl status checks the PID in postmaster.pid, but after a container rebuild the
 # PID may have been reused by a different process (e.g. VS Code's node). Detect this
