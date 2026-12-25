@@ -190,7 +190,7 @@ reports `security_update_not_possible` and the job goes red on `main`. An
 weekly and builds the dev container image. `npm ci` installs the lockfile exactly, so it
 doesn't test new package releases. It catches what floats: base images, the unpinned
 `pip install ansible ansible-lint`, the runner image, and the dev container's `curl | bash`,
-`brew`, `playwright install-deps` and `gh extension` installs. Alongside it, **the
+release binary, global npm, `playwright install-deps` and `gh extension` installs. Alongside it, **the
 image-scan workflow** (`.github/workflows/image-scan.yml`) runs a weekly Grype scan of the
 production image, reporting fixable HIGH and CRITICAL vulnerabilities to the Security tab.
 
@@ -207,6 +207,7 @@ advisories now and then:
 | `@devcontainers/cli` version | `.github/workflows/early-warning.yml` |
 | actionlint image | `.github/workflows/ci.yml` |
 | RustFS | `ARG RUSTFS_VERSION` in `.devcontainer/Dockerfile` and the image tag in `.github/workflows/ci.yml`. Move both together. Dev and CI only. |
+| Helix (`hx`), `marksman`, `terraform-ls` | `ARG HELIX_VERSION`, `ARG MARKSMAN_VERSION`, `ARG TERRAFORM_LS_VERSION` in `.devcontainer/Dockerfile`. Dev container only. |
 | PostgreSQL major in CI | The service image in `.github/workflows/ci.yml` |
 | `caddy_series` | `ansible/vars/main.yml`; see [SERVER_OPERATIONS.md](SERVER_OPERATIONS.md#moving-caddy-to-a-new-minor-series) |
 | `server_image` | `infra/terraform.tfvars`; see [SERVER_OPERATIONS.md](SERVER_OPERATIONS.md#rebuilding) |

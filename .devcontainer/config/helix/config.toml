@@ -1,0 +1,8 @@
+# Seeded into ~/.config/helix/config.toml on first container setup if absent.
+# Persisted across container rebuilds in .devcontainer/.config/helix/config.toml.
+
+[editor]
+true-color = true
+
+[editor.soft-wrap]
+enable = true

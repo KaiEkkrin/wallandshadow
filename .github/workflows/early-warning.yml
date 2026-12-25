@@ -2,8 +2,8 @@
 # Early warning — breakage that arrives without a commit of ours:
 #   - a download or image the dev container needs disappearing or changing
 #     (a fresh runner re-fetches all of them, including the curl | bash,
-#     brew, `playwright install-deps` and gh extension installs; MinIO's
-#     removal would have failed here the week it happened),
+#     release binary, global npm, `playwright install-deps` and gh extension
+#     installs; MinIO's removal would have failed here the week it happened),
 #   - CI failing on something that floats: the lockfile installs exactly,
 #     but the node, postgres and caddy images, the runner image and the
 #     unpinned `pip install ansible ansible-lint` move on their own.

@@ -44,8 +44,8 @@
     "IS_LOCAL_DEV": "true",
     "FORCE_COLOR": "true",
     "LANG": "C.UTF-8",
-    "EDITOR": "nvim",
-    "VISUAL": "nvim",
+    "EDITOR": "hx",
+    "VISUAL": "hx",
     // PostgreSQL: data directory (pg_ctl and psql pick this up automatically)
     "PGDATA": "/workspaces/wallandshadow/.devcontainer/.pgdata",
     "DATABASE_URL": "postgresql://was:wasdev@localhost:5432/wallandshadow",
@@ -56,7 +56,7 @@
     "S3_SECRET_KEY": "wasdevpass"
   },
   // Forward host terminal capabilities into `devcontainer exec` sessions so TUIs
-  // (zellij, neovim, agy, claude) get 24-bit colour instead of falling back to xterm.
+  // (tmux, hx, agy, claude) get 24-bit colour instead of falling back to xterm.
   "remoteEnv": {
     "TERM": "${localEnv:TERM:xterm-256color}",
     "COLORTERM": "${localEnv:COLORTERM:truecolor}"
