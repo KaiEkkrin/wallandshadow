@@ -40,6 +40,7 @@ import {
   vec2,
   vec3,
   vec4,
+  viewportUV,
 } from 'three/tsl';
 
 import {
@@ -102,8 +103,9 @@ export function losMethodToIndex(method: LosMethod): number {
 export function stippleModeToIndex(mode: StippleMode): number {
   if (mode === 'off') return 0;
   if (mode === 'corridor') return 1;
-  if (mode === 'depth-plane') return 2;
-  return 3;
+  if (mode === 'corridor-50') return 2;
+  if (mode === 'depth-plane') return 3;
+  return 4;
 }
 
 export function createSandboxUniforms(grid: OccupancyGrid3D): SandboxShaderUniforms {
@@ -144,6 +146,8 @@ export function createSandboxUniforms(grid: OccupancyGrid3D): SandboxShaderUnifo
 export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
   wallMaterial: MeshStandardNodeMaterial;
   floorMaterial: MeshStandardNodeMaterial;
+  wallJointMaterial: MeshStandardNodeMaterial;
+  floorJointMaterial: MeshStandardNodeMaterial;
   translucentWallMaterial: MeshStandardNodeMaterial;
   parityOverlayMaterial: MeshBasicNodeMaterial;
   createParityReadbackMaterial: (probePositionsTex: THREE.DataTexture) => MeshBasicNodeMaterial;
@@ -444,7 +448,7 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
       const toFrag = worldP.sub(cameraPosition);
       const fragAlong = dot(toFrag, viewDir);
 
-      // Mode 1: Corridor cone from camera to target cell (walls/tokens closer than target)
+      // Mode 1: Fixed-world Corridor Cone (+50% wider: inner 1.72, outer 3.98 world units)
       If(uStippleMode.lessThan(1.5), () => {
         const isAboveBaseFloor = isFloorFlag.lessThan(0.5).or(worldP.y.greaterThan(uTargetPos.y.add(0.35)));
         If(isAboveBaseFloor, () => {
@@ -452,14 +456,29 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
           If(closerMargin.greaterThan(0.0), () => {
             const closestOnRay = cameraPosition.add(viewDir.mul(fragAlong));
             const radialDist = length(worldP.sub(closestOnRay));
-            const radialMask = float(1.0).sub(smoothstep(1.15, 2.65, radialDist));
+            const radialMask = float(1.0).sub(smoothstep(1.72, 3.98, radialDist));
             const depthMask = smoothstep(0.0, 1.2, closerMargin);
             fadeAmount.assign(radialMask.mul(depthMask).mul(0.78));
           });
         });
       })
-        // Mode 2: Depth-plane cut (everything closer than target along camera forward)
+        // Mode 2: Viewport-Proportional Corridor Cone (~50% of visible viewport area at every zoom level)
+        // Ellipse ||(viewportUV - 0.5) * 2|| <= sqrt(2 / pi) ≈ 0.798 covers exactly 50% of viewport area.
         .ElseIf(uStippleMode.lessThan(2.5), () => {
+          const isAboveBaseFloor = isFloorFlag.lessThan(0.5).or(worldP.y.greaterThan(uTargetPos.y.add(0.35)));
+          If(isAboveBaseFloor, () => {
+            const closerMargin = targetDist.sub(0.55).sub(fragAlong);
+            If(closerMargin.greaterThan(0.0), () => {
+              const centeredNdc = viewportUV.sub(vec2(0.5, 0.5)).mul(2.0);
+              const screenR = length(centeredNdc);
+              const radialMask = float(1.0).sub(smoothstep(0.46, 0.82, screenR));
+              const depthMask = smoothstep(0.0, 1.2, closerMargin);
+              fadeAmount.assign(radialMask.mul(depthMask).mul(0.80));
+            });
+          });
+        })
+        // Mode 3: Depth-plane cut (everything closer than target along camera forward)
+        .ElseIf(uStippleMode.lessThan(3.5), () => {
           const isAboveBaseFloor = isFloorFlag.lessThan(0.5).or(worldP.y.greaterThan(uTargetPos.y.add(0.35)));
           If(isAboveBaseFloor, () => {
             const fragDepth = dot(worldP.sub(uTargetPos), uCameraForward);
@@ -469,7 +488,7 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
             });
           });
         })
-        // Mode 3: Y-slice cut (anything strictly above active target Y layer fades out)
+        // Mode 4: Y-slice cut (anything strictly above active target Y layer fades out)
         .Else(() => {
           const aboveY = worldP.y.sub(uTargetPos.y.add(0.95));
           If(aboveY.greaterThan(0.0), () => {
@@ -486,12 +505,13 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
     return float(1.0);
   });
 
-  // Builds the shared stylized + LoS + placed-lights color node for walls, floors, and tokens.
+  // Builds the shared stylized + LoS + placed-lights color node for walls, floors, joints, and tokens.
   const buildShadedSurfaceColor = (
     baseColorNode: Vec3Node,
     isFloor: boolean,
     isToken: boolean,
-    isTranslucentWall = false
+    isTranslucentWall = false,
+    isJoint = false
   ): Vec3Node =>
     Fn(() => {
       applyForegroundStipple(float(isFloor ? 1.0 : 0.0));
@@ -500,12 +520,15 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
       const vDir = normalize(cameraPosition.sub(positionWorld));
       const uvCoord = uv();
 
-      // Face-edge proximity mask in [0, 1] (1 near cell/wall border, 0 in center)
+      // Face-edge proximity mask in [0, 1] (1 near cell/wall border, 0 in center).
+      // Joint strips represent the cell boundary itself, so suppress panel-UV micro-stripes on joints.
       const edgeDistX = min(uvCoord.x, float(1.0).sub(uvCoord.x));
       const edgeDistY = min(uvCoord.y, float(1.0).sub(uvCoord.y));
       const edgeMin = min(edgeDistX, edgeDistY);
-      const thinBorder = float(1.0).sub(smoothstep(0.02, 0.065, edgeMin));
-      const softBevel = float(1.0).sub(smoothstep(0.04, 0.16, edgeMin));
+      const rawThinBorder = float(1.0).sub(smoothstep(0.02, 0.065, edgeMin));
+      const rawSoftBevel = float(1.0).sub(smoothstep(0.04, 0.16, edgeMin));
+      const thinBorder = isJoint ? float(0.0) : rawThinBorder;
+      const softBevel = isJoint ? float(0.0) : rawSoftBevel;
 
       // World-height grounding cue (subtle cavity darkening near Y=0 seams & floor junctions)
       const localY = fract(positionWorld.y);
@@ -537,7 +560,9 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
         const cavityAo = isFloor || isToken ? float(1.0) : float(1.0).sub(bottomCrease.mul(0.24));
         const edgeAccent = isToken
           ? fresnel.mul(0.26)
-          : thinBorder.mul(isFloor ? 0.12 : 0.22).add(topCapMask.mul(isFloor ? 0.0 : 0.14));
+          : isJoint
+            ? (isFloor ? float(0.06) : topCapMask.mul(0.16).add(0.06))
+            : thinBorder.mul(isFloor ? 0.10 : 0.18).add(topCapMask.mul(isFloor ? 0.0 : 0.14));
         stylized.assign(lit.mul(cavityAo).add(vec3(0.95, 0.93, 0.88).mul(edgeAccent)));
       })
         // ---- Style 1: Toon / Ink-Edge (cel-banded diffuse + dark comic/tabletop outlines) ----
@@ -551,7 +576,9 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
           const celColor = baseColorNode.mul(band).mul(orientContrast);
           const inkMask = isToken
             ? smoothstep(0.52, 0.72, fresnel)
-            : max(thinBorder.mul(0.88), smoothstep(0.72, 0.88, fresnel).mul(0.6));
+            : isJoint
+              ? (isFloor ? float(0.52) : smoothstep(0.72, 0.88, fresnel).mul(0.6))
+              : max(thinBorder.mul(0.55), smoothstep(0.72, 0.88, fresnel).mul(0.6));
           stylized.assign(mix(celColor, vec3(0.05, 0.06, 0.10), inkMask));
         })
         // ---- Style 2: Luminous Rim / Reverse-AO (dark cavities + glowing architectural edges) ----
@@ -564,16 +591,18 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
               : vec3(0.45, 0.86, 1.0);
           const rimStrength = isToken
             ? fresnel.mul(0.95).add(0.22)
-            : max(thinBorder.mul(isFloor ? 0.42 : 0.95), softBevel.mul(isFloor ? 0.08 : 0.22)).add(
-                topCapMask.mul(isFloor ? 0.0 : 0.45)
-              );
+            : isJoint
+              ? (isFloor ? float(0.38) : topCapMask.mul(0.45).add(0.52))
+              : max(thinBorder.mul(isFloor ? 0.35 : 0.72), softBevel.mul(isFloor ? 0.08 : 0.18)).add(
+                  topCapMask.mul(isFloor ? 0.0 : 0.45)
+                );
           stylized.assign(deepCore.add(rimHue.mul(rimStrength)));
         })
         // ---- Style 3: Neutral Clay Debug ----
         .Else(() => {
           const clayBase = isToken ? baseColorNode : vec3(0.74, 0.76, 0.79);
           const clayShade = ndlKey.mul(0.68).add(hemi.mul(0.32));
-          const gridLine = isToken ? float(0.0) : thinBorder.mul(0.18);
+          const gridLine = isToken ? float(0.0) : isJoint ? float(0.14) : thinBorder.mul(0.14);
           stylized.assign(mix(clayBase.mul(clayShade), vec3(0.22, 0.25, 0.30), gridLine));
         });
 
@@ -652,7 +681,8 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
     baseColorNode: Vec3Node,
     isFloor: boolean,
     isToken: boolean,
-    isTranslucentWall = false
+    isTranslucentWall = false,
+    isJoint = false
   ): MeshStandardNodeMaterial => {
     const mat = new MeshStandardNodeMaterial({
       roughness: isToken ? 0.42 : 0.78,
@@ -661,7 +691,7 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
       opacity: isTranslucentWall ? 0.58 : 1.0,
     });
 
-    const shaded = buildShadedSurfaceColor(baseColorNode, isFloor, isToken, isTranslucentWall);
+    const shaded = buildShadedSurfaceColor(baseColorNode, isFloor, isToken, isTranslucentWall, isJoint);
     const isCubemapOnly = uLightingMode.greaterThan(0.5).and(abs(uLosMethod.sub(1.0)).lessThan(0.25));
     const isHybrid = uLightingMode.greaterThan(0.5).and(uLosMethod.greaterThan(1.5));
 
@@ -684,9 +714,11 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
     return mat;
   };
 
-  const wallMaterial = makeSwitchableMaterial(instanceColor, false, false, false);
-  const floorMaterial = makeSwitchableMaterial(instanceColor, true, false, false);
-  const translucentWallMaterial = makeSwitchableMaterial(instanceColor, false, false, true);
+  const wallMaterial = makeSwitchableMaterial(instanceColor, false, false, false, false);
+  const floorMaterial = makeSwitchableMaterial(instanceColor, true, false, false, false);
+  const wallJointMaterial = makeSwitchableMaterial(instanceColor, false, false, false, true);
+  const floorJointMaterial = makeSwitchableMaterial(instanceColor, true, false, false, true);
+  const translucentWallMaterial = makeSwitchableMaterial(instanceColor, false, false, true, false);
 
   // 3D Parity Probe Overlay Material:
   // `aCpuVis` carries CPU semantic visibility; `aProbePos` carries exact cell center so the entire
@@ -753,6 +785,8 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
   return {
     wallMaterial,
     floorMaterial,
+    wallJointMaterial,
+    floorJointMaterial,
     translucentWallMaterial,
     parityOverlayMaterial,
     createParityReadbackMaterial,
@@ -760,6 +794,8 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
     dispose: () => {
       wallMaterial.dispose();
       floorMaterial.dispose();
+      wallJointMaterial.dispose();
+      floorJointMaterial.dispose();
       translucentWallMaterial.dispose();
       parityOverlayMaterial.dispose();
       for (const m of createdParityReadbackMaterials) {

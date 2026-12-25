@@ -17,17 +17,22 @@ import {
   TokenSpec3D,
 } from './types';
 import {
-  CELL_HEIGHT,
-  FLOOR_THICKNESS,
-  HEX_RADIUS,
   WALL_THICKNESS,
   WorldPoint3D,
   cellCenterToWorld,
-  floorFaceCenter,
   getTokenEyeWorldPosition,
   tokenAnchorToWorldBase,
-  verticalFaceTransform,
 } from './grid3d';
+import {
+  BoxInstanceTransform,
+  HALF_THICKNESS,
+  HEX_FLOOR_RADIUS,
+  HEX_PANEL_WIDTH,
+  HEX_VERTEX_TRI_RADIUS,
+  HexTriInstanceTransform,
+  INNER_SPAN,
+  buildNonOverlappingGeometry,
+} from './geometryBuilder3d';
 import { OccupancyGrid3D } from './occupancyGrid3d';
 import { isCellVisibleToAnyViewer, isPointVisibleToAnyViewer } from './gridDda3d';
 import { buildSandboxScene } from './sandboxScenes';
@@ -98,24 +103,24 @@ const SCRATCH_EDGE = new THREE.Vector3();
 const SCRATCH_CAM_RIGHT = new THREE.Vector3();
 const SCRATCH_COLOR = new THREE.Color();
 
-function createHexFloorGeometry(): THREE.BufferGeometry {
-  // Flat pointy-top hexagonal prism floor slab centered at origin (top surface at Y=0)
-  // Three.js CylinderGeometry(r, r, h, 6) has vertices at angle k*60° + 30°?
-  // Wait: CylinderGeometry places vertex 0 at (0, y, r) — i.e., +Z point -> exact pointy-top hex!
-  const geom = new THREE.CylinderGeometry(HEX_RADIUS * 0.992, HEX_RADIUS * 0.992, FLOOR_THICKNESS, 6);
-  geom.translate(0, -FLOOR_THICKNESS * 0.5, 0);
-  return geom;
+function createHexFloorPanelGeometry(): THREE.BufferGeometry {
+  // Strictly inset pointy-top hex panel centered on Y=0 (spans [-h, +h])
+  return new THREE.CylinderGeometry(HEX_FLOOR_RADIUS, HEX_FLOOR_RADIUS, WALL_THICKNESS, 6);
 }
 
-function createSquareFloorGeometry(): THREE.BufferGeometry {
-  const geom = new THREE.BoxGeometry(0.994, FLOOR_THICKNESS, 0.994);
-  geom.translate(0, -FLOOR_THICKNESS * 0.5, 0);
-  return geom;
+function createSquareFloorPanelGeometry(): THREE.BufferGeometry {
+  // Strictly inset square floor panel centered on Y=0 (spans [-h, +h])
+  return new THREE.BoxGeometry(INNER_SPAN, WALL_THICKNESS, INNER_SPAN);
 }
 
-function createWallGeometry(width: number): THREE.BufferGeometry {
-  // Slight overlap (+WALL_THICKNESS) along width snaps corners cleanly without gaps or custom joints!
-  return new THREE.BoxGeometry(width + WALL_THICKNESS * 0.96, CELL_HEIGHT, WALL_THICKNESS);
+function createWallPanelGeometry(width: number): THREE.BufferGeometry {
+  // Strictly inset wall panel (zero overlap with edges, corners, or floors)
+  return new THREE.BoxGeometry(width, INNER_SPAN, WALL_THICKNESS);
+}
+
+function createHexVertexTriGeometry(): THREE.BufferGeometry {
+  // Unit-height equilateral triangular prism matching exact 120° hex vertex joint (radius = t / sqrt(3))
+  return new THREE.CylinderGeometry(HEX_VERTEX_TRI_RADIUS, HEX_VERTEX_TRI_RADIUS, 1.0, 3);
 }
 
 function percentile(sorted: readonly number[], p: number): number {
@@ -155,6 +160,7 @@ export class Sandbox3DEngine {
 
   private _tokenVisuals: ActiveTokenVisual[] = [];
   private _cubemapLights: THREE.PointLight[] = [];
+  private _maxShadowCasters = MAX_LIGHTS;
   private _lightFixtureMesh: THREE.InstancedMesh | null = null;
   private _targetRingMesh: THREE.Mesh | null = null;
   private _parityMesh: THREE.InstancedMesh | null = null;
@@ -277,9 +283,43 @@ export class Sandbox3DEngine {
     this._disposeRendererOnly();
 
     const forceWebGL = backendMode === 'webgl2';
+    let requiredLimits: Record<string, number> | undefined;
+    this._maxShadowCasters = 12;
+
+    if (!forceWebGL && typeof navigator !== 'undefined' && 'gpu' in navigator && navigator.gpu) {
+      try {
+        const adapter = await navigator.gpu.requestAdapter();
+        if (adapter) {
+          const maxTex = Math.min(32, adapter.limits.maxSampledTexturesPerShaderStage);
+          const maxSamp = Math.min(32, adapter.limits.maxSamplersPerShaderStage);
+          requiredLimits = {
+            maxSampledTexturesPerShaderStage: maxTex,
+            maxSamplersPerShaderStage: maxSamp,
+          };
+          // Reserve 4 bindings for occupancy texture + internal renderer textures
+          this._maxShadowCasters = Math.min(MAX_LIGHTS, Math.max(0, Math.min(maxTex, maxSamp) - 4));
+        }
+      } catch {
+        // Fall back to default limits
+      }
+    } else if (forceWebGL) {
+      try {
+        const probeCanvas = document.createElement('canvas');
+        const gl = probeCanvas.getContext('webgl2');
+        if (gl) {
+          const maxUnits = Number(gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS)) || 16;
+          this._maxShadowCasters = Math.min(MAX_LIGHTS, Math.max(0, maxUnits - 4));
+          gl.getExtension('WEBGL_lose_context')?.loseContext();
+        }
+      } catch {
+        this._maxShadowCasters = 12;
+      }
+    }
+
     const renderer = new WebGPURenderer({
       antialias: true,
       forceWebGL,
+      requiredLimits,
     });
     renderer.shadowMap.enabled = true;
     renderer.info.autoReset = false;
@@ -437,128 +477,136 @@ export class Sandbox3DEngine {
     scene.add(root);
     this._sceneRoot = root;
 
-    // 1. Collect solid vertical walls, translucent vertical walls, and floors from occupancy grid
-    const solidWalls: { coord: GridCoord3D; ch: 'f0' | 'f1' | 'f2'; colourIndex: number }[] = [];
-    const translucentWalls: { coord: GridCoord3D; ch: 'f0' | 'f1' | 'f2'; colourIndex: number }[] = [];
-    const floors: { coord: GridCoord3D; colourIndex: number }[] = [];
+    // 1. Build mathematically disjoint (zero-overlap, zero-gap) panels, edges & corners
+    const geomData = buildNonOverlappingGeometry(grid, def.boundsMax, def.faces);
+    const panelWidth = def.gridType === 'square3d' ? INNER_SPAN : HEX_PANEL_WIDTH;
 
-    const faceColourLookup = new Map<string, number>();
-    for (const f of def.faces) {
-      faceColourLookup.set(`${f.coord.x},${f.coord.y},${f.coord.z}:${f.channel}`, f.colourIndex ?? 0);
-    }
-
-    const channels: readonly ('f0' | 'f1' | 'f2')[] =
-      def.gridType === 'square3d' ? ['f0', 'f1'] : ['f0', 'f1', 'f2'];
-
-    for (let y = grid.minY; y < grid.minY + grid.sizeY; y++) {
-      for (let z = grid.minZ; z < grid.minZ + grid.sizeZ; z++) {
-        for (let x = grid.minX; x < grid.minX + grid.sizeX; x++) {
-          const c: GridCoord3D = { x, y, z };
-
-          // Skip out-of-radius hex cells for Y=0 default floor so hex scenes keep crisp hexagonal silhouettes
-          if (def.gridType === 'hex3d') {
-            const hDist = Math.max(Math.abs(x), Math.abs(z), Math.abs(x + z));
-            const maxHexR = Math.max(Math.abs(def.boundsMax.x) - 1, 5);
-            if (y === 0 && hDist <= maxHexR && grid.getFace(c, 'floor') === 1) {
-              const colIdx = faceColourLookup.get(`${x},${y},${z}:floor`) ?? 0;
-              floors.push({ coord: c, colourIndex: colIdx });
-            } else if (y !== 0 && grid.getFace(c, 'floor') === 1) {
-              const colIdx = faceColourLookup.get(`${x},${y},${z}:floor`) ?? 2;
-              floors.push({ coord: c, colourIndex: colIdx });
-            }
-          } else {
-            if (
-              x <= def.boundsMax.x &&
-              z <= def.boundsMax.z &&
-              grid.getFace(c, 'floor') === 1
-            ) {
-              const colIdx = faceColourLookup.get(`${x},${y},${z}:floor`) ?? (y === 0 ? 0 : 2);
-              floors.push({ coord: c, colourIndex: colIdx });
-            }
-          }
-
-          for (const ch of channels) {
-            const occ = grid.getFace(c, ch);
-            if (occ === 1) {
-              const colIdx = faceColourLookup.get(`${x},${y},${z}:${ch}`) ?? 0;
-              solidWalls.push({ coord: c, ch, colourIndex: colIdx });
-            } else if (occ === 2) {
-              const colIdx = faceColourLookup.get(`${x},${y},${z}:${ch}`) ?? 3;
-              translucentWalls.push({ coord: c, ch, colourIndex: colIdx });
-            }
-          }
+    const addBoxInstancedMesh = (
+      geom: THREE.BufferGeometry,
+      mat: THREE.Material,
+      items: readonly BoxInstanceTransform[],
+      palette: readonly THREE.Color[],
+      castShadow: boolean,
+      useInstanceScale: boolean
+    ): void => {
+      if (items.length === 0) return;
+      this._ownedGeometries.push(geom);
+      const mesh = new THREE.InstancedMesh(geom, mat, items.length);
+      mesh.castShadow = castShadow;
+      mesh.receiveShadow = true;
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        SCRATCH_POS.set(it.center.x, it.center.y, it.center.z);
+        SCRATCH_QUAT.setFromAxisAngle(SCRATCH_UP, it.yawRad);
+        if (useInstanceScale) {
+          SCRATCH_SCALE.set(it.scale[0], it.scale[1], it.scale[2]);
+        } else {
+          SCRATCH_SCALE.set(1, 1, 1);
         }
-      }
-    }
-
-    // 2. Build InstancedMesh for solid walls
-    const wallWidth = def.gridType === 'square3d' ? 1.0 : HEX_RADIUS;
-    if (solidWalls.length > 0) {
-      const wallGeom = createWallGeometry(wallWidth);
-      this._ownedGeometries.push(wallGeom);
-      const wallMesh = new THREE.InstancedMesh(wallGeom, materials.wallMaterial, solidWalls.length);
-      wallMesh.castShadow = true;
-      wallMesh.receiveShadow = true;
-
-      for (let i = 0; i < solidWalls.length; i++) {
-        const w = solidWalls[i];
-        const xform = verticalFaceTransform(def.gridType, w.coord, w.ch);
-        SCRATCH_POS.set(xform.center.x, xform.center.y, xform.center.z);
-        SCRATCH_QUAT.setFromAxisAngle(SCRATCH_UP, xform.yawRad);
-        SCRATCH_SCALE.set(1, 1, 1);
         SCRATCH_MATRIX.compose(SCRATCH_POS, SCRATCH_QUAT, SCRATCH_SCALE);
-        wallMesh.setMatrixAt(i, SCRATCH_MATRIX);
-        wallMesh.setColorAt(i, WALL_PALETTE[w.colourIndex % WALL_PALETTE.length]);
+        mesh.setMatrixAt(i, SCRATCH_MATRIX);
+        mesh.setColorAt(i, palette[it.colourIndex % palette.length]);
       }
-      wallMesh.instanceMatrix.needsUpdate = true;
-      if (wallMesh.instanceColor) wallMesh.instanceColor.needsUpdate = true;
-      root.add(wallMesh);
-    }
-    this._wallInstanceCount = solidWalls.length + translucentWalls.length;
+      mesh.instanceMatrix.needsUpdate = true;
+      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+      root.add(mesh);
+    };
 
-    // 3. Build InstancedMesh for reserved occupancy=2 translucent walls
-    if (translucentWalls.length > 0) {
-      const transGeom = createWallGeometry(wallWidth);
-      this._ownedGeometries.push(transGeom);
-      const transMesh = new THREE.InstancedMesh(
-        transGeom,
-        materials.translucentWallMaterial,
-        translucentWalls.length
-      );
-      for (let i = 0; i < translucentWalls.length; i++) {
-        const w = translucentWalls[i];
-        const xform = verticalFaceTransform(def.gridType, w.coord, w.ch);
-        SCRATCH_POS.set(xform.center.x, xform.center.y, xform.center.z);
-        SCRATCH_QUAT.setFromAxisAngle(SCRATCH_UP, xform.yawRad);
-        SCRATCH_SCALE.set(1, 1, 1);
+    const addHexTriInstancedMesh = (
+      mat: THREE.Material,
+      items: readonly HexTriInstanceTransform[],
+      palette: readonly THREE.Color[]
+    ): void => {
+      if (items.length === 0) return;
+      const geom = createHexVertexTriGeometry();
+      this._ownedGeometries.push(geom);
+      const mesh = new THREE.InstancedMesh(geom, mat, items.length);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        SCRATCH_POS.set(it.center.x, it.center.y, it.center.z);
+        SCRATCH_QUAT.setFromAxisAngle(SCRATCH_UP, it.yawRad);
+        SCRATCH_SCALE.set(1, it.height, 1);
         SCRATCH_MATRIX.compose(SCRATCH_POS, SCRATCH_QUAT, SCRATCH_SCALE);
-        transMesh.setMatrixAt(i, SCRATCH_MATRIX);
-        SCRATCH_COLOR.set('#38bdf8');
-        transMesh.setColorAt(i, SCRATCH_COLOR);
+        mesh.setMatrixAt(i, SCRATCH_MATRIX);
+        mesh.setColorAt(i, palette[it.colourIndex % palette.length]);
       }
-      transMesh.instanceMatrix.needsUpdate = true;
-      if (transMesh.instanceColor) transMesh.instanceColor.needsUpdate = true;
-      root.add(transMesh);
-    }
+      mesh.instanceMatrix.needsUpdate = true;
+      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+      root.add(mesh);
+    };
 
-    // 4. Build InstancedMesh for horizontal floors
-    if (floors.length > 0) {
+    // 2. Solid inset wall panels
+    addBoxInstancedMesh(
+      createWallPanelGeometry(panelWidth),
+      materials.wallMaterial,
+      geomData.wallPanels,
+      WALL_PALETTE,
+      true,
+      false
+    );
+
+    // 3. Translucent (occupancy=2) inset wall panels
+    addBoxInstancedMesh(
+      createWallPanelGeometry(panelWidth),
+      materials.translucentWallMaterial,
+      geomData.translucentWallPanels,
+      [new THREE.Color('#38bdf8')],
+      false,
+      false
+    );
+
+    // 4. Strictly disjoint wall & floor box joints (edge strips & square corners / hex horizontal edge beams)
+    addBoxInstancedMesh(
+      new THREE.BoxGeometry(1, 1, 1),
+      materials.wallJointMaterial,
+      geomData.wallBoxJoints,
+      WALL_PALETTE,
+      true,
+      true
+    );
+    addBoxInstancedMesh(
+      new THREE.BoxGeometry(1, 1, 1),
+      materials.floorJointMaterial,
+      geomData.floorBoxJoints,
+      FLOOR_PALETTE,
+      true,
+      true
+    );
+
+    // 5. Hex3D equilateral-triangle vertical posts & 3D corner nodes
+    addHexTriInstancedMesh(materials.wallJointMaterial, geomData.wallTriJoints, WALL_PALETTE);
+    addHexTriInstancedMesh(materials.floorJointMaterial, geomData.floorTriJoints, FLOOR_PALETTE);
+
+    this._wallInstanceCount =
+      geomData.wallPanels.length +
+      geomData.translucentWallPanels.length +
+      geomData.wallBoxJoints.length +
+      geomData.wallTriJoints.length;
+
+    // 6. Strictly inset horizontal floor panels
+    if (geomData.floorPanels.length > 0) {
       const floorGeom =
-        def.gridType === 'square3d' ? createSquareFloorGeometry() : createHexFloorGeometry();
+        def.gridType === 'square3d'
+          ? createSquareFloorPanelGeometry()
+          : createHexFloorPanelGeometry();
       this._ownedGeometries.push(floorGeom);
-      const floorMesh = new THREE.InstancedMesh(floorGeom, materials.floorMaterial, floors.length);
+      const floorMesh = new THREE.InstancedMesh(
+        floorGeom,
+        materials.floorMaterial,
+        geomData.floorPanels.length
+      );
       floorMesh.castShadow = true;
       floorMesh.receiveShadow = true;
 
-      for (let i = 0; i < floors.length; i++) {
-        const fl = floors[i];
-        const pos = floorFaceCenter(def.gridType, fl.coord);
-        SCRATCH_POS.set(pos.x, pos.y, pos.z);
+      for (let i = 0; i < geomData.floorPanels.length; i++) {
+        const fl = geomData.floorPanels[i];
+        SCRATCH_POS.set(fl.center.x, fl.center.y, fl.center.z);
         SCRATCH_QUAT.identity();
         SCRATCH_SCALE.set(1, 1, 1);
         SCRATCH_MATRIX.compose(SCRATCH_POS, SCRATCH_QUAT, SCRATCH_SCALE);
         floorMesh.setMatrixAt(i, SCRATCH_MATRIX);
-        // Subtle checkerboard variation for tabletop readability
         const checker = ((fl.coord.x + fl.coord.z) & 1) === 0 ? 1.0 : 0.9;
         SCRATCH_COLOR.copy(FLOOR_PALETTE[fl.colourIndex % FLOOR_PALETTE.length]).multiplyScalar(checker);
         floorMesh.setColorAt(i, SCRATCH_COLOR);
@@ -567,16 +615,17 @@ export class Sandbox3DEngine {
       if (floorMesh.instanceColor) floorMesh.instanceColor.needsUpdate = true;
       root.add(floorMesh);
     }
-    this._floorInstanceCount = floors.length;
+    this._floorInstanceCount =
+      geomData.floorPanels.length + geomData.floorBoxJoints.length + geomData.floorTriJoints.length;
 
-    // 5. Build miniature tokens (GLB pawn + procedural size 1–4 pieces with AnchorSphere)
+    // 7. Build miniature tokens resting flush atop the symmetric [-h, +h] floor slab
     if (this._templates) {
       for (const spec of def.tokens) {
         const tpl = this._templates[spec.modelKind];
         const base = tokenAnchorToWorldBase(def.gridType, spec.anchor, spec.size);
+        const tokenBaseY = base.y + HALF_THICKNESS;
         const group = new THREE.Group();
-        group.position.set(base.x, base.y, base.z);
-        // Scale token smoothly with `size` (size s occupies s vertical cells and s footprint)
+        group.position.set(base.x, tokenBaseY, base.z);
         const scaleFactor = spec.size * 0.92;
         group.scale.setScalar(scaleFactor);
 
@@ -592,7 +641,7 @@ export class Sandbox3DEngine {
 
         const anchorWorldCenter = new THREE.Vector3(
           base.x + tpl.anchorCenter.x * scaleFactor,
-          base.y + tpl.anchorCenter.y * scaleFactor,
+          tokenBaseY + tpl.anchorCenter.y * scaleFactor,
           base.z + tpl.anchorCenter.z * scaleFactor
         );
         const anchorWorldRadius = tpl.anchorRadius * scaleFactor;
@@ -607,7 +656,7 @@ export class Sandbox3DEngine {
       }
     }
 
-    // 6. Build visual light fixtures + hardware cubemap PointLights for comparison mode
+    // 8. Build visual light fixtures + hardware cubemap PointLights (all MAX_LIGHTS = 16 supported!)
     const lightFixtureGeom = new THREE.OctahedronGeometry(0.14, 0);
     this._ownedGeometries.push(lightFixtureGeom);
     const lightFixtureMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
@@ -634,13 +683,13 @@ export class Sandbox3DEngine {
       this._lightFixtureMesh = fixtureMesh;
     }
 
-    // Create up to 4 real shadow-casting PointLights (cubemap shadows!) for direct LoS comparison
-    // (Capped at 4 hardware cubemaps because each PointLight renders 6 shadow passes = 24 passes!)
-    const maxCubemaps = 4;
-    for (let i = 0; i < maxCubemaps; i++) {
+    // Allocate all MAX_LIGHTS (16) PointLights so Cubemap Shadows mode renders up to 16 lights.
+    // Enable shadow casting up to `_maxShadowCasters` (16 on GPUs supporting >=20 sampled textures/samplers;
+    // degrades gracefully to unshadowed lighting for lights beyond strict 16-texture WebGL2 limits).
+    for (let i = 0; i < MAX_LIGHTS; i++) {
       const pl = new THREE.PointLight(0xffffff, 0, 18, 1.4);
-      pl.castShadow = true;
-      pl.shadow.mapSize.set(512, 512);
+      pl.castShadow = i < this._maxShadowCasters;
+      pl.shadow.mapSize.set(256, 256);
       pl.shadow.bias = -0.0025;
       pl.shadow.normalBias = 0.03;
       pl.shadow.camera.near = 0.15;
@@ -826,13 +875,13 @@ export class Sandbox3DEngine {
       this._parityCpuAttr.needsUpdate = true;
     }
 
-    // Sync target position and focus ring
+    // Sync target position and focus ring (resting cleanly atop symmetric [-h, +h] floor slab)
     const t = this._cameraController.target;
     uniforms.uTargetPos.value.copy(t);
     this._cameraController.getForwardDirection(SCRATCH_FWD);
     uniforms.uCameraForward.value.copy(SCRATCH_FWD);
     if (this._targetRingMesh) {
-      this._targetRingMesh.position.set(t.x, Math.floor(t.y) + 0.02, t.z);
+      this._targetRingMesh.position.set(t.x, Math.floor(t.y) + HALF_THICKNESS + 0.015, t.z);
     }
   }
 
@@ -1154,13 +1203,13 @@ export class Sandbox3DEngine {
         lightCount: 16,
       },
       {
-        name: 'Stress Square 48×48×5 — Cubemap Shadows (4 cap)',
+        name: 'Stress Square 48×48×5 — Cubemap Shadows (16 lights)',
         scene: 'stress-square',
-        lighting: 'los-only',
+        lighting: 'los-and-lights',
         losMethod: 'cubemap-shadows',
         style: 'diorama',
-        viewerCount: 4,
-        lightCount: 4,
+        viewerCount: 8,
+        lightCount: 16,
       },
       {
         name: 'Stress Square 48×48×5 — LoS + 16 Lights (Grid-DDA)',

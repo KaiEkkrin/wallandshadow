@@ -48,7 +48,7 @@ const VALID_STYLES = new Set<string>(['diorama', 'toon', 'luminous', 'clay']);
 const VALID_LIGHTING = new Set<string>(['see-everything', 'los-only', 'los-and-lights']);
 const VALID_LOS = new Set<string>(['grid-dda', 'cubemap-shadows', 'hybrid']);
 const VALID_CAMERA = new Set<string>(['diablo-persp', 'diablo-ortho', 'top-down', 'free']);
-const VALID_STIPPLE = new Set<string>(['corridor', 'depth-plane', 'y-slice', 'off']);
+const VALID_STIPPLE = new Set<string>(['corridor', 'corridor-50', 'depth-plane', 'y-slice', 'off']);
 const VALID_BACKEND = new Set<string>(['webgpu', 'webgl2']);
 
 function parseInitialConfig(): SandboxConfig {
@@ -558,9 +558,9 @@ function Dev3DSandbox() {
               {(
                 [
                   ['diablo-persp', 'Diablo Persp'],
-                  ['diablo-ortho', 'Diablo Ortho'],
                   ['top-down', 'Top-Down'],
-                  ['free', 'Free'],
+                  ['diablo-ortho', 'Diablo Ortho (Ref)'],
+                  ['free', 'Free (Ref)'],
                 ] as const
               ).map(([id, label]) => (
                 <button
@@ -636,9 +636,10 @@ function Dev3DSandbox() {
             <div className="sandbox3d-btn-group">
               {(
                 [
-                  ['corridor', 'Corridor Cone'],
-                  ['depth-plane', 'Depth Plane'],
+                  ['corridor', 'Corridor (+50%)'],
+                  ['corridor-50', 'Corridor (50% View)'],
                   ['y-slice', 'Y-Slice'],
+                  ['depth-plane', 'Depth Plane'],
                   ['off', 'Off'],
                 ] as const
               ).map(([id, label]) => (

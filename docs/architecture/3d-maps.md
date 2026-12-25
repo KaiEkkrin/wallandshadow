@@ -27,8 +27,9 @@ This ADR locks in the core rendering, LoS, projection, shading, and token-asset 
 | **Rendering Stack** | Three.js `0.188+` **`WebGPURenderer`** (`three/webgpu`) + **TSL** (`three/tsl`), imperative engine behind React wrapper | Native WebGPU + automatic WebGL2 fallback from a single TSL shader graph; zero R3F overhead; shared TypeScript data model with Hono server |
 | **Semantic LoS & Lighting** | **Analytical 3D Grid-DDA in TSL** (`square3d` 3-slab Amanatides-Woo + `hex3d` 4-slab Hex-Prism DDA) backed by a packed 2-bit RGBA8 `DataTexture`, paired with identical CPU DDA | **100% CPU-vs-GPU semantic parity** (zero mismatches across all test scenes), zero shadow-bias leaks, single-pass scaling to 8 viewers + 16 colored lights (`2.12 ms` uncapped on RX 9070), 128 KB GPU footprint for 64×64×8 maps |
 | **Face Occupancy Encoding** | 2 bits per canonical face (`0 = empty`, `1 = solid`, `2 = reserved translucent`) packed into `sizeX × (sizeY * sizeZ)` RGBA8 texture + infinite `Y=0` `defaultFloor` rule with explicit holes | Works identically on WebGPU WGSL and WebGL2 GLSL via `.level(0)` sampling; preserves forward compatibility for future windowed/translucent walls without committing to them in Phase 1 |
-| **Projection Defaults** | **Narrow-FOV Perspective (`32°` FOV, `50°` pitch)** default Diablo-style view, with toggleable `diablo-ortho`, `top-down`, and `free` modes | Clear multi-level depth separation (pits, balconies, towers) without wide-angle distortion; easy switching & `Reset View` |
-| **Foreground Occlusion Aid** | **4×4 Ordered Bayer Screen-Door Stippling** in TSL (`corridor` cone default, `depth-plane` and `y-slice` options) | Zero alpha-sorting artifacts, strictly visual (never alters DDA occupancy or leaks out-of-LoS geometry) |
+| **Projection Defaults** | **Diablo Persp (`32°` FOV, `50°` pitch)** and **Top-Down** locked as the two production camera modes (`Diablo Ortho` and `Free` retained in sandbox for reference) | Clear multi-level depth separation (pits, balconies, towers) without wide-angle distortion; strict top-down for tactical overview |
+| **Foreground Occlusion Aid** | **4×4 Ordered Bayer Screen-Door Stippling** in TSL: **Corridor (+50% fixed)**, **Corridor (50% View)** (zoom-proportional ~50% viewport-area cone), and **Y-Slice** | Zero alpha-sorting artifacts, strictly visual (never alters DDA occupancy or leaks out-of-LoS geometry); viewport-proportional cone stays usable when zoomed out |
+| **Wall & Floor Geometry** | **Disjoint Panel + Edge-Beam + Corner-Joint** decomposition (`geometryBuilder3d.ts`) — Cartesian `J/I` cube partition for `square3d`, equilateral-triangle vertex prisms (`r = t / √3`) for `hex3d` | Mathematically zero overlapping volume (zero z-fighting or crossed-over geometry at any zoom) and zero corner pinholes across every possible 3D wall/floor junction |
 | **Stylized Look** | **Tabletop Diorama** default (angled warm key + cool fill + hemisphere + orientation contrast + base cavity AO + beveled edge accents), with **Luminous Rim / Reverse-AO** and **Toon / Ink-Edge** presets | High contrast and unambiguous wall/floor orientation in "see-everything" mode with basic instanced geometry and zero decorative clutter |
 | **Token Pipeline** | Standard **glTF 2.0 `.glb`** loaded via `GLTFLoader` with named **`AnchorSphere`** node + screen-space circular sprite projection; sizes `1..4` (`size` cells tall; cell-anchored for `1,3`, vertex-anchored for `2,4`) | Artists can author miniature pieces in Blender around an `AnchorSphere` with zero custom code |
 
@@ -92,20 +93,22 @@ Measured via `/dev/3d-sandbox` automated benchmark suite inside the AMD GPU dev 
 - **Uncapped GPU (ms):** 16 back-to-back full-resolution offscreen renders synchronized with a 1×1 GPU readback fence (reveals true GPU cost below the 60 Hz VSync ceiling).
 - **Parity:** Real offscreen GPU `readRenderTargetPixelsAsync` compared per-cell against CPU `isCellVisibleToAnyViewer`.
 
-#### WebGPU Backend (`WebGPURenderer` native)
+#### WebGPU Backend (`WebGPURenderer` native, non-overlapping disjoint geometry)
 
-| Scenario | Grid | Mode | LoS Method | Uncapped GPU (ms) | Draw Calls | Instances (W/F) | CPU/GPU Parity |
+| Scenario | Grid | Mode | LoS Method | Uncapped GPU (ms) | Draw Calls | Instances (W+J / F+J) | CPU/GPU Parity |
 | --- | --- | --- | --- | ---: | ---: | ---: | --- |
-| Square Keep — See-Everything (Diorama) | `square3d` | `see-everything` | `grid-dda` | **0.32** | 14 | 154 / 267 | 16/16 (100%) |
-| Square Keep — LoS Only (4 viewers) | `square3d` | `los-only` | `grid-dda` | **0.49** | 16 | 154 / 267 | 16/16 (100%) |
-| Square Keep — LoS Only (4 viewers) | `square3d` | `los-only` | `cubemap-shadows` | **0.66** | 18 | 154 / 267 | 16/16 (100%) |
-| Square Keep — LoS + 4 Colored Lights | `square3d` | `los-and-lights` | `grid-dda` | **0.76** | 19 | 154 / 267 | 16/16 (100%) |
-| Hex Citadel — LoS Only (4 viewers) | `hex3d` | `los-only` | `grid-dda` | **0.48** | 17 | 109 / 118 | 14/14 (100%) |
-| Occlusion Gauntlet — Edge-Case Torture | `square3d` | `los-only` | `grid-dda` | **0.45** | 13 | 196 / 266 | 41/41 (100%) |
-| Stress Square 48×48×5 (8 viewers) | `square3d` | `los-only` | `grid-dda` | **1.65** | 19 | 2,718 / 3,489 | 49/49 (100%) |
-| Stress Square 48×48×5 (4 cubemap cap) | `square3d` | `los-only` | `cubemap-shadows` | **0.72** | 19 | 2,718 / 3,489 | 49/49 (100%) |
-| Stress Square 48×48×5 (8 viewers + 16 lights) | `square3d` | `los-and-lights` | `grid-dda` | **2.12** | 20 | 2,718 / 3,489 | 49/49 (100%) |
-| Stress Hex R=16 (8 viewers) | `hex3d` | `los-only` | `grid-dda` | **1.79** | 24 | 757 / 1,039 | 12/12 (100%) |
+| Square Keep — See-Everything (Diorama) | `square3d` | `see-everything` | `grid-dda` | **0.29** | 19 | 809 / 980 | 16/16 (100%) |
+| Square Keep — LoS Only (4 viewers) | `square3d` | `los-only` | `grid-dda` | **0.64** | 20 | 809 / 980 | 16/16 (100%) |
+| Square Keep — LoS Only (4 viewers) | `square3d` | `los-only` | `cubemap-shadows` | **1.63** | 22 | 809 / 980 | 16/16 (100%) |
+| Square Keep — LoS + 4 Colored Lights | `square3d` | `los-and-lights` | `grid-dda` | **0.91** | 23 | 809 / 980 | 16/16 (100%) |
+| Hex Citadel — LoS Only (4 viewers) | `hex3d` | `los-only` | `grid-dda` | **0.56** | 21 | 554 / 715 | 14/14 (100%) |
+| Occlusion Gauntlet — Edge-Case Torture | `square3d` | `los-only` | `grid-dda` | **0.47** | 15 | 969 / 940 | 41/41 (100%) |
+| Stress Square 48×48×5 (8 viewers) | `square3d` | `los-only` | `grid-dda` | **2.08** | 21 | 8,888 / 14,952 | 49/49 (100%) |
+| Stress Square 48×48×5 (16 lights) | `square3d` | `los-and-lights` | `cubemap-shadows` | **1.93** | 22 | 8,888 / 14,952 | 49/49 (100%) |
+| Stress Square 48×48×5 (8 viewers + 16 lights) | `square3d` | `los-and-lights` | `grid-dda` | **4.09** | 22 | 8,888 / 14,952 | 49/49 (100%) |
+| Stress Hex R=16 (8 viewers) | `hex3d` | `los-only` | `grid-dda` | **2.41** | 28 | 2,265 / 5,113 | 12/12 (100%) |
+
+> **WebGPU Device Limit Note for 16 Shadow-Casting Lights (Cubemap / Hybrid):** WebGPU's conservative default `maxSampledTexturesPerShaderStage` / `maxSamplersPerShaderStage` is `16`, which 16 shadow-casting `PointLight`s + `uOccTex` exceeds (`18 > 16`). `Sandbox3DEngine` inspects `adapter.limits` before `renderer.init()` and requests up to `32` sampled textures/samplers via `requiredLimits` (RADV supports `48`), while gracefully capping `castShadow` on WebGL2 / strict-16 devices so all 16 lights still illuminate with zero pipeline validation errors.
 
 #### WebGL2 Fallback Backend (`WebGPURenderer({ forceWebGL: true })`)
 
@@ -137,24 +140,41 @@ Based on shader throughput ratios (RX 9070 vs. RX 570 ~4–5×, vs. Vega 8 APU ~
 ## 5. ADR-3: Projection & Foreground Stippling
 
 ### Camera & Projection Defaults
-- **Default (`diablo-persp`):** Narrow-FOV perspective (**32° FOV**, **50° pitch**, rotatable yaw, smooth scroll zoom). Visual side-by-side comparison (`01-square-diorama` vs. `10-square-ortho`) confirmed that 32° perspective preserves crisp architectural readability while making vertical elevation (Y=-1 pits, Y=0 ground, Y=1 balconies, Y=2 decks) immediately legible — whereas pure orthographic flattens vertical layers into ambiguous overlaps.
-- **Additional modes:** `diablo-ortho` (matching framing), `top-down` (89.2° overhead), and `free` (unlocked pitch/yaw). Switching modes resets/re-frames cleanly, and `PageUp`/`PageDown` steps the active target `Y` plane.
+- **Confirmed production modes:**
+  1. **`diablo-persp` (default):** Narrow-FOV perspective (**32° FOV**, **50° pitch**, rotatable yaw, smooth scroll zoom). Side-by-side testing confirmed 32° perspective preserves crisp architectural readability while making vertical elevation (Y=-1 pits, Y=0 ground, Y=1 balconies, Y=2 decks) immediately legible.
+  2. **`top-down`:** Strict overhead projection (`89.2°` pitch) for tactical grid clarity.
+- `diablo-ortho` and `free` remain available in `/dev/3d-sandbox` for reference/testing. `Reset View` (`R`) restores default framing, and `PageUp`/`PageDown` (`E`/`Q`) steps the active target `Y` plane.
 
 ### Foreground Screen-Door Stippling
 - Implemented via a 4×4 ordered Bayer dither threshold in `screenCoordinate.xy` using TSL `Discard(...)`.
-- Default mode: **`corridor`** (conical/cylindrical sightline corridor from camera to `uTargetPos`, fading walls and tokens strictly closer than `uTargetPos` while keeping the `Y <= targetY` floor solid).
-- Additional modes tested: `depth-plane` and `y-slice` (especially effective in `top-down` mode to turn upper floors into translucent lacework over the active `Y` level).
+- **Supported modes:**
+  - **`corridor` (Fixed +50% wider):** World-space sightline corridor from camera to `uTargetPos` (`smoothstep(1.72, 3.98, radialDist)`), fading foreground walls/tokens closer than `uTargetPos` while keeping the `Y <= targetY` floor solid.
+  - **`corridor-50` (50% Viewport Area):** Zoom-proportional perspective cone evaluated in normalized viewport coordinates (`||(viewportUV - 0.5) * 2|| <= √(2/π) ≈ 0.798`), keeping the cleared foreground opening at ~50% of the visible screen area even when zoomed far out on large maps.
+  - **`y-slice`:** Fades geometry strictly above `targetY + 0.95` (selectable helper, especially effective in `top-down` view).
 - **Invariant:** Stippling is strictly a fragment-display aid; it never modifies the occupancy texture, never reveals out-of-LoS geometry, and never affects move legality.
 
 ---
 
-## 6. ADR-4: Stylized Shading & Geometry Snapping
+## 6. ADR-4: Stylized Shading & Non-Overlapping 3D Geometry
 
 - **Default builder look (`diorama`):** Warm off-axis directional key (`normalize(0.52, 0.80, 0.30)`) + cool opposite fill (`normalize(-0.62, 0.45, -0.64)`) + sky/ground hemisphere + face-orientation contrast (horizontal floors > X-facing walls > Z-facing walls) + subtle wall-base crease AO + crisp beveled edge & wall-top highlights.
 - **Alternative TSL style presets validated in sandbox:**
   - **`luminous` (Reverse-AO / Glowing Rim):** Deep charcoal interior faces with luminous cyan/gold outer seams and wall caps — dramatic "3D tabletop hologram / Star Trek 3D chess" readability against a dark void.
   - **`toon` (Cel / Ink-Edge):** 3-band quantized diffuse + dark ink outlines along UV borders and Fresnel silhouettes.
-- **Zero corner-joint combinatorics:** Instanced wall boxes overlap their mathematical edge width by `WALL_THICKNESS * 0.96` (`0.08` world units thick), snapping 90° square junctions and 120° hex junctions cleanly without gaps or bespoke corner meshes.
+
+### Why Overlapping Boxes & Pure 45° Bevels Fail in 3D — and the Disjoint Decomposition
+- **Overlapping boxes** (extending wall widths by `+t`) z-fight along coplanar top/bottom caps and show crossed-over geometry when zoomed in.
+- **Pure 45° beveled frusta** (the 2D Wall & Shadow trick lifted to 3D) avoid overlap when all 3 faces meet at a corner, but taper freestanding wall tops down to knife-edges and leave 90° V-notches on the outside of L-corners.
+- **Chosen solution (`was-web/src/models/three3d/geometryBuilder3d.ts`):** Partition the thickened face skeleton (`t = 0.08`, half-thickness `h = 0.04`) into **strictly disjoint** panels, edge beams, and corner joints:
+  - **`square3d` (Cartesian `J/I` Partition):** Partition each axis into joint intervals `J_k = [k-h, k+h]` and interior intervals `I_k = (k+h, k+1-h)`:
+    - Wall & floor panels (`J×I×I`, `I×J×I`, `I×I×J`, inset to `1 - t = 0.92`).
+    - Edge beams (`J×J×I`, `J×I×J`, `I×J×J`) emitted whenever `>= 1` of the 4 incident faces exists (covers all **15 non-empty subsets** per vertical or horizontal edge: end cap, straight seam, L-corner, T-junction, +-cross, floor/wall seam).
+    - 3D corner cubes (`J×J×J`, `t × t × t`) emitted whenever `>= 1` of the **12 incident faces** (8 vertical walls + 4 floors) exists (covers all **4,095 non-empty 3D corner arrangements**).
+  - **`hex3d` (Inset Hex + Equilateral-Triangle Vertex Prisms):**
+    - Inset vertical hex wall panels of width `W_hex = (1 - t) / √3` and height `1 - t`, and inset pointy-top hex floor tiles of radius `R' = (1 - t) / √3` and thickness `t`.
+    - Horizontal hex-edge beams (`W_hex × t × t`) emitted whenever `>= 1` of the 4 incident faces exists (all **15 non-empty subsets**).
+    - Exact **equilateral-triangle prisms** (`CylinderGeometry(t / √3, t / √3, h, 3)`) at both canonical hex vertex sublattices (`V_A` yaw `0`, `V_B` yaw `π`): flat side width equals `t`, apothem equals `h / √3`, meeting all 3 incident 120° walls and 3 hex floors flush to machine precision. Covers all **7 non-empty vertical-vertex wall subsets** and all **511 non-empty 3D hex corner subsets** (6 walls + 3 floors).
+  - **Result:** Proven `0.0` overlap volume in `was-web/unit/three3dJoints.test.ts` across all enumerated subsets and full scenes, zero corner pinholes at any zoom level, rendered in ~20 instanced draw calls total.
 
 ---
 
