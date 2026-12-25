@@ -1,0 +1,27 @@
+# Seeded into ~/.config/helix/languages.toml on first container setup if absent.
+# Persisted across container rebuilds in .devcontainer/.config/helix/languages.toml.
+#
+# Wire vscode-eslint-language-server (with ESLint flat config enabled for
+# was-web/eslint.config.js and was-web/server/eslint.config.js) alongside
+# typescript-language-server. All other repo languages (json, css, html,
+# markdown, yaml/ansible, bash, dockerfile, hcl/tfvars) use Helix's built-in
+# defaults automatically.
+
+[language-server.vscode-eslint-language-server.config.experimental]
+useFlatConfig = true
+
+[[language]]
+name = "typescript"
+language-servers = ["typescript-language-server", "vscode-eslint-language-server"]
+
+[[language]]
+name = "tsx"
+language-servers = ["typescript-language-server", "vscode-eslint-language-server"]
+
+[[language]]
+name = "javascript"
+language-servers = ["typescript-language-server", "vscode-eslint-language-server"]
+
+[[language]]
+name = "jsx"
+language-servers = ["typescript-language-server", "vscode-eslint-language-server"]

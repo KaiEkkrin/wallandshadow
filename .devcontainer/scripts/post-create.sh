@@ -26,11 +26,9 @@ DEVCONTAINER_DIR="/workspaces/wallandshadow/.devcontainer"
 mkdir -p "$DEVCONTAINER_DIR/.config"
 mkdir -p "$DEVCONTAINER_DIR/.claude"
 mkdir -p "$DEVCONTAINER_DIR/.gemini"
-mkdir -p "$DEVCONTAINER_DIR/.local/share/nvim"
-mkdir -p "$DEVCONTAINER_DIR/.local/state/nvim"
 
 # Create parent directories in home if they don't exist
-mkdir -p "$HOME/.cache" "$HOME/.local/share" "$HOME/.local/state"
+mkdir -p "$HOME/.cache"
 
 # Create symlinks from home directory to workspace
 # Use $HOME instead of /home/node for Podman rootless compatibility
@@ -40,9 +38,9 @@ mkdir -p "$HOME/.cache" "$HOME/.local/share" "$HOME/.local/state"
 # ~/.claude or ~/.gemini as real directories during the image build. ln -sfn
 # cannot replace a directory — it creates the symlink *inside* the directory
 # instead. We must remove any real directory first so the symlink points where
-# we expect. Same precaution for ~/.config and the nvim data/state dirs (a
-# previous container life may have populated them).
-for dir in "$HOME/.claude" "$HOME/.gemini" "$HOME/.config" "$HOME/.local/share/nvim" "$HOME/.local/state/nvim"; do
+# we expect. Same precaution for ~/.config (a previous container life may have
+# populated it).
+for dir in "$HOME/.claude" "$HOME/.gemini" "$HOME/.config"; do
     if [ -d "$dir" ] && [ ! -L "$dir" ]; then
         rm -rf "$dir"
     fi
@@ -52,33 +50,28 @@ ln -sfn "$DEVCONTAINER_DIR/.claude" "$HOME/.claude"
 ln -sfn "$DEVCONTAINER_DIR/.gemini" "$HOME/.gemini"
 mkdir -p "$DEVCONTAINER_DIR/.cache/ms-playwright"
 ln -sfn "$DEVCONTAINER_DIR/.cache/ms-playwright" "$HOME/.cache/ms-playwright"
-ln -sfn "$DEVCONTAINER_DIR/.local/share/nvim" "$HOME/.local/share/nvim"
-ln -sfn "$DEVCONTAINER_DIR/.local/state/nvim" "$HOME/.local/state/nvim"
 
 echo "   ✅ \$HOME/.config -> .devcontainer/.config"
 echo "   ✅ \$HOME/.claude -> .devcontainer/.claude"
 echo "   ✅ \$HOME/.gemini -> .devcontainer/.gemini"
 echo "   ✅ \$HOME/.cache/ms-playwright -> .devcontainer/.cache/ms-playwright"
-echo "   ✅ \$HOME/.local/share/nvim -> .devcontainer/.local/share/nvim"
-echo "   ✅ \$HOME/.local/state/nvim -> .devcontainer/.local/state/nvim"
 echo ""
 
-# Clone dot-config into ~/.config so neovim, zellij, etc. pick up the shared config.
-# Uses HTTPS (no SSH key setup needed in the container; push from the host instead).
-# Existing untracked dirs (e.g. Code/ from VS Code) are preserved; tracked files are
-# force-checked-out so the dot-config content is always authoritative.
-echo "📝 Setting up dot-config..."
+# Seed default Helix and tmux configs if not already present (never overwrites
+# user customisations persisted in .devcontainer/.config/).
+echo "📝 Seeding default editor and tmux configs..."
+SEED_DIR="$DEVCONTAINER_DIR/config"
 CONFIG_DIR="$DEVCONTAINER_DIR/.config"
-if [ ! -d "$CONFIG_DIR/.git" ]; then
-    echo "   Cloning dot-config from GitHub..."
-    git init "$CONFIG_DIR"
-    git -C "$CONFIG_DIR" remote add origin https://github.com/KaiEkkrin/dot-config.git
-    git -C "$CONFIG_DIR" fetch origin main
-    git -C "$CONFIG_DIR" checkout -f main
-    echo "   ✅ dot-config checked out"
-else
-    echo "   ✅ dot-config already present (skipping clone)"
-fi
+for rel in helix/config.toml helix/languages.toml tmux/tmux.conf; do
+    dest="$CONFIG_DIR/$rel"
+    if [ ! -f "$dest" ]; then
+        mkdir -p "$(dirname "$dest")"
+        cp "$SEED_DIR/$rel" "$dest"
+        echo "   ✅ Seeded ~/.config/$rel"
+    else
+        echo "   ✅ ~/.config/$rel already present (kept existing)"
+    fi
+done
 echo ""
 
 # Install workspace dependencies (was-web and its server/shared workspaces)

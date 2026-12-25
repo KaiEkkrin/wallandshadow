@@ -1,6 +1,6 @@
 # Wall & Shadow Dev Container
 
-Complete development environment for Wall & Shadow with Node.js, PostgreSQL, RustFS, and optional GPU support for Playwright/WebGL tests. Also includes a full terminal toolchain: neovim (LazyVim), zellij, ripgrep, fd, fzf, lazygit, Rust, and tree-sitter. Editor config is synced from [KaiEkkrin/dot-config](https://github.com/KaiEkkrin/dot-config) on first launch.
+Complete development environment for Wall & Shadow with Node.js, PostgreSQL, RustFS, and optional GPU support for Playwright/WebGL tests. Also includes a full terminal toolchain: Helix (`hx`) with bundled tree-sitter parsers and repo-matched LSPs, `tmux`, `glow`, `ripgrep`, `fd`, `fzf`, `lazygit`, and `shellcheck`. Default `hx` and `tmux` configs are seeded into `~/.config` on first launch and persist across rebuilds.
 
 PostgreSQL and RustFS start automatically when the container starts — no external Compose setup needed.
 
@@ -30,11 +30,11 @@ PostgreSQL and RustFS start automatically when the container starts — no exter
 
 ## Terminal Development (devcontainer CLI)
 
-Use this workflow when you don't want VS Code — e.g. developing over SSH, or in a tmux/zellij session on the host.
+Use this workflow when you don't want VS Code — e.g. developing over SSH, or in a tmux session on the host.
 
 ### Build the container image
 
-From the repository root (takes ~15–20 min first time; brew and rustup are installed during the build):
+From the repository root:
 
 ```bash
 devcontainer build --workspace-folder .
@@ -46,13 +46,13 @@ devcontainer build --workspace-folder .
 devcontainer up --workspace-folder .
 ```
 
-On first launch this runs the post-create script: installs npm dependencies (`npm ci`), initialises PostgreSQL, clones dot-config into `~/.config`, etc. PostgreSQL and RustFS start automatically on every subsequent launch.
+On first launch this runs the post-create script: installs npm dependencies (`npm ci`), initialises PostgreSQL, seeds default Helix and tmux configs into `~/.config`, etc. PostgreSQL and RustFS start automatically on every subsequent launch.
 
 ### Connect a terminal
 
 ```bash
-# Open zellij (recommended — gives you panes and tabs)
-devcontainer exec --workspace-folder . zellij
+# Open tmux (recommended — gives you panes and windows)
+devcontainer exec --workspace-folder . tmux
 
 # Or drop straight into bash
 devcontainer exec --workspace-folder . bash
@@ -78,7 +78,7 @@ Database port 5432 is intentionally not published to avoid conflicts with host s
 devcontainer up --workspace-folder . --remove-existing-container
 ```
 
-This recreates the container from the updated image. PostgreSQL data, RustFS data, dot-config, and all other content in `.devcontainer/` persist because they live in the bind-mounted workspace.
+This recreates the container from the updated image. PostgreSQL data, RustFS data, `~/.config`, and all other content in `.devcontainer/` persist because they live in the bind-mounted workspace.
 
 If the container looks wrong after a rebuild (e.g. a tool is missing that the Dockerfile installs), the CLI may have reused a cached image layer. Force a full image rebuild with:
 
@@ -89,38 +89,36 @@ devcontainer up --workspace-folder . --remove-existing-container
 
 VS Code equivalent: **F1 → "Dev Containers: Rebuild Container Without Cache"**.
 
-### dot-config sync
+### Default Helix and tmux configs
 
-`~/.config` inside the container is a clone of [KaiEkkrin/dot-config](https://github.com/KaiEkkrin/dot-config). It is:
+On first launch, `post-create.sh` copies the starter files from `.devcontainer/config/` into `~/.config/` (`.devcontainer/.config/`) if they do not already exist:
 
-- **Cloned** (HTTPS) the first time `devcontainer up` runs.
-- **Pulled** (`--ff-only`) on every subsequent container start. If the pull can't fast-forward, `post-start.sh` prints git's own error and leaves the clone untouched; it never blocks container start. The usual cause is editing a file here that was also committed from the host, which leaves the two diverged and makes `--ff-only` refuse on every start until you commit, stash or discard the local edit.
+- `helix/config.toml` — enables `true-color` and `soft-wrap` by default
+- `helix/languages.toml` — enables `vscode-eslint-language-server` (with ESLint flat config) alongside `typescript-language-server`
+- `tmux/tmux.conf` — enables 24-bit colour (including `xterm-kitty`), mouse support, low `escape-time` for Helix, OSC 52 clipboard passthrough, and 50k scrollback
 
-To push changes back to the repo, do so from the **host** — the workspace is bind-mounted so `git push` works there without needing SSH keys inside the container. If you later want to push from inside the container, switch the remote:
-
-```bash
-git -C ~/.config remote set-url origin git@github.com:KaiEkkrin/dot-config.git
-```
+Existing files in `.devcontainer/.config/` are never overwritten, so your edits persist across container rebuilds.
 
 ### Available tools
 
 | Tool | How installed | Update |
 | --- | --- | --- |
-| `nvim` (neovim) | Homebrew | `brew upgrade neovim` |
-| `zellij` | Homebrew | `brew upgrade zellij` |
-| `rg` (ripgrep) | Homebrew | `brew upgrade ripgrep` |
-| `fd` | Homebrew | `brew upgrade fd` |
-| `fzf` | Homebrew | `brew upgrade fzf` |
-| `lazygit` | Homebrew | `brew upgrade lazygit` |
-| `tree-sitter` | npm (global) | `npm update -g tree-sitter-cli` |
-| `cargo` / `rustup` | rustup | `rustup update` |
+| `hx` (Helix) | GitHub release tarball (`ARG HELIX_VERSION`, bundled tree-sitter parsers) | Bump `HELIX_VERSION` in `Dockerfile` and rebuild |
+| `tmux` | apt (Debian Trixie) | `sudo apt-get update && sudo apt-get install --only-upgrade tmux` |
+| `glow` | apt (Debian Trixie) | `sudo apt-get update && sudo apt-get install --only-upgrade glow` |
+| `rg` (ripgrep) | apt (Debian Trixie) | `sudo apt-get update && sudo apt-get install --only-upgrade ripgrep` |
+| `fd` (`fd-find`) | apt (Debian Trixie, symlinked at `/usr/local/bin/fd`) | `sudo apt-get update && sudo apt-get install --only-upgrade fd-find` |
+| `fzf` | apt (Debian Trixie) | `sudo apt-get update && sudo apt-get install --only-upgrade fzf` |
+| `lazygit` | apt (Debian Trixie) | `sudo apt-get update && sudo apt-get install --only-upgrade lazygit` |
+| `shellcheck` | apt (Debian Trixie) | `sudo apt-get update && sudo apt-get install --only-upgrade shellcheck` |
+| `marksman`, `terraform-ls` | Standalone release binaries (`Dockerfile`) | Bump `MARKSMAN_VERSION` / `TERRAFORM_LS_VERSION` in `Dockerfile` |
+| TS / Web / YAML / Bash / Docker / Ansible LSPs | npm (global, `Dockerfile`) | Rebuild image (or `npm update -g ...`) |
 | `gh` (GitHub CLI) | apt, from cli.github.com | `sudo apt-get update && sudo apt-get install --only-upgrade gh` |
 | `gh stack` | gh extension (Dockerfile) | `gh extension upgrade gh-stack` |
 | `claude` (Claude Code CLI) | curl installer (Dockerfile) | `claude update` |
 | `agy` (Antigravity CLI) | curl installer (Dockerfile) | `agy update` |
-| `brew` itself | — | `brew update && brew upgrade` |
 
-Neovim opens with LazyVim (from dot-config). Mason installs LSPs on first use — neovim will prompt on first open.
+Run `hx --health` inside the container to inspect detected language servers and bundled tree-sitter grammars.
 
 ---
 
@@ -295,10 +293,8 @@ The repository is mounted as a bind mount at `/workspaces/wallandshadow`. Cache 
 - `~/.claude` → `.devcontainer/.claude`
 - `~/.gemini` → `.devcontainer/.gemini`
 - `~/.cache/ms-playwright` → `.devcontainer/.cache/ms-playwright`
-- `~/.local/share/nvim` → `.devcontainer/.local/share/nvim` (lazy.nvim plugins, Mason LSPs, treesitter parsers)
-- `~/.local/state/nvim` → `.devcontainer/.local/state/nvim` (undo, shada, lazy readme cache)
 
-This keeps cache/config persistent across container rebuilds. The nvim symlinks in particular avoid a ~1 GB re-download (plugins + Mason packages + parser rebuilds) on every recreate.
+This keeps caches, credentials, and editor/tmux configs persistent across container rebuilds.
 
 ### Environment Variables
 
