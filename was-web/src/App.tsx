@@ -34,6 +34,10 @@ const MapPage = lazy(() => import('./Map'));
 const OidcCallback = lazy(() => import('./OidcCallback'));
 const Shared = lazy(() => import('./Shared'));
 
+const enable3DSandbox =
+  import.meta.env.DEV || import.meta.env.VITE_ENABLE_3D_SANDBOX === 'true';
+const Dev3DSandbox = enable3DSandbox ? lazy(() => import('./Dev3DSandbox')) : null;
+
 function App(props: IRoutingProps) {
   // Set environment-specific CSS custom properties on mount
   useEffect(() => {
@@ -41,6 +45,22 @@ function App(props: IRoutingProps) {
     document.documentElement.style.setProperty('--env-background', colors.background);
     document.documentElement.style.setProperty('--env-navbar-bg', colors.navbar);
   }, []);
+
+  // Standalone dev/preview route for the 3D rendering spike (#442).
+  // Bypasses Hono/auth providers so it works offline on test hardware with zero backend.
+  if (
+    Dev3DSandbox &&
+    typeof window !== 'undefined' &&
+    window.location.pathname.startsWith('/dev/3d-sandbox')
+  ) {
+    return (
+      <div className="App">
+        <Suspense fallback={<Throbber />}>
+          <Dev3DSandbox />
+        </Suspense>
+      </div>
+    );
+  }
 
   return (
     <div className="App">

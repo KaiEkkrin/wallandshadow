@@ -38,6 +38,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       web: ${{ inputs.force_all && 'true' || steps.filter.outputs.web }}
+      gpu3d: ${{ inputs.force_all && 'true' || steps.filter.outputs.gpu3d }}
       server: ${{ inputs.force_all && 'true' || steps.filter.outputs.server }}
       dockerfile: ${{ inputs.force_all && 'true' || steps.filter.outputs.dockerfile }}
       workflows: ${{ inputs.force_all && 'true' || steps.filter.outputs.workflows }}
@@ -55,6 +56,14 @@ jobs:
           filters: |
             web:
               - 'was-web/**'
+              - '.github/workflows/ci.yml'
+            gpu3d:
+              - 'was-web/src/models/three3d/**'
+              - 'was-web/src/components/map3d/**'
+              - 'was-web/src/Dev3DSandbox*'
+              - 'was-web/smoke-3d/**'
+              - 'was-web/package.json'
+              - 'was-web/package-lock.json'
               - '.github/workflows/ci.yml'
             server:
               - 'was-web/server/**'
@@ -127,12 +136,21 @@ jobs:
         working-directory: was-web
         run: npm run test:smoke
 
+      # Runs standalone 3D WebGPU/WebGL2 shader & CPU-vs-GPU Grid-DDA parity tests
+      # via Chromium SwiftShader whenever 3D renderer files or dependencies change.
+      - name: 3D GPU parity & shader functional test
+        if: ${{ needs.changes.outputs.gpu3d == 'true' }}
+        working-directory: was-web
+        run: npm run test:3d-gpu
+
       - name: Upload smoke test artefacts
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: smoke-test-results
-          path: was-web/smoke/test-results/
+          path: |
+            was-web/smoke/test-results/
+            was-web/smoke-3d/test-results/
           retention-days: 7
           if-no-files-found: ignore
 
