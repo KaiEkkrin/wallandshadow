@@ -47,7 +47,7 @@ const DEFAULT_CONFIG: SandboxConfig = {
 
 const VALID_SCENES = new Set<string>(SCENE_PRESET_IDS);
 const VALID_STYLES = new Set<string>(['diorama', 'toon', 'luminous', 'clay']);
-const VALID_LIGHTING = new Set<string>(['see-everything', 'los-only', 'los-and-lights']);
+const VALID_LIGHTING = new Set<string>(['see-everything', 'see-everything-lights', 'los-only', 'los-and-lights']);
 const VALID_LOS = new Set<string>(['grid-dda', 'cubemap-shadows', 'hybrid']);
 const VALID_SOFT = new Set<string>(['octahedral-pcss', 'dda-1x', 'dda-5x', 'dda-9x']);
 const VALID_CAMERA = new Set<string>(['diablo-persp', 'diablo-ortho', 'top-down', 'free']);
@@ -482,11 +482,12 @@ function Dev3DSandbox() {
           </div>
 
           <div className="sandbox3d-section">
-            <div className="sandbox3d-section-title">Lighting Mode (#440 3-Option Radio)</div>
+            <div className="sandbox3d-section-title">Lighting Mode</div>
             <div className="sandbox3d-btn-group">
               {(
                 [
                   ['see-everything', 'See-Everything'],
+                  ['see-everything-lights', 'See All + Lights'],
                   ['los-only', 'LoS Only'],
                   ['los-and-lights', 'LoS + Lights'],
                 ] as const
@@ -697,7 +698,7 @@ function Dev3DSandbox() {
               disabled={benchRunning || !ready}
               onClick={() => void handleRunBenchmarks()}
             >
-              {benchRunning ? benchProgress || 'Running...' : 'Run Full Benchmark Matrix (10 Cases)'}
+              {benchRunning ? benchProgress || 'Running...' : 'Run Full Benchmark Matrix (11 Cases)'}
             </button>
             <div className="sandbox3d-hint">
               Measures Grid-DDA vs Cubemap Shadows on typical &amp; stress scenes + GPU parity, and exports JSON/Markdown for RX 9070 vs RX 570 comparison.

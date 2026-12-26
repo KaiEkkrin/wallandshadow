@@ -46,10 +46,14 @@ export interface NonOverlappingMapGeometry {
   readonly floorPanels: readonly FloorPanelInstance[];
   /** Wall-colored box joints: square edge strips & corners, or hex horizontal edge beams touching a wall */
   readonly wallBoxJoints: readonly BoxInstanceTransform[];
+  /** Translucent-only box joints framing occupancy=2 walls where no solid wall or floor occupies the joint */
+  readonly translucentWallBoxJoints: readonly BoxInstanceTransform[];
   /** Floor-only box joints: square floor seams/corners, or hex horizontal floor seams with no incident wall */
   readonly floorBoxJoints: readonly BoxInstanceTransform[];
   /** Hex-only equilateral-triangle prism vertical posts & wall-touching 3D corner nodes */
   readonly wallTriJoints: readonly HexTriInstanceTransform[];
+  /** Hex-only equilateral-triangle prism translucent-only posts & corner nodes */
+  readonly translucentWallTriJoints: readonly HexTriInstanceTransform[];
   /** Hex-only equilateral-triangle prism floor-only 3D corner nodes */
   readonly floorTriJoints: readonly HexTriInstanceTransform[];
 }
@@ -67,13 +71,14 @@ function faceKey(x: number, y: number, z: number, ch: CanonicalFaceChannel): str
 }
 
 interface HalfSlabSpec {
-  readonly bucket: 'wall' | 'floor';
+  readonly bucket: 'wall' | 'floor' | 'translucent';
   readonly colourIndex: number;
 }
 
-function resolveHalfSlab(wallCol: number, floorCol: number): HalfSlabSpec | null {
+function resolveHalfSlab(wallCol: number, floorCol: number, hasTranslucent: boolean): HalfSlabSpec | null {
   if (wallCol >= 0) return { bucket: 'wall', colourIndex: wallCol };
   if (floorCol >= 0) return { bucket: 'floor', colourIndex: floorCol };
+  if (hasTranslucent) return { bucket: 'translucent', colourIndex: 0 };
   return null;
 }
 
@@ -93,11 +98,17 @@ function emitSplitBoxJoint(
   upperWallCol: number,
   lowerWallCol: number,
   floorCol: number,
+  upperTranslucent: boolean,
+  lowerTranslucent: boolean,
   wallBoxJoints: BoxInstanceTransform[],
-  floorBoxJoints: BoxInstanceTransform[]
+  floorBoxJoints: BoxInstanceTransform[],
+  translucentWallBoxJoints: BoxInstanceTransform[]
 ): void {
-  const upper = resolveHalfSlab(upperWallCol, floorCol);
-  const lower = resolveHalfSlab(lowerWallCol, floorCol);
+  const upper = resolveHalfSlab(upperWallCol, floorCol, upperTranslucent);
+  const lower = resolveHalfSlab(lowerWallCol, floorCol, lowerTranslucent);
+
+  const pickTarget = (b: HalfSlabSpec['bucket']) =>
+    b === 'wall' ? wallBoxJoints : b === 'floor' ? floorBoxJoints : translucentWallBoxJoints;
 
   if (
     upper !== null &&
@@ -105,8 +116,7 @@ function emitSplitBoxJoint(
     upper.bucket === lower.bucket &&
     upper.colourIndex === lower.colourIndex
   ) {
-    const target = upper.bucket === 'wall' ? wallBoxJoints : floorBoxJoints;
-    target.push({
+    pickTarget(upper.bucket).push({
       center: { x: cx, y: vy, z: cz },
       scale: [sx, WALL_THICKNESS, sz],
       yawRad,
@@ -116,8 +126,7 @@ function emitSplitBoxJoint(
   }
 
   if (upper !== null) {
-    const target = upper.bucket === 'wall' ? wallBoxJoints : floorBoxJoints;
-    target.push({
+    pickTarget(upper.bucket).push({
       center: { x: cx, y: vy + QUARTER_THICKNESS, z: cz },
       scale: [sx, HALF_THICKNESS, sz],
       yawRad,
@@ -126,8 +135,7 @@ function emitSplitBoxJoint(
   }
 
   if (lower !== null) {
-    const target = lower.bucket === 'wall' ? wallBoxJoints : floorBoxJoints;
-    target.push({
+    pickTarget(lower.bucket).push({
       center: { x: cx, y: vy - QUARTER_THICKNESS, z: cz },
       scale: [sx, HALF_THICKNESS, sz],
       yawRad,
@@ -147,11 +155,17 @@ function emitSplitHexTriJoint(
   upperWallCol: number,
   lowerWallCol: number,
   floorCol: number,
+  upperTranslucent: boolean,
+  lowerTranslucent: boolean,
   wallTriJoints: HexTriInstanceTransform[],
-  floorTriJoints: HexTriInstanceTransform[]
+  floorTriJoints: HexTriInstanceTransform[],
+  translucentWallTriJoints: HexTriInstanceTransform[]
 ): void {
-  const upper = resolveHalfSlab(upperWallCol, floorCol);
-  const lower = resolveHalfSlab(lowerWallCol, floorCol);
+  const upper = resolveHalfSlab(upperWallCol, floorCol, upperTranslucent);
+  const lower = resolveHalfSlab(lowerWallCol, floorCol, lowerTranslucent);
+
+  const pickTarget = (b: HalfSlabSpec['bucket']) =>
+    b === 'wall' ? wallTriJoints : b === 'floor' ? floorTriJoints : translucentWallTriJoints;
 
   if (
     upper !== null &&
@@ -159,8 +173,7 @@ function emitSplitHexTriJoint(
     upper.bucket === lower.bucket &&
     upper.colourIndex === lower.colourIndex
   ) {
-    const target = upper.bucket === 'wall' ? wallTriJoints : floorTriJoints;
-    target.push({
+    pickTarget(upper.bucket).push({
       center: { x: cx, y: vy, z: cz },
       height: WALL_THICKNESS,
       yawRad,
@@ -170,8 +183,7 @@ function emitSplitHexTriJoint(
   }
 
   if (upper !== null) {
-    const target = upper.bucket === 'wall' ? wallTriJoints : floorTriJoints;
-    target.push({
+    pickTarget(upper.bucket).push({
       center: { x: cx, y: vy + QUARTER_THICKNESS, z: cz },
       height: HALF_THICKNESS,
       yawRad,
@@ -180,8 +192,7 @@ function emitSplitHexTriJoint(
   }
 
   if (lower !== null) {
-    const target = lower.bucket === 'wall' ? wallTriJoints : floorTriJoints;
-    target.push({
+    pickTarget(lower.bucket).push({
       center: { x: cx, y: vy - QUARTER_THICKNESS, z: cz },
       height: HALF_THICKNESS,
       yawRad,
@@ -225,6 +236,9 @@ export function buildNonOverlappingGeometry(
   const hasSolidWall = (x: number, y: number, z: number, ch: 'f0' | 'f1' | 'f2'): boolean =>
     grid.getFace({ x, y, z }, ch) === 1;
 
+  const hasTranslucentWall = (x: number, y: number, z: number, ch: 'f0' | 'f1' | 'f2'): boolean =>
+    grid.getFace({ x, y, z }, ch) === 2;
+
   // 1. Collect rendered floor panels
   for (let y = grid.minY; y < grid.minY + grid.sizeY; y++) {
     for (let z = grid.minZ; z < grid.minZ + grid.sizeZ; z++) {
@@ -252,8 +266,10 @@ export function buildNonOverlappingGeometry(
   const wallPanels: BoxInstanceTransform[] = [];
   const translucentWallPanels: BoxInstanceTransform[] = [];
   const wallBoxJoints: BoxInstanceTransform[] = [];
+  const translucentWallBoxJoints: BoxInstanceTransform[] = [];
   const floorBoxJoints: BoxInstanceTransform[] = [];
   const wallTriJoints: HexTriInstanceTransform[] = [];
+  const translucentWallTriJoints: HexTriInstanceTransform[] = [];
   const floorTriJoints: HexTriInstanceTransform[] = [];
 
   const channels: readonly ('f0' | 'f1' | 'f2')[] =
@@ -290,23 +306,28 @@ export function buildNonOverlappingGeometry(
     buildSquareJoints(
       grid,
       hasSolidWall,
-      isFloorRendered,
-      getWallColour,
-      getFloorColour,
-      wallBoxJoints,
-      floorBoxJoints
-    );
-  } else {
-    buildHexJoints(
-      grid,
-      hasSolidWall,
+      hasTranslucentWall,
       isFloorRendered,
       getWallColour,
       getFloorColour,
       wallBoxJoints,
       floorBoxJoints,
+      translucentWallBoxJoints
+    );
+  } else {
+    buildHexJoints(
+      grid,
+      hasSolidWall,
+      hasTranslucentWall,
+      isFloorRendered,
+      getWallColour,
+      getFloorColour,
+      wallBoxJoints,
+      floorBoxJoints,
+      translucentWallBoxJoints,
       wallTriJoints,
-      floorTriJoints
+      floorTriJoints,
+      translucentWallTriJoints
     );
   }
 
@@ -316,8 +337,10 @@ export function buildNonOverlappingGeometry(
     translucentWallPanels,
     floorPanels,
     wallBoxJoints,
+    translucentWallBoxJoints,
     floorBoxJoints,
     wallTriJoints,
+    translucentWallTriJoints,
     floorTriJoints,
   };
 }
@@ -325,11 +348,13 @@ export function buildNonOverlappingGeometry(
 function buildSquareJoints(
   grid: OccupancyGrid3D,
   hasSolidWall: (x: number, y: number, z: number, ch: 'f0' | 'f1' | 'f2') => boolean,
+  hasTranslucentWall: (x: number, y: number, z: number, ch: 'f0' | 'f1' | 'f2') => boolean,
   isFloorRendered: (x: number, y: number, z: number) => boolean,
   getWallColour: (x: number, y: number, z: number, ch: 'f0' | 'f1' | 'f2') => number,
   getFloorColour: (x: number, y: number, z: number) => number,
   wallBoxJoints: BoxInstanceTransform[],
-  floorBoxJoints: BoxInstanceTransform[]
+  floorBoxJoints: BoxInstanceTransform[],
+  translucentWallBoxJoints: BoxInstanceTransform[]
 ): void {
   const xStart = grid.minX;
   const xEnd = grid.minX + grid.sizeX;
@@ -355,6 +380,18 @@ function buildSquareJoints(
             yawRad: 0,
             colourIndex: wallCol,
           });
+        } else if (
+          hasTranslucentWall(vx, ey, vz, 'f0') ||
+          hasTranslucentWall(vx, ey, vz - 1, 'f0') ||
+          hasTranslucentWall(vx, ey, vz, 'f1') ||
+          hasTranslucentWall(vx - 1, ey, vz, 'f1')
+        ) {
+          translucentWallBoxJoints.push({
+            center: { x: vx, y: ey + 0.5, z: vz },
+            scale: [WALL_THICKNESS, INNER_SPAN, WALL_THICKNESS],
+            yawRad: 0,
+            colourIndex: 0,
+          });
         }
       }
     }
@@ -366,12 +403,14 @@ function buildSquareJoints(
       for (let ex = xStart; ex < xEnd; ex++) {
         const upperWallCol = hasSolidWall(ex, vy, vz, 'f1') ? getWallColour(ex, vy, vz, 'f1') : -1;
         const lowerWallCol = hasSolidWall(ex, vy - 1, vz, 'f1') ? getWallColour(ex, vy - 1, vz, 'f1') : -1;
+        const upperTranslucent = hasTranslucentWall(ex, vy, vz, 'f1');
+        const lowerTranslucent = hasTranslucentWall(ex, vy - 1, vz, 'f1');
 
         let floorCol = -1;
         if (isFloorRendered(ex, vy, vz)) floorCol = getFloorColour(ex, vy, vz);
         else if (isFloorRendered(ex, vy, vz - 1)) floorCol = getFloorColour(ex, vy, vz - 1);
 
-        if (upperWallCol >= 0 || lowerWallCol >= 0 || floorCol >= 0) {
+        if (upperWallCol >= 0 || lowerWallCol >= 0 || floorCol >= 0 || upperTranslucent || lowerTranslucent) {
           emitSplitBoxJoint(
             ex + 0.5,
             vy,
@@ -382,8 +421,11 @@ function buildSquareJoints(
             upperWallCol,
             lowerWallCol,
             floorCol,
+            upperTranslucent,
+            lowerTranslucent,
             wallBoxJoints,
-            floorBoxJoints
+            floorBoxJoints,
+            translucentWallBoxJoints
           );
         }
       }
@@ -396,12 +438,14 @@ function buildSquareJoints(
       for (let vx = xStart; vx <= xEnd; vx++) {
         const upperWallCol = hasSolidWall(vx, vy, ez, 'f0') ? getWallColour(vx, vy, ez, 'f0') : -1;
         const lowerWallCol = hasSolidWall(vx, vy - 1, ez, 'f0') ? getWallColour(vx, vy - 1, ez, 'f0') : -1;
+        const upperTranslucent = hasTranslucentWall(vx, vy, ez, 'f0');
+        const lowerTranslucent = hasTranslucentWall(vx, vy - 1, ez, 'f0');
 
         let floorCol = -1;
         if (isFloorRendered(vx, vy, ez)) floorCol = getFloorColour(vx, vy, ez);
         else if (isFloorRendered(vx - 1, vy, ez)) floorCol = getFloorColour(vx - 1, vy, ez);
 
-        if (upperWallCol >= 0 || lowerWallCol >= 0 || floorCol >= 0) {
+        if (upperWallCol >= 0 || lowerWallCol >= 0 || floorCol >= 0 || upperTranslucent || lowerTranslucent) {
           emitSplitBoxJoint(
             vx,
             vy,
@@ -412,8 +456,11 @@ function buildSquareJoints(
             upperWallCol,
             lowerWallCol,
             floorCol,
+            upperTranslucent,
+            lowerTranslucent,
             wallBoxJoints,
-            floorBoxJoints
+            floorBoxJoints,
+            translucentWallBoxJoints
           );
         }
       }
@@ -427,6 +474,8 @@ function buildSquareJoints(
       for (let vx = xStart; vx <= xEnd; vx++) {
         let upperWallCol = -1;
         let lowerWallCol = -1;
+        let upperTranslucent = false;
+        let lowerTranslucent = false;
 
         for (const dz of [0, -1]) {
           if (upperWallCol < 0 && hasSolidWall(vx, vy, vz + dz, 'f0')) {
@@ -435,6 +484,8 @@ function buildSquareJoints(
           if (lowerWallCol < 0 && hasSolidWall(vx, vy - 1, vz + dz, 'f0')) {
             lowerWallCol = getWallColour(vx, vy - 1, vz + dz, 'f0');
           }
+          if (hasTranslucentWall(vx, vy, vz + dz, 'f0')) upperTranslucent = true;
+          if (hasTranslucentWall(vx, vy - 1, vz + dz, 'f0')) lowerTranslucent = true;
         }
         for (const dx of [0, -1]) {
           if (upperWallCol < 0 && hasSolidWall(vx + dx, vy, vz, 'f1')) {
@@ -443,6 +494,8 @@ function buildSquareJoints(
           if (lowerWallCol < 0 && hasSolidWall(vx + dx, vy - 1, vz, 'f1')) {
             lowerWallCol = getWallColour(vx + dx, vy - 1, vz, 'f1');
           }
+          if (hasTranslucentWall(vx + dx, vy, vz, 'f1')) upperTranslucent = true;
+          if (hasTranslucentWall(vx + dx, vy - 1, vz, 'f1')) lowerTranslucent = true;
         }
 
         let floorCol = -1;
@@ -454,7 +507,7 @@ function buildSquareJoints(
           }
         }
 
-        if (upperWallCol >= 0 || lowerWallCol >= 0 || floorCol >= 0) {
+        if (upperWallCol >= 0 || lowerWallCol >= 0 || floorCol >= 0 || upperTranslucent || lowerTranslucent) {
           emitSplitBoxJoint(
             vx,
             vy,
@@ -465,8 +518,11 @@ function buildSquareJoints(
             upperWallCol,
             lowerWallCol,
             floorCol,
+            upperTranslucent,
+            lowerTranslucent,
             wallBoxJoints,
-            floorBoxJoints
+            floorBoxJoints,
+            translucentWallBoxJoints
           );
         }
       }
@@ -483,13 +539,16 @@ const HEX_EDGE_NEIGHBORS: readonly (readonly ['f0' | 'f1' | 'f2', number, number
 function buildHexJoints(
   grid: OccupancyGrid3D,
   hasSolidWall: (q: number, y: number, r: number, ch: 'f0' | 'f1' | 'f2') => boolean,
+  hasTranslucentWall: (q: number, y: number, r: number, ch: 'f0' | 'f1' | 'f2') => boolean,
   isFloorRendered: (q: number, y: number, r: number) => boolean,
   getWallColour: (q: number, y: number, r: number, ch: 'f0' | 'f1' | 'f2') => number,
   getFloorColour: (q: number, y: number, r: number) => number,
   wallBoxJoints: BoxInstanceTransform[],
   floorBoxJoints: BoxInstanceTransform[],
+  translucentWallBoxJoints: BoxInstanceTransform[],
   wallTriJoints: HexTriInstanceTransform[],
-  floorTriJoints: HexTriInstanceTransform[]
+  floorTriJoints: HexTriInstanceTransform[],
+  translucentWallTriJoints: HexTriInstanceTransform[]
 ): void {
   const qStart = grid.minX - 1;
   const qEnd = grid.minX + grid.sizeX + 1;
@@ -505,12 +564,14 @@ function buildHexJoints(
         for (const [ch, dq, dr] of HEX_EDGE_NEIGHBORS) {
           const upperWallCol = hasSolidWall(q, vy, r, ch) ? getWallColour(q, vy, r, ch) : -1;
           const lowerWallCol = hasSolidWall(q, vy - 1, r, ch) ? getWallColour(q, vy - 1, r, ch) : -1;
+          const upperTranslucent = hasTranslucentWall(q, vy, r, ch);
+          const lowerTranslucent = hasTranslucentWall(q, vy - 1, r, ch);
 
           let floorCol = -1;
           if (isFloorRendered(q, vy, r)) floorCol = getFloorColour(q, vy, r);
           else if (isFloorRendered(q + dq, vy, r + dr)) floorCol = getFloorColour(q + dq, vy, r + dr);
 
-          if (upperWallCol >= 0 || lowerWallCol >= 0 || floorCol >= 0) {
+          if (upperWallCol >= 0 || lowerWallCol >= 0 || floorCol >= 0 || upperTranslucent || lowerTranslucent) {
             const xform = verticalFaceTransform('hex3d', { x: q, y: vy, z: r }, ch);
             emitSplitBoxJoint(
               xform.center.x,
@@ -522,8 +583,11 @@ function buildHexJoints(
               upperWallCol,
               lowerWallCol,
               floorCol,
+              upperTranslucent,
+              lowerTranslucent,
               wallBoxJoints,
-              floorBoxJoints
+              floorBoxJoints,
+              translucentWallBoxJoints
             );
           }
         }
@@ -583,10 +647,13 @@ function buildHexJoints(
         // Vertical hex-vertex posts at layer ey (height 1 - t)
         for (let ey = yStart; ey < yEnd; ey++) {
           let wallCol = -1;
+          let hasTrans = false;
           for (const [eq, er, ch] of v.edges) {
-            if (hasSolidWall(eq, ey, er, ch)) {
+            if (wallCol < 0 && hasSolidWall(eq, ey, er, ch)) {
               wallCol = getWallColour(eq, ey, er, ch);
-              break;
+            }
+            if (hasTranslucentWall(eq, ey, er, ch)) {
+              hasTrans = true;
             }
           }
           if (wallCol >= 0) {
@@ -596,6 +663,13 @@ function buildHexJoints(
               yawRad: v.yawRad,
               colourIndex: wallCol,
             });
+          } else if (hasTrans) {
+            translucentWallTriJoints.push({
+              center: { x: v.wx, y: ey + 0.5, z: v.wz },
+              height: INNER_SPAN,
+              yawRad: v.yawRad,
+              colourIndex: 0,
+            });
           }
         }
 
@@ -603,6 +677,8 @@ function buildHexJoints(
         for (let vy = yStart; vy <= yEnd; vy++) {
           let upperWallCol = -1;
           let lowerWallCol = -1;
+          let upperTranslucent = false;
+          let lowerTranslucent = false;
           for (const [eq, er, ch] of v.edges) {
             if (upperWallCol < 0 && hasSolidWall(eq, vy, er, ch)) {
               upperWallCol = getWallColour(eq, vy, er, ch);
@@ -610,6 +686,8 @@ function buildHexJoints(
             if (lowerWallCol < 0 && hasSolidWall(eq, vy - 1, er, ch)) {
               lowerWallCol = getWallColour(eq, vy - 1, er, ch);
             }
+            if (hasTranslucentWall(eq, vy, er, ch)) upperTranslucent = true;
+            if (hasTranslucentWall(eq, vy - 1, er, ch)) lowerTranslucent = true;
           }
 
           let floorCol = -1;
@@ -620,7 +698,7 @@ function buildHexJoints(
             }
           }
 
-          if (upperWallCol >= 0 || lowerWallCol >= 0 || floorCol >= 0) {
+          if (upperWallCol >= 0 || lowerWallCol >= 0 || floorCol >= 0 || upperTranslucent || lowerTranslucent) {
             emitSplitHexTriJoint(
               v.wx,
               vy,
@@ -629,8 +707,11 @@ function buildHexJoints(
               upperWallCol,
               lowerWallCol,
               floorCol,
+              upperTranslucent,
+              lowerTranslucent,
               wallTriJoints,
-              floorTriJoints
+              floorTriJoints,
+              translucentWallTriJoints
             );
           }
         }

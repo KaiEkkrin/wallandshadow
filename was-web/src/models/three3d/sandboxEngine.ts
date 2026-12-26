@@ -108,8 +108,12 @@ const SCRATCH_CAM_RIGHT = new THREE.Vector3();
 const SCRATCH_COLOR = new THREE.Color();
 
 function createHexFloorPanelGeometry(): THREE.BufferGeometry {
-  // Strictly inset pointy-top hex panel centered on Y=0 (spans [-h, +h])
-  return new THREE.CylinderGeometry(HEX_FLOOR_RADIUS, HEX_FLOOR_RADIUS, WALL_THICKNESS, 6);
+  // Strictly inset pointy-top hex panel centered on Y=0 (spans [-h, +h]) with flat face normals
+  const indexed = new THREE.CylinderGeometry(HEX_FLOOR_RADIUS, HEX_FLOOR_RADIUS, WALL_THICKNESS, 6);
+  const flat = indexed.toNonIndexed();
+  indexed.dispose();
+  flat.computeVertexNormals();
+  return flat;
 }
 
 function createSquareFloorPanelGeometry(): THREE.BufferGeometry {
@@ -124,7 +128,12 @@ function createWallPanelGeometry(width: number): THREE.BufferGeometry {
 
 function createHexVertexTriGeometry(): THREE.BufferGeometry {
   // Unit-height equilateral triangular prism matching exact 120° hex vertex joint (radius = t / sqrt(3))
-  return new THREE.CylinderGeometry(HEX_VERTEX_TRI_RADIUS, HEX_VERTEX_TRI_RADIUS, 1.0, 3);
+  // Converted to non-indexed flat face normals so vertical hex posts match adjacent flat BoxGeometry panels
+  const indexed = new THREE.CylinderGeometry(HEX_VERTEX_TRI_RADIUS, HEX_VERTEX_TRI_RADIUS, 1.0, 3);
+  const flat = indexed.toNonIndexed();
+  indexed.dispose();
+  flat.computeVertexNormals();
+  return flat;
 }
 
 function percentile(sorted: readonly number[], p: number): number {
@@ -603,13 +612,21 @@ export class Sandbox3DEngine {
       false
     );
 
-    // 4. Strictly disjoint wall & floor box joints (edge strips & square corners / hex horizontal edge beams)
+    // 4. Strictly disjoint wall, translucent-wall, & floor box joints (edge strips & square corners / hex horizontal edge beams)
     addBoxInstancedMesh(
       new THREE.BoxGeometry(1, 1, 1),
       materials.wallJointMaterial,
       geomData.wallBoxJoints,
       WALL_PALETTE,
       true,
+      true
+    );
+    addBoxInstancedMesh(
+      new THREE.BoxGeometry(1, 1, 1),
+      materials.translucentWallMaterial,
+      geomData.translucentWallBoxJoints,
+      [new THREE.Color('#38bdf8')],
+      false,
       true
     );
     addBoxInstancedMesh(
@@ -623,13 +640,20 @@ export class Sandbox3DEngine {
 
     // 5. Hex3D equilateral-triangle vertical posts & 3D corner nodes
     addHexTriInstancedMesh(materials.wallJointMaterial, geomData.wallTriJoints, WALL_PALETTE);
+    addHexTriInstancedMesh(
+      materials.translucentWallMaterial,
+      geomData.translucentWallTriJoints,
+      [new THREE.Color('#38bdf8')]
+    );
     addHexTriInstancedMesh(materials.floorJointMaterial, geomData.floorTriJoints, FLOOR_PALETTE);
 
     this._wallInstanceCount =
       geomData.wallPanels.length +
       geomData.translucentWallPanels.length +
       geomData.wallBoxJoints.length +
-      geomData.wallTriJoints.length;
+      geomData.translucentWallBoxJoints.length +
+      geomData.wallTriJoints.length +
+      geomData.translucentWallTriJoints.length;
 
     // 6. Strictly inset horizontal floor panels
     if (geomData.floorPanels.length > 0) {
@@ -731,17 +755,18 @@ export class Sandbox3DEngine {
       this._lightFixtureMesh = fixtureMesh;
     }
 
-    // Allocate all MAX_LIGHTS (16) PointLights so Cubemap Shadows mode renders up to 16 lights.
-    // Enable shadow casting up to `_maxShadowCasters` (16 on GPUs supporting >=20 sampled textures/samplers;
-    // degrades gracefully to unshadowed lighting for lights beyond strict 16-texture WebGL2 limits).
+    // Allocate all MAX_LIGHTS (16) PointLights so Cubemap Shadows / Hybrid modes render up to 16 lights.
+    // Tuned for WebGPU non-linear perspective CubeDepthTexture with 0.08-thick walls:
+    // near=0.16 + bias=-0.00012 + normalBias=0.005 + 512×512 prevents Peter-Panning detachment
+    // past the darkened side of vertical walls while keeping shadow acne at zero!
     for (let i = 0; i < MAX_LIGHTS; i++) {
       const pl = new THREE.PointLight(0xffffff, 0, 18, 1.4);
       pl.castShadow = i < this._maxShadowCasters;
-      pl.shadow.mapSize.set(256, 256);
-      pl.shadow.bias = -0.0025;
-      pl.shadow.normalBias = 0.03;
-      pl.shadow.camera.near = 0.15;
-      pl.shadow.camera.far = 20;
+      pl.shadow.mapSize.set(512, 512);
+      pl.shadow.bias = -0.00012;
+      pl.shadow.normalBias = 0.005;
+      pl.shadow.camera.near = 0.16;
+      pl.shadow.camera.far = 22;
       pl.visible = false;
       root.add(pl);
       this._cubemapLights.push(pl);
@@ -882,12 +907,17 @@ export class Sandbox3DEngine {
     }
     uniforms.uLightCount.value = activeLightCount;
 
+    const showsPlacedLights =
+      this._config.lighting === 'see-everything-lights' ||
+      this._config.lighting === 'los-and-lights';
+
     if (this._lightFixtureMesh) {
-      this._lightFixtureMesh.visible = this._config.lighting === 'los-and-lights' && activeLightCount > 0;
+      this._lightFixtureMesh.visible = showsPlacedLights && activeLightCount > 0;
       this._lightFixtureMesh.count = activeLightCount;
     }
 
-    // Configure hardware cubemap shadow PointLights (active in `cubemap-shadows` and `hybrid` modes)
+    // Configure hardware cubemap shadow PointLights (active in `cubemap-shadows` and `hybrid` modes
+    // whenever lights or cubemap-LoS are enabled — including `see-everything-lights` builder preview)
     const useHardwareShadows =
       this._config.lighting !== 'see-everything' &&
       (this._config.losMethod === 'cubemap-shadows' || this._config.losMethod === 'hybrid');
@@ -900,20 +930,25 @@ export class Sandbox3DEngine {
         continue;
       }
 
-      if (this._config.lighting === 'los-and-lights' && i < activeLightCount) {
-        const l = def.lights[i];
-        const cellOrigin = cellCenterToWorld(def.gridType, l.coord);
-        const lx = def.gridType === 'square3d' ? l.coord.x + l.offset[0] : cellOrigin.x + l.offset[0];
-        const ly = l.coord.y + l.offset[1];
-        const lz = def.gridType === 'square3d' ? l.coord.z + l.offset[2] : cellOrigin.z + l.offset[2];
-        pl.position.set(lx, ly, lz);
-        pl.color.set(l.colour);
-        // Full bright cubemap intensity in both Cubemap Shadows & Hybrid (Hybrid strictly gates
-        // out-of-LoS texels to 0 in `colorNode` while preserving in-LoS light bleed!)
-        pl.intensity = this._config.losMethod === 'cubemap-shadows' ? 18 : 16;
-        pl.distance = l.radius * 1.4;
-        pl.visible = true;
-      } else if (i < activeViewerCount) {
+      if (showsPlacedLights) {
+        if (i < activeLightCount) {
+          const l = def.lights[i];
+          const cellOrigin = cellCenterToWorld(def.gridType, l.coord);
+          const lx = def.gridType === 'square3d' ? l.coord.x + l.offset[0] : cellOrigin.x + l.offset[0];
+          const ly = l.coord.y + l.offset[1];
+          const lz = def.gridType === 'square3d' ? l.coord.z + l.offset[2] : cellOrigin.z + l.offset[2];
+          pl.position.set(lx, ly, lz);
+          pl.color.set(l.colour);
+          // Full bright cubemap intensity in Cubemap Shadows & Hybrid (`los-and-lights` masks out-of-LoS
+          // texels to 0 in `colorNode`; `see-everything-lights` leaves pbrMask=1.0 on top of cool penumbra)
+          pl.intensity = this._config.losMethod === 'cubemap-shadows' ? 18 : 16;
+          pl.distance = l.radius * 1.4;
+          pl.visible = true;
+        } else {
+          pl.visible = false;
+          pl.intensity = 0;
+        }
+      } else if (this._config.lighting === 'los-only' && i < activeViewerCount) {
         const eye = this._viewerEyes[i];
         pl.position.set(eye.x, eye.y, eye.z);
         pl.color.set('#ffffff');
@@ -1468,9 +1503,12 @@ export class Sandbox3DEngine {
 
     const projected: ProjectedTokenSprite[] = [];
     for (const tv of this._tokenVisuals) {
-      // Hide tokens outside semantic LoS when LoS is active so circular sprites never leak hidden enemies!
+      // Hide tokens outside semantic LoS only when LoS is active (both `see-everything` and
+      // `see-everything-lights` builder modes show all tokens unobstructed)
       let inLos = true;
-      if (this._config.lighting !== 'see-everything' && this._occupancyGrid) {
+      const isLosActive =
+        this._config.lighting === 'los-only' || this._config.lighting === 'los-and-lights';
+      if (isLosActive && this._occupancyGrid) {
         inLos = isPointVisibleToAnyViewer(
           this._occupancyGrid,
           this._viewerEyes,

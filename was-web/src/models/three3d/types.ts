@@ -75,7 +75,7 @@ export interface LightSpec3D {
 }
 
 export type StylizedMode = 'diorama' | 'toon' | 'luminous' | 'clay';
-export type LightingMode = 'see-everything' | 'los-only' | 'los-and-lights';
+export type LightingMode = 'see-everything' | 'see-everything-lights' | 'los-only' | 'los-and-lights';
 export type LosMethod = 'grid-dda' | 'cubemap-shadows' | 'hybrid';
 export type CameraMode = 'diablo-persp' | 'diablo-ortho' | 'top-down' | 'free';
 export type StippleMode = 'corridor' | 'corridor-50' | 'depth-plane' | 'y-slice' | 'off';

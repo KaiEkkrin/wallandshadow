@@ -69,6 +69,9 @@ function assertNoSquareOverlaps(faces: readonly FacePlacement3D[], defaultFloor:
   for (const j of geom.wallBoxJoints) {
     allBoxes.push(boxToAabb(j.center, j.scale, j.yawRad));
   }
+  for (const j of geom.translucentWallBoxJoints) {
+    allBoxes.push(boxToAabb(j.center, j.scale, j.yawRad));
+  }
   for (const j of geom.floorBoxJoints) {
     allBoxes.push(boxToAabb(j.center, j.scale, j.yawRad));
   }
@@ -261,5 +264,152 @@ describe('Non-overlapping 3D wall & floor geometry decomposition', () => {
       expect(vaPost).toHaveLength(mask === 0 ? 0 : 1);
       grid.dispose();
     }
+  });
+
+  it('frames translucent (occupancy=2) walls tightly with zero overlap in square3d and hex3d', () => {
+    const def = buildSandboxScene('occlusion-gauntlet');
+    const grid = new OccupancyGrid3D(def.gridType, def.defaultFloor, def.boundsMin, def.boundsMax, def.faces);
+    const geom = buildNonOverlappingGeometry(grid, def.boundsMax, def.faces);
+
+    // Translucent wall at (0,0,0) f1 must have a translucent top beam at (0.5, 1.0, 0.0) and zero overlap
+    expect(geom.translucentWallPanels.length).toBeGreaterThan(0);
+    expect(geom.translucentWallBoxJoints.length).toBeGreaterThan(0);
+
+    const allBoxes: Aabb3[] = [
+      ...geom.wallPanels.map((w) => boxToAabb(w.center, w.scale, w.yawRad)),
+      ...geom.translucentWallPanels.map((w) => boxToAabb(w.center, w.scale, w.yawRad)),
+      ...geom.floorPanels.map((f) => boxToAabb(f.center, [INNER_SPAN, WALL_THICKNESS, INNER_SPAN], 0)),
+      ...geom.wallBoxJoints.map((j) => boxToAabb(j.center, j.scale, j.yawRad)),
+      ...geom.translucentWallBoxJoints.map((j) => boxToAabb(j.center, j.scale, j.yawRad)),
+      ...geom.floorBoxJoints.map((j) => boxToAabb(j.center, j.scale, j.yawRad)),
+    ];
+    for (let i = 0; i < allBoxes.length; i++) {
+      for (let j = i + 1; j < allBoxes.length; j++) {
+        expect(overlapVolume(allBoxes[i], allBoxes[j])).toBe(0);
+      }
+    }
+    grid.dispose();
+  });
+
+  it('proves zero 3D convex-prism interior overlap across the full hex-citadel preset via 2D XZ + Y SAT', () => {
+    interface Prism2D {
+      readonly minY: number;
+      readonly maxY: number;
+      readonly verts: readonly (readonly [number, number])[];
+      readonly axes: readonly (readonly [number, number])[];
+    }
+
+    const buildAxes = (verts: readonly (readonly [number, number])[]): (readonly [number, number])[] => {
+      const axes: (readonly [number, number])[] = [];
+      for (let i = 0; i < verts.length; i++) {
+        const [x0, z0] = verts[i];
+        const [x1, z1] = verts[(i + 1) % verts.length];
+        const nx = -(z1 - z0);
+        const nz = x1 - x0;
+        const len = Math.hypot(nx, nz);
+        if (len > 1e-9) axes.push([nx / len, nz / len]);
+      }
+      return axes;
+    };
+
+    const boxToPrism = (
+      center: { x: number; y: number; z: number },
+      scale: readonly [number, number, number],
+      yawRad: number
+    ): Prism2D => {
+      const c = Math.cos(yawRad);
+      const s = Math.sin(yawRad);
+      const hx = scale[0] * 0.5;
+      const hz = scale[2] * 0.5;
+      const local: readonly (readonly [number, number])[] = [
+        [-hx, -hz],
+        [hx, -hz],
+        [hx, hz],
+        [-hx, hz],
+      ];
+      // Three.js rotation around +Y: x' = x*cos + z*sin, z' = -x*sin + z*cos
+      const verts = local.map(([lx, lz]) => [
+        center.x + lx * c + lz * s,
+        center.z - lx * s + lz * c,
+      ] as const);
+      return {
+        minY: center.y - scale[1] * 0.5,
+        maxY: center.y + scale[1] * 0.5,
+        verts,
+        axes: buildAxes(verts),
+      };
+    };
+
+    const cylinderToPrism = (
+      center: { x: number; y: number; z: number },
+      radius: number,
+      height: number,
+      sides: number,
+      yawRad: number
+    ): Prism2D => {
+      const c = Math.cos(yawRad);
+      const s = Math.sin(yawRad);
+      const verts: (readonly [number, number])[] = [];
+      for (let k = 0; k < sides; k++) {
+        const theta = (k / sides) * Math.PI * 2;
+        const lx = radius * Math.sin(theta);
+        const lz = radius * Math.cos(theta);
+        verts.push([center.x + lx * c + lz * s, center.z - lx * s + lz * c]);
+      }
+      return {
+        minY: center.y - height * 0.5,
+        maxY: center.y + height * 0.5,
+        verts,
+        axes: buildAxes(verts),
+      };
+    };
+
+    const prismsOverlap = (a: Prism2D, b: Prism2D): boolean => {
+      const oy = Math.min(a.maxY, b.maxY) - Math.max(a.minY, b.minY);
+      if (oy <= 1e-5) return false;
+      for (const [ax, az] of [...a.axes, ...b.axes]) {
+        let aMin = Infinity;
+        let aMax = -Infinity;
+        for (const [vx, vz] of a.verts) {
+          const p = vx * ax + vz * az;
+          if (p < aMin) aMin = p;
+          if (p > aMax) aMax = p;
+        }
+        let bMin = Infinity;
+        let bMax = -Infinity;
+        for (const [vx, vz] of b.verts) {
+          const p = vx * ax + vz * az;
+          if (p < bMin) bMin = p;
+          if (p > bMax) bMax = p;
+        }
+        if (Math.min(aMax, bMax) - Math.max(aMin, bMin) <= 1e-5) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    const def = buildSandboxScene('hex-citadel');
+    const grid = new OccupancyGrid3D(def.gridType, def.defaultFloor, def.boundsMin, def.boundsMax, def.faces);
+    const geom = buildNonOverlappingGeometry(grid, def.boundsMax, def.faces);
+
+    const allPrisms: Prism2D[] = [
+      ...geom.wallPanels.map((w) => boxToPrism(w.center, w.scale, w.yawRad)),
+      ...geom.translucentWallPanels.map((w) => boxToPrism(w.center, w.scale, w.yawRad)),
+      ...geom.wallBoxJoints.map((j) => boxToPrism(j.center, j.scale, j.yawRad)),
+      ...geom.translucentWallBoxJoints.map((j) => boxToPrism(j.center, j.scale, j.yawRad)),
+      ...geom.floorBoxJoints.map((j) => boxToPrism(j.center, j.scale, j.yawRad)),
+      ...geom.floorPanels.map((f) => cylinderToPrism(f.center, HEX_FLOOR_RADIUS, WALL_THICKNESS, 6, 0)),
+      ...geom.wallTriJoints.map((t) => cylinderToPrism(t.center, HEX_VERTEX_TRI_RADIUS, t.height, 3, t.yawRad)),
+      ...geom.translucentWallTriJoints.map((t) => cylinderToPrism(t.center, HEX_VERTEX_TRI_RADIUS, t.height, 3, t.yawRad)),
+      ...geom.floorTriJoints.map((t) => cylinderToPrism(t.center, HEX_VERTEX_TRI_RADIUS, t.height, 3, t.yawRad)),
+    ];
+
+    for (let i = 0; i < allPrisms.length; i++) {
+      for (let j = i + 1; j < allPrisms.length; j++) {
+        expect(prismsOverlap(allPrisms[i], allPrisms[j])).toBe(false);
+      }
+    }
+    grid.dispose();
   });
 });

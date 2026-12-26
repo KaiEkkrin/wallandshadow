@@ -139,8 +139,9 @@ export function styleModeToIndex(mode: StylizedMode): number {
 
 export function lightingModeToIndex(mode: LightingMode): number {
   if (mode === 'see-everything') return 0;
-  if (mode === 'los-only') return 1;
-  return 2;
+  if (mode === 'see-everything-lights') return 1;
+  if (mode === 'los-only') return 2;
+  return 3;
 }
 
 export function losMethodToIndex(method: LosMethod): number {
@@ -912,7 +913,105 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
     return float(1.0);
   });
 
+  // Builds the shared stylized surface albedo (for PBR PointLight lit areas in Cubemap Shadows & Hybrid)
+  // so Diorama bevels, Toon ink-edges, Luminous glowing seams, and Clay gridlines remain visible under PointLights.
+  const buildStylizedPbrAlbedo = (
+    baseColorNode: Vec3Node,
+    isFloor: boolean,
+    isToken: boolean,
+    isTranslucentWall = false,
+    isJoint = false
+  ): Vec3Node =>
+    Fn(() => {
+      const n = normalize(normalWorld);
+      const vDir = normalize(cameraPosition.sub(positionWorld));
+      const uvCoord = uv();
+
+      const edgeDistX = min(uvCoord.x, float(1.0).sub(uvCoord.x));
+      const edgeDistY = min(uvCoord.y, float(1.0).sub(uvCoord.y));
+      const edgeMin = min(edgeDistX, edgeDistY);
+      const rawThinBorder = float(1.0).sub(smoothstep(0.02, 0.065, edgeMin));
+      const rawSoftBevel = float(1.0).sub(smoothstep(0.04, 0.16, edgeMin));
+      // Only show panel UV gridlines on square floor tiles (`isFloor && uGridType < 0.5`);
+      // hex floors are framed by `floorBoxJoints` and walls read seamlessly across panels + joints!
+      const showPanelBorder = isFloor
+        ? select(uGridType.lessThan(0.5), float(1.0), float(0.0))
+        : float(0.0);
+      const thinBorder = isJoint ? float(0.0) : rawThinBorder.mul(showPanelBorder);
+      const softBevel = isJoint ? float(0.0) : rawSoftBevel.mul(showPanelBorder);
+
+      // Anchor base cavity crease at floor top surface (Y = k + 0.04) and suppress completely on
+      // horizontal caps (1 - |n.y|) so wall top caps at Y=1,2 never shimmer across fract()!
+      const localY = fract(positionWorld.y.sub(0.04));
+      const verticalMask = clamp(float(1.0).sub(abs(n.y)), 0.0, 1.0);
+      const bottomCrease = float(1.0).sub(smoothstep(0.0, 0.18, localY)).mul(verticalMask);
+      const topCapMask = smoothstep(0.75, 0.96, n.y);
+      const fresnel = pow(clamp(float(1.0).sub(abs(dot(n, vDir))), 0.0, 1.0), 2.6);
+
+      const orientContrast = select(
+        abs(n.y).greaterThan(0.7),
+        float(1.06),
+        select(abs(n.x).greaterThan(0.5), float(0.92), float(0.78))
+      );
+
+      const albedo = vec3(0.0).toVar();
+
+      // Style 0: Diorama (orientation contrast + base cavity AO + seamless wall top-cap highlights)
+      If(uStyleMode.lessThan(0.5), () => {
+        const cavityAo = isFloor || isToken ? float(1.0) : float(1.0).sub(bottomCrease.mul(0.24));
+        const edgeAccent = isToken
+          ? fresnel.mul(0.26)
+          : isFloor
+            ? (isJoint ? float(0.06) : thinBorder.mul(0.10))
+            : topCapMask.mul(0.14);
+        albedo.assign(
+          baseColorNode.mul(orientContrast).mul(cavityAo).add(vec3(0.90, 0.88, 0.84).mul(edgeAccent.mul(0.75)))
+        );
+      })
+        // Style 1: Toon / Ink-Edge (ink border on floor seams + silhouette outline on walls/tokens)
+        .ElseIf(uStyleMode.lessThan(1.5), () => {
+          const inkMask = isToken
+            ? smoothstep(0.52, 0.72, fresnel)
+            : isFloor
+              ? (isJoint ? float(0.42) : thinBorder.mul(0.45))
+              : smoothstep(0.72, 0.88, fresnel).mul(0.6);
+          albedo.assign(mix(baseColorNode.mul(orientContrast), vec3(0.05, 0.06, 0.10), inkMask));
+        })
+        // Style 2: Luminous Rim / Reverse-AO (dark core + glowing floor seams & wall top caps/rims)
+        .ElseIf(uStyleMode.lessThan(2.5), () => {
+          const deepCore = baseColorNode.mul(vec3(0.32, 0.36, 0.46));
+          const rimHue = isToken
+            ? baseColorNode.mul(1.5).add(vec3(0.22, 0.22, 0.22))
+            : isFloor
+              ? vec3(0.24, 0.56, 0.78)
+              : vec3(0.45, 0.86, 1.0);
+          const rimStrength = isToken
+            ? fresnel.mul(0.95).add(0.22)
+            : isFloor
+              ? (isJoint ? float(0.38) : max(thinBorder.mul(0.35), softBevel.mul(0.08)))
+              : topCapMask.mul(0.55).add(fresnel.mul(0.38));
+          albedo.assign(deepCore.add(rimHue.mul(rimStrength.mul(0.8))));
+        })
+        // Style 3: Neutral Clay Debug (clay base + subtle floor gridlines; monolithic walls)
+        .Else(() => {
+          const clayBase = isToken ? baseColorNode : vec3(0.74, 0.76, 0.79);
+          const gridLine = isToken
+            ? float(0.0)
+            : isFloor
+              ? (isJoint ? float(0.14) : thinBorder.mul(0.14))
+              : float(0.0);
+          albedo.assign(mix(clayBase, vec3(0.22, 0.25, 0.30), gridLine));
+        });
+
+      if (isTranslucentWall) {
+        albedo.assign(mix(albedo, vec3(0.28, 0.88, 0.96), 0.55));
+      }
+      return albedo;
+    })();
+
   // Builds the shared stylized + LoS + placed-lights color node for walls, floors, joints, and tokens.
+  // uLightingMode: 0 = see-everything, 1 = see-everything-lights (builder penumbra + lights, no umbra),
+  //                2 = los-only, 3 = los-and-lights
   const buildShadedSurfaceColor = (
     baseColorNode: Vec3Node,
     sharedLosVisNode: FloatNode,
@@ -928,19 +1027,25 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
       const vDir = normalize(cameraPosition.sub(positionWorld));
       const uvCoord = uv();
 
-      // Face-edge proximity mask in [0, 1] (1 near cell/wall border, 0 in center).
-      // Joint strips represent the cell boundary itself, so suppress panel-UV micro-stripes on joints.
       const edgeDistX = min(uvCoord.x, float(1.0).sub(uvCoord.x));
       const edgeDistY = min(uvCoord.y, float(1.0).sub(uvCoord.y));
       const edgeMin = min(edgeDistX, edgeDistY);
       const rawThinBorder = float(1.0).sub(smoothstep(0.02, 0.065, edgeMin));
       const rawSoftBevel = float(1.0).sub(smoothstep(0.04, 0.16, edgeMin));
-      const thinBorder = isJoint ? float(0.0) : rawThinBorder;
-      const softBevel = isJoint ? float(0.0) : rawSoftBevel;
 
-      // World-height grounding cue (subtle cavity darkening near Y=0 seams & floor junctions)
-      const localY = fract(positionWorld.y);
-      const bottomCrease = float(1.0).sub(smoothstep(0.0, 0.18, localY));
+      // Only show panel UV gridlines on square floor tiles (`isFloor && uGridType < 0.5`);
+      // hex floors are framed by `floorBoxJoints` and walls read seamlessly across panels + joints!
+      const showPanelBorder = isFloor
+        ? select(uGridType.lessThan(0.5), float(1.0), float(0.0))
+        : float(0.0);
+      const thinBorder = isJoint ? float(0.0) : rawThinBorder.mul(showPanelBorder);
+      const softBevel = isJoint ? float(0.0) : rawSoftBevel.mul(showPanelBorder);
+
+      // Anchor base cavity crease at floor top surface (Y = k + 0.04) and suppress completely on
+      // horizontal caps (1 - |n.y|) so wall top caps at Y=1,2 never shimmer across fract()!
+      const localY = fract(positionWorld.y.sub(0.04));
+      const verticalMask = clamp(float(1.0).sub(abs(n.y)), 0.0, 1.0);
+      const bottomCrease = float(1.0).sub(smoothstep(0.0, 0.18, localY)).mul(verticalMask);
       const topCapMask = smoothstep(0.75, 0.96, n.y);
       const fresnel = pow(clamp(float(1.0).sub(abs(dot(n, vDir))), 0.0, 1.0), 2.6);
 
@@ -959,7 +1064,7 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
 
       const stylized = vec3(0.0).toVar();
 
-      // ---- Style 0: Tabletop Diorama (angled key + hemi + beveled edge highlight + cavity AO) ----
+      // ---- Style 0: Tabletop Diorama (angled key + hemi + seamless wall caps + cavity AO) ----
       If(uStyleMode.lessThan(0.5), () => {
         const keyColor = vec3(1.08, 1.01, 0.90).mul(ndlKey.mul(0.78));
         const fillColor = vec3(0.56, 0.70, 0.94).mul(ndlFill.mul(0.32));
@@ -968,9 +1073,9 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
         const cavityAo = isFloor || isToken ? float(1.0) : float(1.0).sub(bottomCrease.mul(0.24));
         const edgeAccent = isToken
           ? fresnel.mul(0.26)
-          : isJoint
-            ? (isFloor ? float(0.06) : topCapMask.mul(0.16).add(0.06))
-            : thinBorder.mul(isFloor ? 0.10 : 0.18).add(topCapMask.mul(isFloor ? 0.0 : 0.14));
+          : isFloor
+            ? (isJoint ? float(0.06) : thinBorder.mul(0.10))
+            : topCapMask.mul(0.14);
         stylized.assign(lit.mul(cavityAo).add(vec3(0.95, 0.93, 0.88).mul(edgeAccent)));
       })
         // ---- Style 1: Toon / Ink-Edge (cel-banded diffuse + dark comic/tabletop outlines) ----
@@ -984,9 +1089,9 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
           const celColor = baseColorNode.mul(band).mul(orientContrast);
           const inkMask = isToken
             ? smoothstep(0.52, 0.72, fresnel)
-            : isJoint
-              ? (isFloor ? float(0.52) : smoothstep(0.72, 0.88, fresnel).mul(0.6))
-              : max(thinBorder.mul(0.55), smoothstep(0.72, 0.88, fresnel).mul(0.6));
+            : isFloor
+              ? (isJoint ? float(0.42) : thinBorder.mul(0.45))
+              : smoothstep(0.72, 0.88, fresnel).mul(0.6);
           stylized.assign(mix(celColor, vec3(0.05, 0.06, 0.10), inkMask));
         })
         // ---- Style 2: Luminous Rim / Reverse-AO (dark cavities + glowing architectural edges) ----
@@ -999,18 +1104,20 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
               : vec3(0.45, 0.86, 1.0);
           const rimStrength = isToken
             ? fresnel.mul(0.95).add(0.22)
-            : isJoint
-              ? (isFloor ? float(0.38) : topCapMask.mul(0.45).add(0.52))
-              : max(thinBorder.mul(isFloor ? 0.35 : 0.72), softBevel.mul(isFloor ? 0.08 : 0.18)).add(
-                  topCapMask.mul(isFloor ? 0.0 : 0.45)
-                );
+            : isFloor
+              ? (isJoint ? float(0.38) : max(thinBorder.mul(0.35), softBevel.mul(0.08)))
+              : topCapMask.mul(0.55).add(fresnel.mul(0.38));
           stylized.assign(deepCore.add(rimHue.mul(rimStrength)));
         })
         // ---- Style 3: Neutral Clay Debug ----
         .Else(() => {
           const clayBase = isToken ? baseColorNode : vec3(0.74, 0.76, 0.79);
           const clayShade = ndlKey.mul(0.68).add(hemi.mul(0.32));
-          const gridLine = isToken ? float(0.0) : isJoint ? float(0.14) : thinBorder.mul(0.14);
+          const gridLine = isToken
+            ? float(0.0)
+            : isFloor
+              ? (isJoint ? float(0.14) : thinBorder.mul(0.14))
+              : float(0.0);
           stylized.assign(mix(clayBase.mul(clayShade), vec3(0.22, 0.25, 0.30), gridLine));
         });
 
@@ -1022,17 +1129,51 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
       // ---- 2) Lighting & Semantic Line-of-Sight Composition ----
       const finalColor = stylized.toVar();
 
-      const useDda = uLightingMode.greaterThan(0.5).and(abs(uLosMethod.sub(1.0)).greaterThan(0.25));
+      // Mode 1: See-Everything + Lights (builder editing preview — NO viewer DDA, NO umbra;
+      // unlit areas sit in cool dim penumbra while placed colored lights show their lit extent).
+      If(uLightingMode.greaterThan(0.5).and(uLightingMode.lessThan(1.5)), () => {
+        const penumbra = stylized.mul(vec3(0.19, 0.23, 0.32));
+        If(uLosMethod.lessThan(0.5), () => {
+          // Pure Grid-DDA placed lights on top of cool penumbra
+          const samplePos = positionWorld.add(n.mul(0.03));
+          const lightAccum = vec3(0.0).toVar();
+          const lCount = int(uLightCount);
 
-      If(useDda, () => {
+          Loop(MAX_LIGHTS, ({ i }) => {
+            If(i.greaterThanEqual(lCount), () => {
+              Break();
+            });
+            const lPos = uLightPos.element(i).toVar();
+            const lColRad = uLightColorRadius.element(i).toVar();
+            const toLight = lPos.sub(samplePos);
+            const lDist = length(toLight);
+            const radius = max(lColRad.w, float(0.1));
+
+            If(lDist.lessThan(radius), () => {
+              const lVis = computePlacedLightSoftVis(lPos, samplePos);
+              If(lVis.greaterThan(0.001), () => {
+                const lDir = toLight.div(max(lDist, float(0.001)));
+                const atten = pow(clamp(float(1.0).sub(lDist.div(radius)), 0.0, 1.0), 1.65);
+                const lambert = max(dot(n, lDir), float(0.28));
+                lightAccum.assign(lightAccum.add(lColRad.xyz.mul(atten.mul(lambert).mul(lVis))));
+              });
+            });
+          });
+          finalColor.assign(penumbra.add(stylized.mul(lightAccum)));
+        }).Else(() => {
+          // Cubemap Shadows & Hybrid: cool stylized penumbra here; hardware PointLights supply lit pools via colorNode!
+          finalColor.assign(penumbra);
+        });
+      }).ElseIf(uLightingMode.greaterThan(1.5).and(abs(uLosMethod.sub(1.0)).greaterThan(0.25)), () => {
+        // Modes 2 & 3 with Grid-DDA or Hybrid observer LoS
         const samplePos = positionWorld.add(n.mul(0.03));
         const losVis = sharedLosVisNode;
 
-        // Mode 1: Line-of-Sight Only (soft penumbra transitioning cleanly to pitch-black semantic umbra)
-        If(uLightingMode.lessThan(1.5), () => {
+        // Mode 2: Line-of-Sight Only (soft penumbra transitioning cleanly to pitch-black semantic umbra)
+        If(uLightingMode.lessThan(2.5), () => {
           finalColor.assign(stylized.mul(losVis));
         })
-          // Mode 2: LoS + Placed Colored Lights (semantic umbra vs dim cool penumbra vs lit colored light)
+          // Mode 3: LoS + Placed Colored Lights (semantic umbra vs dim cool penumbra vs lit colored light)
           .Else(() => {
             If(losVis.lessThan(0.001), () => {
               finalColor.assign(vec3(0.0));
@@ -1095,16 +1236,18 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
       opacity: isTranslucentWall ? 0.58 : 1.0,
     });
 
-    const isCubemapOnly = uLightingMode.greaterThan(0.5).and(abs(uLosMethod.sub(1.0)).lessThan(0.25));
-    const isHybrid = uLightingMode.greaterThan(0.5).and(uLosMethod.greaterThan(1.5));
-    const useDda = uLightingMode.greaterThan(0.5).and(abs(uLosMethod.sub(1.0)).greaterThan(0.25));
+    const isBuilderLights = uLightingMode.greaterThan(0.5).and(uLightingMode.lessThan(1.5));
+    const isLosMode = uLightingMode.greaterThan(1.5);
+    const isCubemapMethod = abs(uLosMethod.sub(1.0)).lessThan(0.25);
+    const isHybridMethod = uLosMethod.greaterThan(1.5);
 
-    // Evaluate multi-viewer soft LoS ONCE per fragment and reuse it across BOTH emissive shading
-    // (`buildShadedSurfaceColor`) AND Hybrid PBR masking (`colorNode`, `specularIntensityNode`,
-    // `metalnessNode`), avoiding duplicate octahedral PCSS lookups in Hybrid mode.
+    const isCubemapLosOnly = isLosMode.and(isCubemapMethod);
+    const useObserverDda = isLosMode.and(isCubemapMethod.not());
+
+    // Evaluate multi-viewer soft LoS ONCE per fragment (ONLY in LoS modes — never in see-everything or see-everything-lights!)
     const sharedLosVis = Fn(() => {
       const vis = float(1.0).toVar();
-      If(useDda, () => {
+      If(useObserverDda, () => {
         const n = normalize(normalWorld);
         const samplePos = positionWorld.add(n.mul(0.03));
         vis.assign(computeMultiViewerSoftLos(samplePos, n, float(1.0)));
@@ -1120,23 +1263,34 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
       isTranslucentWall,
       isJoint
     );
+    const stylizedPbrAlbedo = buildStylizedPbrAlbedo(
+      baseColorNode,
+      isFloor,
+      isToken,
+      isTranslucentWall,
+      isJoint
+    );
 
-    // Shared PBR visibility mask for Hybrid mode:
-    // Strictly 0.0 in out-of-LoS semantic umbra (zeroes BOTH diffuse `colorNode` AND dielectric
-    // specular `specularIntensityNode` so unseen lights behind walls produce 0.0 radiance!),
-    // while in-LoS texels (`losVis > 0`) receive full cubemap lighting including light bleed
-    // spilling through doorways/around corners from unseen lights!
-    const pbrMask = select(isCubemapOnly, float(1.0), select(isHybrid, sharedLosVis, float(0.0)));
+    // Shared PBR visibility mask for hardware PointLights:
+    // - `see-everything-lights` + (`cubemap-shadows` or `hybrid`): 1.0 everywhere (no umbra!)
+    // - `los-only` / `los-and-lights` + `cubemap-shadows`: 1.0 (hardware PointLights supply all lighting)
+    // - `los-only` / `los-and-lights` + `hybrid`: `sharedLosVis` (strictly 0.0 in out-of-LoS umbra!)
+    // - `see-everything` or `grid-dda`: 0.0 (emissive TSL shader supplies all lighting)
+    const pbrMask = select(
+      isBuilderLights.and(isCubemapMethod.or(isHybridMethod)),
+      float(1.0),
+      select(isCubemapLosOnly, float(1.0), select(isLosMode.and(isHybridMethod), sharedLosVis, float(0.0)))
+    );
 
     mat.colorNode = Fn(() => {
       applyForegroundStipple(float(isFloor ? 1.0 : 0.0));
-      return baseColorNode.mul(pbrMask);
+      return stylizedPbrAlbedo.mul(pbrMask);
     })();
 
     // Zero BOTH dielectric specular AND metallic reflectance in out-of-LoS Hybrid umbra!
     mat.specularIntensityNode = pbrMask;
     mat.metalnessNode = float(isToken ? 0.14 : 0.04).mul(pbrMask);
-    mat.emissiveNode = select(isCubemapOnly, vec3(0.0), shaded);
+    mat.emissiveNode = select(isCubemapLosOnly, vec3(0.0), shaded);
 
     return mat;
   };
@@ -1148,12 +1302,12 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
   const translucentWallMaterial = makeSwitchableMaterial(instanceColor, false, false, true, false);
 
   // Visual light-source fixture material:
-  // Hides out-of-LoS light bulbs in Grid-DDA and Hybrid modes (while the PointLight itself stays active
-  // in the scene so its light bleed into visible texels is still rendered!).
+  // Hides out-of-LoS light bulbs in LoS modes (Grid-DDA and Hybrid), while showing ALL light bulbs
+  // in `see-everything-lights` builder mode (uLightingMode == 1).
   const lightFixtureMaterial = new MeshBasicNodeMaterial();
   lightFixtureMaterial.colorNode = Fn(() => {
     const outCol = instanceColor.toVar();
-    const useDdaGate = uLightingMode.greaterThan(0.5).and(abs(uLosMethod.sub(1.0)).greaterThan(0.25));
+    const useDdaGate = uLightingMode.greaterThan(1.5).and(abs(uLosMethod.sub(1.0)).greaterThan(0.25));
     If(useDdaGate, () => {
       const vis = computeMultiViewerSoftLos(positionWorld, vec3(0.0, 1.0, 0.0), float(0.0));
       Discard(vis.lessThan(0.001));
