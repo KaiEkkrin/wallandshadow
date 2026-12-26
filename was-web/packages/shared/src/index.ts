@@ -3,11 +3,15 @@ export * from './data/adventure';
 export * from './data/admin';
 export * from './data/annotation';
 export * from './data/change';
+export * from './data/change3d';
 export * from './data/changeTracking';
+export * from './data/changeTracking3d';
 export * from './data/character';
 export * from './data/coord';
+export * from './data/coord3d';
 export * from './data/extraMath';
 export * from './data/feature';
+export * from './data/feature3d';
 export * from './data/identified';
 export * from './data/image';
 export * from './data/invite';
@@ -19,7 +23,9 @@ export * from './data/presence';
 export * from './data/profile';
 export * from './data/sprite';
 export * from './data/tokenGeometry';
+export * from './data/tokenGeometry3d';
 export * from './data/tokens';
+export * from './data/tokens3d';
 
 // Models
 export * from './models/gridGeometry';

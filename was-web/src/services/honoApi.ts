@@ -10,6 +10,7 @@ import type {
   IInvite,
   IInviteExpiryPolicy,
   IMap,
+  IMapOptions3D,
   IMe,
   IPlayer,
   ISprite,
@@ -169,10 +170,18 @@ export class HonoApi implements IApi {
 
   async createMap(
     adventureId: string,
-    fields: { name: string; description: string; ty: MapType; ffa: boolean; enableGroupVision: boolean },
+    fields: {
+      name: string;
+      description: string;
+      ty: MapType;
+      ffa: boolean;
+      enableGroupVision: boolean;
+      options3d?: Partial<IMapOptions3D>;
+    },
   ): Promise<string> {
     const { id } = await this.client.createMap(
       adventureId, fields.name, fields.description, fields.ty, fields.ffa, fields.enableGroupVision,
+      fields.options3d,
     );
     return id;
   }
@@ -196,6 +205,7 @@ export class HonoApi implements IApi {
       imagePath?: string;
       ffa?: boolean;
       enableGroupVision?: boolean;
+      options3d?: Partial<IMapOptions3D>;
     },
   ): Promise<void> {
     if (Object.keys(fields).length === 0) return;

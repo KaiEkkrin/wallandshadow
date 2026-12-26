@@ -4,7 +4,7 @@ import { ICharacter } from '../data/character';
 import { IIdentified } from '../data/identified';
 import { IImage } from '../data/image';
 import { IInvite } from '../data/invite';
-import { IMap, MapType } from '../data/map';
+import { IMap, IMapOptions3D, MapType } from '../data/map';
 import { IInviteExpiryPolicy } from '../data/policy';
 import { UserLevel } from '../data/policy';
 import { IAdventureSummary } from '../data/profile';
@@ -61,6 +61,7 @@ export interface IApi {
       ty: MapType;
       ffa: boolean;
       enableGroupVision: boolean;
+      options3d?: Partial<IMapOptions3D>;
     },
   ): Promise<string>;
   cloneMap(
@@ -78,6 +79,7 @@ export interface IApi {
       imagePath?: string;
       ffa?: boolean;
       enableGroupVision?: boolean;
+      options3d?: Partial<IMapOptions3D>;
     },
   ): Promise<void>;
   deleteMap(adventureId: string, mapId: string): Promise<void>;

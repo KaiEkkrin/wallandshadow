@@ -1,6 +1,6 @@
 import { v7 as uuidv7 } from 'uuid';
 
-import { Change, OutgoingOverlayItem, UpdateScope, createChangesConverter } from '@wallandshadow/shared';
+import { Change, OutgoingOverlayItem, UpdateScope, createChangesConverter, isChanges3D } from '@wallandshadow/shared';
 import { HEARTBEAT_INTERVAL_MS } from '../models/networkQualityConstants';
 
 // Wire-compatible with was-web/server/src/ws/{handler,notify,subscriptions}.ts.
@@ -425,14 +425,16 @@ export class HonoWebSocket {
   // Update frames carry { seq: string, changes: Changes }.
   private decode(scope: UpdateScope, data: unknown): unknown {
     if (scope !== 'mapChanges') return data;
+    const decodeChangesDoc = (c: Record<string, unknown>) =>
+      isChanges3D(c) ? c : this.changesConverter.convert(c);
     const d = data as Record<string, unknown>;
     if (Array.isArray(d.changes)) {
       // Snapshot: decode each Changes in the array
       const arr = d.changes as Record<string, unknown>[];
-      return { ...d, changes: arr.map(c => this.changesConverter.convert(c)) };
+      return { ...d, changes: arr.map(decodeChangesDoc) };
     }
     // Update: decode the single Changes object
-    return { seq: d.seq, changes: this.changesConverter.convert(d.changes as Record<string, unknown>) };
+    return { seq: d.seq, changes: decodeChangesDoc(d.changes as Record<string, unknown>) };
   }
 
   // ── Frame send plumbing ──────────────────────────────────────────────────
