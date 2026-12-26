@@ -1,5 +1,9 @@
 import * as THREE from 'three';
-import { WebGPURenderer } from 'three/webgpu';
+import { RenderPipeline, WebGPURenderer } from 'three/webgpu';
+import { pass } from 'three/tsl';
+import { fsr1 } from 'three/addons/tsl/display/FSR1Node.js';
+import type PassNode from 'three/src/nodes/display/PassNode.js';
+import type FSR1Node from 'three/addons/tsl/display/FSR1Node.js';
 
 import {
   AdapterDiagnostics,
@@ -162,6 +166,9 @@ export class Sandbox3DEngine {
   private _renderer: WebGPURenderer | null = null;
   private _scene: THREE.Scene | null = null;
   private _sceneRoot: THREE.Group | null = null;
+  private _renderPipeline: RenderPipeline | null = null;
+  private _scenePass: PassNode | null = null;
+  private _fsr1Node: FSR1Node | null = null;
   private _activeBackend: 'webgpu' | 'webgl2' | 'unknown' = 'unknown';
 
   private _config: SandboxConfig;
@@ -341,7 +348,9 @@ export class Sandbox3DEngine {
     });
     renderer.shadowMap.enabled = true;
     renderer.info.autoReset = false;
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+
+    const { displayDpr, renderDpr } = this._computeTargetDprs();
+    renderer.setPixelRatio(this._config.upscaler === 'fsr1' ? displayDpr : renderDpr);
 
     const rect = this._container.getBoundingClientRect();
     const width = Math.max(1, Math.floor(rect.width || window.innerWidth));
@@ -433,7 +442,69 @@ export class Sandbox3DEngine {
     };
   }
 
+  private _computeTargetDprs(): { displayDpr: number; renderDpr: number; fsrPassScale: number } {
+    const displayDpr = Math.min(window.devicePixelRatio || 1, 2);
+    let renderDpr = displayDpr;
+    if (this._config.renderScale === '100') renderDpr = 1.0;
+    else if (this._config.renderScale === '75') renderDpr = 0.75;
+    else if (this._config.renderScale === '50') renderDpr = 0.5;
+    const fsrPassScale = Math.max(0.25, Math.min(1.0, renderDpr / displayDpr));
+    return { displayDpr, renderDpr, fsrPassScale };
+  }
+
+  private _disposeRenderPipeline(): void {
+    if (this._fsr1Node) {
+      this._fsr1Node.dispose();
+      this._fsr1Node = null;
+    }
+    if (this._scenePass) {
+      this._scenePass.dispose();
+      this._scenePass = null;
+    }
+    if (this._renderPipeline) {
+      this._renderPipeline.dispose();
+      this._renderPipeline = null;
+    }
+  }
+
+  private _syncRenderResolutionAndPipeline(): void {
+    if (!this._renderer || this._disposed) return;
+    const { displayDpr, renderDpr, fsrPassScale } = this._computeTargetDprs();
+
+    const rect = this._container.getBoundingClientRect();
+    const width = Math.max(1, Math.floor(rect.width || window.innerWidth));
+    const height = Math.max(1, Math.floor(rect.height || window.innerHeight));
+
+    if (this._config.upscaler === 'fsr1' && this._scene) {
+      this._renderer.setPixelRatio(displayDpr);
+      this._renderer.setSize(width, height);
+      this._cameraController.setAspect(width / height);
+
+      const cam = this._cameraController.activeCamera;
+      if (!this._renderPipeline || !this._scenePass) {
+        this._disposeRenderPipeline();
+        const scenePass = pass(this._scene, cam);
+        scenePass.setResolutionScale(fsrPassScale);
+        // denoise=true keeps 4x4 Bayer foreground stippling from over-sharpening
+        const upscaled = fsr1(scenePass.getTextureNode(), 0.25, true);
+        const pipeline = new RenderPipeline(this._renderer, upscaled);
+        this._scenePass = scenePass;
+        this._fsr1Node = upscaled;
+        this._renderPipeline = pipeline;
+      } else {
+        this._scenePass.camera = cam;
+        this._scenePass.setResolutionScale(fsrPassScale);
+      }
+    } else {
+      this._disposeRenderPipeline();
+      this._renderer.setPixelRatio(renderDpr);
+      this._renderer.setSize(width, height);
+      this._cameraController.setAspect(width / height);
+    }
+  }
+
   private _disposeSceneResources(): void {
+    this._disposeRenderPipeline();
     if (this._sceneRoot && this._scene) {
       this._scene.remove(this._sceneRoot);
     }
@@ -757,16 +828,19 @@ export class Sandbox3DEngine {
 
     // Allocate all MAX_LIGHTS (16) PointLights so Cubemap Shadows / Hybrid modes render up to 16 lights.
     // Tuned for WebGPU non-linear perspective CubeDepthTexture with 0.08-thick walls:
-    // near=0.16 + bias=-0.00012 + normalBias=0.005 + 512×512 prevents Peter-Panning detachment
-    // past the darkened side of vertical walls while keeping shadow acne at zero!
+    // near=0.16 + bias=-0.00012 + normalBias=0.005 prevents Peter-Panning detachment past the darkened
+    // side of vertical walls; autoUpdate=false caches static shadow cubemaps so orbit/pan does 0 shadow passes!
+    const shadowSize = this._config.shadowMapSize;
     for (let i = 0; i < MAX_LIGHTS; i++) {
       const pl = new THREE.PointLight(0xffffff, 0, 18, 1.4);
       pl.castShadow = i < this._maxShadowCasters;
-      pl.shadow.mapSize.set(512, 512);
+      pl.shadow.mapSize.set(shadowSize, shadowSize);
       pl.shadow.bias = -0.00012;
       pl.shadow.normalBias = 0.005;
       pl.shadow.camera.near = 0.16;
       pl.shadow.camera.far = 22;
+      pl.shadow.autoUpdate = false;
+      pl.shadow.needsUpdate = true;
       pl.visible = false;
       root.add(pl);
       this._cubemapLights.push(pl);
@@ -842,6 +916,7 @@ export class Sandbox3DEngine {
     }
 
     this._syncUniformsAndLights();
+    this._syncRenderResolutionAndPipeline();
   }
 
   private _syncUniformsAndLights(): void {
@@ -916,14 +991,22 @@ export class Sandbox3DEngine {
       this._lightFixtureMesh.count = activeLightCount;
     }
 
-    // Configure hardware cubemap shadow PointLights (active in `cubemap-shadows` and `hybrid` modes
-    // whenever lights or cubemap-LoS are enabled — including `see-everything-lights` builder preview)
+    // Configure hardware cubemap shadow PointLights:
+    // - `see-everything-lights` & `los-and-lights`: active in `cubemap-shadows` and `hybrid`
+    // - `los-only`: active ONLY in `cubemap-shadows` (Hybrid uses Cached Octahedral PCSS cleanly with 0 shadow passes!)
     const useHardwareShadows =
-      this._config.lighting !== 'see-everything' &&
-      (this._config.losMethod === 'cubemap-shadows' || this._config.losMethod === 'hybrid');
+      (showsPlacedLights && (this._config.losMethod === 'cubemap-shadows' || this._config.losMethod === 'hybrid')) ||
+      (this._config.lighting === 'los-only' && this._config.losMethod === 'cubemap-shadows');
+    const targetShadowSize = this._config.shadowMapSize;
 
     for (let i = 0; i < this._cubemapLights.length; i++) {
       const pl = this._cubemapLights[i];
+      const sizeChanged =
+        pl.shadow.mapSize.width !== targetShadowSize || pl.shadow.mapSize.height !== targetShadowSize;
+      if (sizeChanged) {
+        pl.shadow.mapSize.set(targetShadowSize, targetShadowSize);
+      }
+
       if (!useHardwareShadows) {
         pl.visible = false;
         pl.intensity = 0;
@@ -937,24 +1020,43 @@ export class Sandbox3DEngine {
           const lx = def.gridType === 'square3d' ? l.coord.x + l.offset[0] : cellOrigin.x + l.offset[0];
           const ly = l.coord.y + l.offset[1];
           const lz = def.gridType === 'square3d' ? l.coord.z + l.offset[2] : cellOrigin.z + l.offset[2];
+          const nextDist = l.radius * 1.4;
+          const lightMoved =
+            !pl.visible ||
+            sizeChanged ||
+            Math.abs(pl.position.x - lx) > 1e-5 ||
+            Math.abs(pl.position.y - ly) > 1e-5 ||
+            Math.abs(pl.position.z - lz) > 1e-5 ||
+            Math.abs(pl.distance - nextDist) > 1e-5;
           pl.position.set(lx, ly, lz);
           pl.color.set(l.colour);
-          // Full bright cubemap intensity in Cubemap Shadows & Hybrid (`los-and-lights` masks out-of-LoS
-          // texels to 0 in `colorNode`; `see-everything-lights` leaves pbrMask=1.0 on top of cool penumbra)
           pl.intensity = this._config.losMethod === 'cubemap-shadows' ? 18 : 16;
-          pl.distance = l.radius * 1.4;
+          pl.distance = nextDist;
           pl.visible = true;
+          if (lightMoved) {
+            pl.shadow.needsUpdate = true;
+          }
         } else {
           pl.visible = false;
           pl.intensity = 0;
         }
       } else if (this._config.lighting === 'los-only' && i < activeViewerCount) {
         const eye = this._viewerEyes[i];
+        const lightMoved =
+          !pl.visible ||
+          sizeChanged ||
+          Math.abs(pl.position.x - eye.x) > 1e-5 ||
+          Math.abs(pl.position.y - eye.y) > 1e-5 ||
+          Math.abs(pl.position.z - eye.z) > 1e-5 ||
+          Math.abs(pl.distance - 22) > 1e-5;
         pl.position.set(eye.x, eye.y, eye.z);
         pl.color.set('#ffffff');
-        pl.intensity = this._config.losMethod === 'cubemap-shadows' ? 20 : 4;
+        pl.intensity = 20;
         pl.distance = 22;
         pl.visible = true;
+        if (lightMoved) {
+          pl.shadow.needsUpdate = true;
+        }
       } else {
         pl.visible = false;
         pl.intensity = 0;
@@ -996,6 +1098,8 @@ export class Sandbox3DEngine {
     const backendChanged = next.backend !== prev.backend;
     const sceneChanged = next.scene !== prev.scene;
     const targetYChanged = next.targetY !== prev.targetY;
+    const resolutionChanged =
+      next.renderScale !== prev.renderScale || next.upscaler !== prev.upscaler;
     const cameraChanged =
       next.camera !== prev.camera ||
       next.fov !== prev.fov ||
@@ -1024,10 +1128,20 @@ export class Sandbox3DEngine {
         });
       }
       this._syncUniformsAndLights();
+      if (resolutionChanged || next.camera !== prev.camera) {
+        this._syncRenderResolutionAndPipeline();
+      }
     }
 
-    // Reset rolling frame stats on mode/scene changes for clean telemetry
-    if (backendChanged || sceneChanged || next.lighting !== prev.lighting || next.losMethod !== prev.losMethod) {
+    // Reset rolling frame stats on mode/scene/resolution changes for clean telemetry
+    if (
+      backendChanged ||
+      sceneChanged ||
+      resolutionChanged ||
+      next.shadowMapSize !== prev.shadowMapSize ||
+      next.lighting !== prev.lighting ||
+      next.losMethod !== prev.losMethod
+    ) {
       this._frameTimes = [];
     }
 
@@ -1062,15 +1176,12 @@ export class Sandbox3DEngine {
       target: center,
     });
     this._syncUniformsAndLights();
+    this._syncRenderResolutionAndPipeline();
   }
 
   resize(): void {
     if (!this._renderer || this._disposed) return;
-    const rect = this._container.getBoundingClientRect();
-    const width = Math.max(1, Math.floor(rect.width));
-    const height = Math.max(1, Math.floor(rect.height));
-    this._renderer.setSize(width, height);
-    this._cameraController.setAspect(width / height);
+    this._syncRenderResolutionAndPipeline();
   }
 
   /**
@@ -1487,7 +1598,12 @@ export class Sandbox3DEngine {
     }
 
     this._renderer.info.reset();
-    this._renderer.render(this._scene, cam);
+    if (this._config.upscaler === 'fsr1' && this._renderPipeline && this._scenePass) {
+      this._scenePass.camera = cam;
+      this._renderPipeline.render();
+    } else {
+      this._renderer.render(this._scene, cam);
+    }
     this._emitProjectedSprites(cam);
   }
 
@@ -1567,6 +1683,11 @@ export class Sandbox3DEngine {
         const avgMs = this._frameTimes.reduce((a, b) => a + b, 0) / this._frameTimes.length;
         const info = this._renderer?.info.render;
 
+        const rect = this._container.getBoundingClientRect();
+        const cssW = Math.max(1, Math.floor(rect.width || window.innerWidth));
+        const cssH = Math.max(1, Math.floor(rect.height || window.innerHeight));
+        const { displayDpr, renderDpr } = this._computeTargetDprs();
+
         this._callbacks.onStats?.({
           fps: avgMs > 0 ? 1000 / avgMs : 0,
           avgMs,
@@ -1582,6 +1703,10 @@ export class Sandbox3DEngine {
           activeLights: this._uniforms ? Number(this._uniforms.uLightCount.value) : 0,
           drawCalls: info?.drawCalls ?? 0,
           triangles: info?.triangles ?? 0,
+          renderWidth: Math.round(cssW * renderDpr),
+          renderHeight: Math.round(cssH * renderDpr),
+          displayWidth: Math.round(cssW * displayDpr),
+          displayHeight: Math.round(cssH * displayDpr),
         });
       }
 
@@ -1617,6 +1742,7 @@ export class Sandbox3DEngine {
       this._cameraController.panOnXZ(dx, dy);
     }
     this._syncUniformsAndLights();
+    this._syncRenderResolutionAndPipeline();
   };
 
   private readonly _onPointerUp = (e: PointerEvent): void => {
@@ -1632,6 +1758,7 @@ export class Sandbox3DEngine {
     const factor = e.deltaY > 0 ? 1.09 : 0.92;
     this._cameraController.zoomBy(factor);
     this._syncUniformsAndLights();
+    this._syncRenderResolutionAndPipeline();
   };
 
   private _bindInteractionEvents(): void {
@@ -1651,6 +1778,7 @@ export class Sandbox3DEngine {
   }
 
   private _disposeRendererOnly(): void {
+    this._disposeRenderPipeline();
     if (this._renderer) {
       this._renderer.dispose();
       this._renderer = null;

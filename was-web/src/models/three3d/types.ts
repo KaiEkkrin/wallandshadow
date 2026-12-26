@@ -81,6 +81,9 @@ export type CameraMode = 'diablo-persp' | 'diablo-ortho' | 'top-down' | 'free';
 export type StippleMode = 'corridor' | 'corridor-50' | 'depth-plane' | 'y-slice' | 'off';
 export type SoftLosMode = 'octahedral-pcss' | 'dda-1x' | 'dda-5x' | 'dda-9x';
 export type RendererBackendMode = 'webgpu' | 'webgl2';
+export type RenderScaleMode = 'native' | '100' | '75' | '50';
+export type UpscalerMode = 'bilinear' | 'fsr1';
+export type ShadowMapSizeMode = 256 | 512;
 
 export type ScenePresetId =
   | 'square-rooms'
@@ -118,6 +121,9 @@ export interface SandboxConfig {
   readonly zoom: number;
   readonly stipple: StippleMode;
   readonly backend: RendererBackendMode;
+  readonly renderScale: RenderScaleMode;
+  readonly upscaler: UpscalerMode;
+  readonly shadowMapSize: ShadowMapSizeMode;
   readonly viewerCount: number;
   readonly lightCount: number;
   readonly showParityOverlay: boolean;
@@ -151,6 +157,10 @@ export interface FrameStats {
   readonly activeLights: number;
   readonly drawCalls: number;
   readonly triangles: number;
+  readonly renderWidth: number;
+  readonly renderHeight: number;
+  readonly displayWidth: number;
+  readonly displayHeight: number;
 }
 
 export interface ParityReport {

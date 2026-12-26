@@ -10,12 +10,15 @@ import {
   LightingMode,
   LosMethod,
   ParityReport,
+  RenderScaleMode,
   RendererBackendMode,
   SandboxConfig,
   ScenePresetId,
+  ShadowMapSizeMode,
   SoftLosMode,
   StippleMode,
   StylizedMode,
+  UpscalerMode,
 } from './models/three3d/types';
 import { SCENE_PRESET_IDS, buildSandboxScene } from './models/three3d/sandboxScenes';
 import {
@@ -38,6 +41,9 @@ const DEFAULT_CONFIG: SandboxConfig = {
   zoom: 16,
   stipple: 'corridor',
   backend: 'webgpu',
+  renderScale: '100',
+  upscaler: 'bilinear',
+  shadowMapSize: 512,
   viewerCount: 4,
   lightCount: 4,
   showParityOverlay: false,
@@ -53,6 +59,8 @@ const VALID_SOFT = new Set<string>(['octahedral-pcss', 'dda-1x', 'dda-5x', 'dda-
 const VALID_CAMERA = new Set<string>(['diablo-persp', 'diablo-ortho', 'top-down', 'free']);
 const VALID_STIPPLE = new Set<string>(['corridor', 'corridor-50', 'depth-plane', 'y-slice', 'off']);
 const VALID_BACKEND = new Set<string>(['webgpu', 'webgl2']);
+const VALID_RENDER_SCALE = new Set<string>(['native', '100', '75', '50']);
+const VALID_UPSCALER = new Set<string>(['bilinear', 'fsr1']);
 
 function parseInitialConfig(): SandboxConfig {
   const params = new URLSearchParams(window.location.search);
@@ -70,6 +78,13 @@ function parseInitialConfig(): SandboxConfig {
   const camParam = params.get('camera');
   const stippleParam = params.get('stipple');
   const backendParam = params.get('backend');
+  const renderScaleParam = params.get('scale');
+  const upscalerParam = params.get('upscaler');
+  const shadowSizeParam = Number(params.get('shadowSize'));
+  const shadowMapSize: ShadowMapSizeMode =
+    shadowSizeParam === 256 || shadowSizeParam === 512
+      ? shadowSizeParam
+      : DEFAULT_CONFIG.shadowMapSize;
 
   const scene: ScenePresetId =
     sceneParam && VALID_SCENES.has(sceneParam) ? (sceneParam as ScenePresetId) : DEFAULT_CONFIG.scene;
@@ -105,6 +120,15 @@ function parseInitialConfig(): SandboxConfig {
       backendParam && VALID_BACKEND.has(backendParam)
         ? (backendParam as RendererBackendMode)
         : DEFAULT_CONFIG.backend,
+    renderScale:
+      renderScaleParam && VALID_RENDER_SCALE.has(renderScaleParam)
+        ? (renderScaleParam as RenderScaleMode)
+        : DEFAULT_CONFIG.renderScale,
+    upscaler:
+      upscalerParam && VALID_UPSCALER.has(upscalerParam)
+        ? (upscalerParam as UpscalerMode)
+        : DEFAULT_CONFIG.upscaler,
+    shadowMapSize,
     viewerCount: num('viewers', DEFAULT_CONFIG.viewerCount),
     lightCount: num('lights', DEFAULT_CONFIG.lightCount),
     showParityOverlay: params.get('parity') === '1' || params.get('parity') === 'true',
@@ -127,6 +151,9 @@ function syncConfigToUrl(cfg: SandboxConfig): void {
   params.set('zoom', String(cfg.zoom));
   params.set('stipple', cfg.stipple);
   params.set('backend', cfg.backend);
+  params.set('scale', cfg.renderScale);
+  params.set('upscaler', cfg.upscaler);
+  params.set('shadowSize', String(cfg.shadowMapSize));
   params.set('viewers', String(cfg.viewerCount));
   params.set('lights', String(cfg.lightCount));
   if (cfg.showParityOverlay) params.set('parity', '1');
@@ -383,7 +410,10 @@ function Dev3DSandbox() {
             <div className="sandbox3d-pill">
               <strong>{stats.fps.toFixed(0)} FPS</strong>
               <span>
-                avg {stats.avgMs.toFixed(1)}ms | p95 {stats.p95Ms.toFixed(1)}ms | DC {stats.drawCalls} | W:{stats.wallInstances} F:{stats.floorInstances}
+                avg {stats.avgMs.toFixed(1)}ms | p95 {stats.p95Ms.toFixed(1)}ms | DC {stats.drawCalls} | {stats.renderWidth}×{stats.renderHeight}
+                {stats.renderWidth !== stats.displayWidth || stats.renderHeight !== stats.displayHeight
+                  ? `→${stats.displayWidth}×${stats.displayHeight}${config.upscaler === 'fsr1' ? ' FSR1' : ''}`
+                  : ''}
               </span>
             </div>
           )}
@@ -443,7 +473,7 @@ function Dev3DSandbox() {
           </div>
 
           <div className="sandbox3d-section">
-            <div className="sandbox3d-section-title">Renderer Backend</div>
+            <div className="sandbox3d-section-title">Renderer Backend &amp; Resolution</div>
             <div className="sandbox3d-btn-group">
               {(['webgpu', 'webgl2'] as const).map((b) => (
                 <button
@@ -453,6 +483,60 @@ function Dev3DSandbox() {
                   onClick={() => applyUpdate({ backend: b })}
                 >
                   {b === 'webgpu' ? 'WebGPU' : 'WebGL2 Fallback'}
+                </button>
+              ))}
+            </div>
+
+            <div className="sandbox3d-section-title" style={{ marginTop: 4 }}>
+              Render Resolution Scale
+            </div>
+            <div className="sandbox3d-btn-group">
+              {(
+                [
+                  ['native', 'Native HiDPI'],
+                  ['100', '100% (1×)'],
+                  ['75', '75%'],
+                  ['50', '50%'],
+                ] as const
+              ).map(([scale, label]) => (
+                <button
+                  key={scale}
+                  type="button"
+                  className={`sandbox3d-btn ${config.renderScale === scale ? 'active' : ''}`}
+                  onClick={() => applyUpdate({ renderScale: scale })}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            <div className="sandbox3d-section-title" style={{ marginTop: 4 }}>
+              Display Upscaler &amp; Cubemap Shadows
+            </div>
+            <div className="sandbox3d-btn-group">
+              {(
+                [
+                  ['bilinear', 'Bilinear (Fast)'],
+                  ['fsr1', 'FSR 1 (EASU+RCAS)'],
+                ] as const
+              ).map(([up, label]) => (
+                <button
+                  key={up}
+                  type="button"
+                  className={`sandbox3d-btn ${config.upscaler === up ? 'active' : ''}`}
+                  onClick={() => applyUpdate({ upscaler: up })}
+                >
+                  {label}
+                </button>
+              ))}
+              {([512, 256] as const).map((sz) => (
+                <button
+                  key={sz}
+                  type="button"
+                  className={`sandbox3d-btn ${config.shadowMapSize === sz ? 'active' : ''}`}
+                  onClick={() => applyUpdate({ shadowMapSize: sz })}
+                >
+                  {sz}px Shadows
                 </button>
               ))}
             </div>

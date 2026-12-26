@@ -1274,12 +1274,14 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
     // Shared PBR visibility mask for hardware PointLights:
     // - `see-everything-lights` + (`cubemap-shadows` or `hybrid`): 1.0 everywhere (no umbra!)
     // - `los-only` / `los-and-lights` + `cubemap-shadows`: 1.0 (hardware PointLights supply all lighting)
-    // - `los-only` / `los-and-lights` + `hybrid`: `sharedLosVis` (strictly 0.0 in out-of-LoS umbra!)
+    // - `los-and-lights` + `hybrid`: `sharedLosVis` (strictly 0.0 in out-of-LoS umbra!)
+    // - `los-only` + `hybrid`: 0.0 (pure Cached Octahedral PCSS renders LoS Only cleanly without viewer shadow passes)
     // - `see-everything` or `grid-dda`: 0.0 (emissive TSL shader supplies all lighting)
+    const isLosWithLights = uLightingMode.greaterThan(2.5);
     const pbrMask = select(
       isBuilderLights.and(isCubemapMethod.or(isHybridMethod)),
       float(1.0),
-      select(isCubemapLosOnly, float(1.0), select(isLosMode.and(isHybridMethod), sharedLosVis, float(0.0)))
+      select(isCubemapLosOnly, float(1.0), select(isLosWithLights.and(isHybridMethod), sharedLosVis, float(0.0)))
     );
 
     mat.colorNode = Fn(() => {
