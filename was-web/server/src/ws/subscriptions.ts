@@ -1,5 +1,6 @@
 import { eq, and, gte, isNull } from 'drizzle-orm';
-import type { Changes, ICharacter, MapType, UserLevel } from '@wallandshadow/shared';
+import { is3DMapType, normalizeMapOptions3D } from '@wallandshadow/shared';
+import type { Changes, Changes3D, ICharacter, IMapOptions3D, MapType, UserLevel } from '@wallandshadow/shared';
 import type { Db } from '../db/connection.js';
 import {
   adventures,
@@ -46,7 +47,7 @@ export interface SpritesheetRowPayload {
 }
 
 export interface MapChangesScopePayload {
-  changes: Changes[];
+  changes: (Changes | Changes3D)[];
   lastSeq: string | null;  // seq of the last change in this payload, null if no changes
   full: boolean;           // true = client should reset before applying; false = delta
 }
@@ -60,6 +61,7 @@ export interface MapRowPayload {
   ffa: boolean;
   enableGroupVision: boolean;
   imagePath: string;
+  options3d?: IMapOptions3D;
 }
 
 export interface MapSummaryRowPayload {
@@ -216,16 +218,16 @@ export async function snapshotMapChanges(
       const newLastSeq = deltaRows.length > 0
         ? deltaRows[deltaRows.length - 1].seq.toString()
         : lastSeq;
-      return { changes: deltaRows.map(r => r.changes as Changes), lastSeq: newLastSeq, full: false };
+      return { changes: deltaRows.map(r => r.changes as Changes | Changes3D), lastSeq: newLastSeq, full: false };
     }
     // Fall through to full reload — the seq was consolidated.
   }
 
   // Full reload
   const { baseRow, incrementalRows } = await fetchMapChanges(database, mapId);
-  const out: Changes[] = [];
-  if (baseRow) out.push(baseRow.changes as Changes);
-  for (const row of incrementalRows) out.push(row.changes as Changes);
+  const out: (Changes | Changes3D)[] = [];
+  if (baseRow) out.push(baseRow.changes as Changes | Changes3D);
+  for (const row of incrementalRows) out.push(row.changes as Changes | Changes3D);
 
   let lastSeqOut: string | null = null;
   if (incrementalRows.length > 0) {
@@ -334,6 +336,7 @@ export async function snapshotMap(
         ffa: mapsTable.ffa,
         enableGroupVision: mapsTable.enableGroupVision,
         imagePath: mapsTable.imagePath,
+        options3d: mapsTable.options3d,
       })
       .from(mapsTable)
       .where(and(
@@ -378,6 +381,7 @@ export async function snapshotMap(
       ffa: mapRow.ffa,
       enableGroupVision: mapRow.enableGroupVision,
       imagePath: mapRow.imagePath,
+      ...(is3DMapType(mapRow.ty) ? { options3d: normalizeMapOptions3D(mapRow.options3d) } : {}),
     },
   };
 }
@@ -415,6 +419,7 @@ export async function fetchAdventureMapPairs(
         ffa: mapsTable.ffa,
         enableGroupVision: mapsTable.enableGroupVision,
         imagePath: mapsTable.imagePath,
+        options3d: mapsTable.options3d,
       })
       .from(mapsTable)
       .where(and(eq(mapsTable.adventureId, adventureId), isNull(mapsTable.deletedAt))),
@@ -441,6 +446,7 @@ export async function fetchAdventureMapPairs(
       ffa: m.ffa,
       enableGroupVision: m.enableGroupVision,
       imagePath: m.imagePath,
+      ...(is3DMapType(m.ty) ? { options3d: normalizeMapOptions3D(m.options3d) } : {}),
     },
   }));
 }

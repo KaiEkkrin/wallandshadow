@@ -1,0 +1,478 @@
+import { describe, test, expect, beforeAll, afterAll } from 'vitest';
+import { createServer, type Server } from 'http';
+import { WebSocketServer } from 'ws';
+import { v7 as uuidv7 } from 'uuid';
+import {
+  CHANGES_3D_VERSION,
+  MapType,
+  createFace3DAdd,
+  createFace3DRemove,
+  createNote3DAdd,
+  createToken3DAdd,
+  createToken3DMove,
+  type Change3D,
+  type Changes,
+  type Changes3D,
+  type IMapOptions3D,
+  type IToken3D,
+  type MapType3D,
+} from '@wallandshadow/shared';
+import { createApp } from '../app.js';
+import { db } from '../db/connection.js';
+import { mapChanges } from '../db/schema.js';
+import { and, eq } from 'drizzle-orm';
+import { RoomManager, type Rooms } from '../ws/rooms.js';
+import { createUpgradeHandler } from '../ws/handler.js';
+import { startNotifyListener } from '../ws/notify.js';
+import {
+  TINY_PNG,
+  apiDelete,
+  apiGet,
+  apiPatch,
+  apiPost,
+  apiUploadImage,
+  countMapChanges,
+  createAddToken1,
+  createAddWall1,
+  getBaseChange,
+  postMapChanges,
+  registerHigherUser,
+  registerUser,
+} from './helpers.js';
+import {
+  connectWs,
+  createAdventure,
+  joinAdventure,
+  send,
+  waitForFrame,
+} from './wsTestHelpers.js';
+
+const app = createApp();
+
+let server: Server;
+let wss: WebSocketServer;
+let rooms: Rooms;
+let port: number;
+let stopNotify: (() => Promise<void>) | undefined;
+
+beforeAll(async () => {
+  rooms = {
+    mapRooms: new RoomManager(),
+    adventureRooms: new RoomManager(),
+    userRooms: new RoomManager(),
+  };
+  wss = new WebSocketServer({ noServer: true });
+
+  server = createServer(async (req, res) => {
+    const headers: Record<string, string> = {};
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (typeof v === 'string') headers[k] = v;
+    }
+    const bodyChunks: Uint8Array[] = [];
+    await new Promise<void>((resolve) => {
+      req.on('data', (c: Uint8Array) => bodyChunks.push(c));
+      req.on('end', () => resolve());
+    });
+    const bodyBuffer = Buffer.concat(bodyChunks);
+
+    const request = new Request(`http://localhost${req.url}`, {
+      method: req.method,
+      headers,
+      body: ['GET', 'HEAD'].includes(req.method ?? '') ? undefined : new Uint8Array(bodyBuffer),
+    });
+
+    const response = await app.fetch(request);
+    res.writeHead(response.status, Object.fromEntries(response.headers.entries()));
+    const resBody = await response.arrayBuffer();
+    res.end(Buffer.from(resBody));
+  });
+
+  server.on('upgrade', createUpgradeHandler(wss, rooms));
+
+  await new Promise<void>((resolve) => {
+    server.listen(0, () => {
+      const addr = server.address();
+      port = typeof addr === 'object' && addr ? addr.port : 0;
+      resolve();
+    });
+  });
+
+  const dbUrl = process.env.DATABASE_URL ?? 'postgresql://was:wasdev@localhost:5432/wallandshadow_test';
+  const listener = await startNotifyListener(dbUrl, rooms);
+  stopNotify = listener.stop;
+});
+
+afterAll(async () => {
+  if (stopNotify) await stopNotify();
+  wss.close();
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+});
+
+async function getBaseChange3D(mapId: string): Promise<Changes3D | undefined> {
+  const rows = await db.select({ changes: mapChanges.changes })
+    .from(mapChanges)
+    .where(and(eq(mapChanges.mapId, mapId), eq(mapChanges.isBase, true)))
+    .limit(1);
+  return rows[0]?.changes as Changes3D | undefined;
+}
+
+function makeToken3D(
+  id: string,
+  playerUid: string,
+  overrides?: Partial<IToken3D>,
+): IToken3D {
+  return {
+    id,
+    anchor: { kind: 'cell', x: 0, y: 0, z: 0 },
+    colour: 1,
+    players: [playerUid],
+    size: 1,
+    text: 'T1',
+    note: 'A 3D token',
+    noteVisibleToPlayers: true,
+    characterId: '',
+    sprites: [],
+    modelId: 'pawn',
+    flags: [],
+    ...overrides,
+  };
+}
+
+describe('3D Maps server integration (square3d & hex3d)', () => {
+  test('creates, reads, updates, and validates options3d for square3d and hex3d without regressing 2D', async () => {
+    const owner = await registerUser(app, '3D Owner');
+    const advId = await createAdventure(app, owner.token, '3D Adventure');
+
+    // Invalid map type rejected with 400
+    const badTy = await apiPost(app, `/api/adventures/${advId}/maps`, {
+      name: 'Bad', ty: 'voxel',
+    }, owner.token);
+    expect(badTy.status).toBe(400);
+
+    // Passing options3d on a 2D map rejected with 400
+    const bad2dOpts = await apiPost(app, `/api/adventures/${advId}/maps`, {
+      name: 'Bad 2D', ty: MapType.Square, options3d: { defaultFloor: false },
+    }, owner.token);
+    expect(bad2dOpts.status).toBe(400);
+
+    // Invalid options3d payload on a 3D map rejected with 400
+    const bad3dOpts = await apiPost(app, `/api/adventures/${advId}/maps`, {
+      name: 'Bad 3D', ty: MapType.Square3D, options3d: { defaultFloor: 'yes' },
+    }, owner.token);
+    expect(bad3dOpts.status).toBe(400);
+
+    // Create square3d with default options3d (defaultFloor defaults to true)
+    const sqRes = await apiPost(app, `/api/adventures/${advId}/maps`, {
+      name: 'Square 3D', description: 'Cube dungeon', ty: MapType.Square3D,
+    }, owner.token);
+    expect(sqRes.status).toBe(201);
+    const { id: sqId } = (await sqRes.json()) as { id: string };
+
+    // Create hex3d with defaultFloor: false
+    const hexRes = await apiPost(app, `/api/adventures/${advId}/maps`, {
+      name: 'Hex 3D', description: 'Floating hexes', ty: MapType.Hex3D,
+      options3d: { defaultFloor: false },
+    }, owner.token);
+    expect(hexRes.status).toBe(201);
+    const { id: hexId } = (await hexRes.json()) as { id: string };
+
+    // Create a 2D map in the same adventure to verify zero regression
+    const sq2dRes = await apiPost(app, `/api/adventures/${advId}/maps`, {
+      name: 'Classic 2D', ty: MapType.Square,
+    }, owner.token);
+    expect(sq2dRes.status).toBe(201);
+    const { id: sq2dId } = (await sq2dRes.json()) as { id: string };
+
+    // GET single maps
+    const sqGet = (await (await apiGet(app, `/api/adventures/${advId}/maps/${sqId}`, owner.token)).json()) as {
+      ty: string; options3d?: IMapOptions3D;
+    };
+    expect(sqGet.ty).toBe(MapType.Square3D);
+    expect(sqGet.options3d).toEqual({ defaultFloor: true });
+
+    const hexGet = (await (await apiGet(app, `/api/adventures/${advId}/maps/${hexId}`, owner.token)).json()) as {
+      ty: string; options3d?: IMapOptions3D;
+    };
+    expect(hexGet.ty).toBe(MapType.Hex3D);
+    expect(hexGet.options3d).toEqual({ defaultFloor: false });
+
+    const sq2dGet = (await (await apiGet(app, `/api/adventures/${advId}/maps/${sq2dId}`, owner.token)).json()) as {
+      ty: string; options3d?: IMapOptions3D;
+    };
+    expect(sq2dGet.ty).toBe(MapType.Square);
+    expect(sq2dGet.options3d).toBeUndefined();
+
+    // PATCH options3d on 3D map succeeds; on 2D map rejected
+    const patch3d = await apiPatch(app, `/api/adventures/${advId}/maps/${sqId}`, {
+      name: 'Square 3D Renamed',
+      options3d: { defaultFloor: false },
+    }, owner.token);
+    expect(patch3d.status).toBe(204);
+
+    const sqAfter = (await (await apiGet(app, `/api/adventures/${advId}/maps/${sqId}`, owner.token)).json()) as {
+      name: string; options3d?: IMapOptions3D;
+    };
+    expect(sqAfter.name).toBe('Square 3D Renamed');
+    expect(sqAfter.options3d).toEqual({ defaultFloor: false });
+
+    const patch2dOpts = await apiPatch(app, `/api/adventures/${advId}/maps/${sq2dId}`, {
+      options3d: { defaultFloor: true },
+    }, owner.token);
+    expect(patch2dOpts.status).toBe(400);
+
+    // GET list includes options3d for 3D maps
+    const list = (await (await apiGet(app, `/api/adventures/${advId}/maps`, owner.token)).json()) as Array<{
+      id: string; ty: string; options3d?: IMapOptions3D;
+    }>;
+    expect(list.find(m => m.id === sqId)?.options3d).toEqual({ defaultFloor: false });
+    expect(list.find(m => m.id === hexId)?.options3d).toEqual({ defaultFloor: false });
+    expect(list.find(m => m.id === sq2dId)?.options3d).toBeUndefined();
+  });
+
+  test.each<MapType3D>([MapType.Square3D, MapType.Hex3D])(
+    'REST + WS changes, validation, consolidation, and cloning work end-to-end for %s',
+    async (ty) => {
+      const owner = await registerUser(app, `Owner ${ty}`);
+      const player = await registerUser(app, `Player ${ty}`);
+      const advId = await createAdventure(app, owner.token, `Adv ${ty}`);
+      await joinAdventure(app, owner.token, player.token, advId);
+
+      const createRes = await apiPost(app, `/api/adventures/${advId}/maps`, {
+        name: `Map ${ty}`, ty, options3d: { defaultFloor: true },
+      }, owner.token);
+      expect(createRes.status).toBe(201);
+      const { id: mapId } = (await createRes.json()) as { id: string };
+
+      // 1. REST boundary validation rejects malformed 3D changes
+      const badRest = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
+        chs: [{ kind: 'bogusChange' }],
+      }, owner.token);
+      expect(badRest.status).toBe(400);
+
+      if (ty === MapType.Square3D) {
+        const badFace = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
+          chs: [createFace3DAdd({ position: { x: 0, y: 0, z: 0, face: 'f2' }, colour: 0, kind: 'solid' })],
+        }, owner.token);
+        expect(badFace.status).toBe(400);
+
+        const badVertex = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
+          chs: [createToken3DAdd(makeToken3D('bad-v', player.uid, {
+            size: 2, anchor: { kind: 'vertex', x: 0, y: 0, z: 0, v: 1 },
+          }))],
+        }, owner.token);
+        expect(badVertex.status).toBe(400);
+      }
+
+      // 2. Connect two WS clients and subscribe to mapChanges
+      const wsOwner = await connectWs(port, owner.token);
+      const wsPlayer = await connectWs(port, player.token);
+      try {
+        const snapOwnerPromise = waitForFrame(wsOwner, f => f.type === 'snapshot' && f.subId === 1);
+        const snapPlayerPromise = waitForFrame(wsPlayer, f => f.type === 'snapshot' && f.subId === 1);
+        send(wsOwner, { type: 'subscribe', subId: 1, scope: 'mapChanges', id: mapId });
+        send(wsPlayer, { type: 'subscribe', subId: 1, scope: 'mapChanges', id: mapId });
+        const [snapOwner, snapPlayer] = await Promise.all([snapOwnerPromise, snapPlayerPromise]);
+        expect((snapOwner.data as { changes: unknown[] }).changes).toEqual([]);
+        expect((snapPlayer.data as { changes: unknown[] }).changes).toEqual([]);
+
+        // Invalid WS mapChange returns an error ack
+        const errAckPromise = waitForFrame(wsOwner, f => f.type === 'mapChangeAck' && f.ackId === 100);
+        send(wsOwner, {
+          type: 'mapChange',
+          ackId: 100,
+          adventureId: advId,
+          mapId,
+          chs: [{
+            kind: 'faceAdd',
+            feature: { position: { x: 0, y: 2, z: 0, face: 'floor' }, colour: 0, kind: 'absent' },
+          }],
+        });
+        const errAck = await errAckPromise;
+        expect(errAck.error).toBeDefined();
+
+        // Owner sends valid walls, a Y=0 floor hole, a token, and a 3D note over WS
+        const wallFace = ty === MapType.Hex3D ? 'f2' as const : 'f0' as const;
+        const tokAnchor = ty === MapType.Hex3D
+          ? { kind: 'vertex' as const, x: 2, y: 0, z: 2, v: 1 }
+          : { kind: 'vertex' as const, x: 2, y: 0, z: 2, v: 0 };
+        const movedAnchor = ty === MapType.Hex3D
+          ? { kind: 'vertex' as const, x: 3, y: 0, z: 2, v: 0 }
+          : { kind: 'vertex' as const, x: 3, y: 0, z: 2, v: 0 };
+
+        const batch1: Change3D[] = [
+          createFace3DAdd({ position: { x: 0, y: 0, z: 0, face: wallFace }, colour: 2, kind: 'solid' }),
+          createFace3DAdd({ position: { x: 5, y: 0, z: 5, face: 'floor' }, colour: 0, kind: 'absent' }),
+          createToken3DAdd(makeToken3D('hero-1', player.uid, {
+            size: 2,
+            anchor: tokAnchor,
+            modelId: 'sentinel',
+            flags: ['flying'],
+          })),
+          createNote3DAdd({
+            id: 'note-3d',
+            position: { x: 0, y: 1, z: 0 },
+            colour: 3,
+            text: 'Balcony lookout',
+            visibleToPlayers: true,
+          }),
+        ];
+
+        const playerBroadcastPromise = waitForFrame(
+          wsPlayer,
+          f => f.type === 'roomUpdate' && f.scope === 'mapChanges',
+        );
+        const okAckPromise = waitForFrame(wsOwner, f => f.type === 'mapChangeAck' && f.ackId === 101);
+        send(wsOwner, {
+          type: 'mapChange',
+          ackId: 101,
+          adventureId: advId,
+          mapId,
+          chs: batch1,
+          idempotencyKey: uuidv7(),
+        });
+        const okAck = await okAckPromise;
+        expect(okAck.error).toBeUndefined();
+        expect(okAck.id).toBeTruthy();
+
+        const broadcast = await playerBroadcastPromise;
+        const broadcastDoc = (broadcast.data as { changes: Changes3D }).changes;
+        expect(broadcastDoc.v).toBe(CHANGES_3D_VERSION);
+        expect(broadcastDoc.chs).toHaveLength(4);
+
+        // Player moves their assigned token via REST POST /changes
+        const moveRes = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
+          chs: [createToken3DMove(tokAnchor, movedAnchor, 'hero-1')],
+        }, player.token);
+        expect(moveRes.status).toBe(201);
+
+        // Player tries an unauthorised wall removal -> accepted into log, rejected during consolidation -> resync: true
+        const unauthRes = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
+          chs: [createFace3DRemove({ x: 0, y: 0, z: 0, face: wallFace })],
+        }, player.token);
+        expect(unauthRes.status).toBe(201);
+
+        // Consolidate
+        const consRes = await apiPost(
+          app,
+          `/api/adventures/${advId}/maps/${mapId}/consolidate`,
+          { resync: false },
+          owner.token,
+        );
+        expect(consRes.status).toBe(204);
+        expect(await countMapChanges(mapId)).toBe(1);
+
+        const base = await getBaseChange3D(mapId);
+        expect(base).toBeDefined();
+        expect(base!.v).toBe(CHANGES_3D_VERSION);
+        expect(base!.incremental).toBe(false);
+        expect(base!.resync).toBe(true);
+        expect(base!.user).toBe(owner.uid);
+
+        // Wall survived unauthorised removal, Y=0 hole preserved, token is at movedAnchor, note preserved
+        const faceAdds = base!.chs.filter(c => c.kind === 'faceAdd');
+        const tokenAdds = base!.chs.filter(c => c.kind === 'tokenAdd');
+        const noteAdds = base!.chs.filter(c => c.kind === 'noteAdd');
+        expect(faceAdds).toHaveLength(2);
+        expect(tokenAdds).toHaveLength(1);
+        expect(noteAdds).toHaveLength(1);
+        if (tokenAdds[0]?.kind === 'tokenAdd') {
+          expect(tokenAdds[0].feature.anchor).toEqual(movedAnchor);
+          expect(tokenAdds[0].feature.modelId).toBe('sentinel');
+          expect(tokenAdds[0].feature.flags).toEqual(['flying']);
+        }
+
+        // Clone preserves ty, options3d, and consolidated Changes3D base
+        const cloneRes = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/clone`, {
+          name: `Cloned ${ty}`,
+          description: 'Copy',
+        }, owner.token);
+        expect(cloneRes.status).toBe(201);
+        const { id: cloneId } = (await cloneRes.json()) as { id: string };
+
+        const cloneGet = (await (await apiGet(app, `/api/adventures/${advId}/maps/${cloneId}`, owner.token)).json()) as {
+          ty: string; options3d?: IMapOptions3D;
+        };
+        expect(cloneGet.ty).toBe(ty);
+        expect(cloneGet.options3d).toEqual({ defaultFloor: true });
+
+        const cloneBase = await getBaseChange3D(cloneId);
+        expect(cloneBase).toBeDefined();
+        expect(cloneBase!.v).toBe(CHANGES_3D_VERSION);
+        expect(cloneBase!.chs).toEqual(base!.chs);
+      } finally {
+        wsOwner.close();
+        wsPlayer.close();
+      }
+    },
+  );
+
+  test('deleting an image scrubs token sprite references on 3D maps and consolidates cleanly', async () => {
+    const owner = await registerHigherUser(app, '3D Sprite Owner');
+    const advId = await createAdventure(app, owner.token, '3D Sprite Adv');
+
+    const imgRes = await apiUploadImage(app, owner.token, TINY_PNG, 'hero.png', 'image/png', 'Hero');
+    expect(imgRes.status).toBe(201);
+    const { path: imgPath } = (await imgRes.json()) as { path: string };
+
+    // Add sprite to adventure spritesheet
+    const sheetRes = await apiPost(app, `/api/adventures/${advId}/spritesheets`, {
+      geometry: '4x4',
+      sources: [imgPath],
+    }, owner.token);
+    expect(sheetRes.status).toBe(200);
+
+    const mapRes = await apiPost(app, `/api/adventures/${advId}/maps`, {
+      name: '3D With Sprites', ty: MapType.Square3D,
+    }, owner.token);
+    const { id: mapId } = (await mapRes.json()) as { id: string };
+
+    const addRes = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
+      chs: [createToken3DAdd(makeToken3D('sprited-tok', owner.uid, {
+        sprites: [{ source: imgPath, geometry: '4x4' }],
+      }))],
+    }, owner.token);
+    expect(addRes.status).toBe(201);
+
+    // Deleting the image must scrub the sprite reference from the 3D map
+    const relPath = imgPath.replace(/^images\//, '');
+    const delRes = await apiDelete(app, `/api/images/${relPath}`, owner.token);
+    expect(delRes.status).toBe(204);
+
+    // Consolidate and verify the token survives with sprites cleared
+    const consRes = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/consolidate`, {
+      resync: false,
+    }, owner.token);
+    expect(consRes.status).toBe(204);
+
+    const base = await getBaseChange3D(mapId);
+    expect(base?.chs).toHaveLength(1);
+    const ch = base?.chs[0];
+    expect(ch?.kind).toBe('tokenAdd');
+    if (ch?.kind === 'tokenAdd') {
+      expect(ch.feature.id).toBe('sprited-tok');
+      expect(ch.feature.sprites).toEqual([]);
+    }
+  });
+
+  test('2D map changes, consolidation, and cloning remain completely unaffected alongside 3D maps', async () => {
+    const owner = await registerUser(app, '2D Regression Owner');
+    const advId = await createAdventure(app, owner.token, 'Mixed Adv');
+
+    const m2dRes = await apiPost(app, `/api/adventures/${advId}/maps`, {
+      name: 'Classic Square', ty: MapType.Square,
+    }, owner.token);
+    const { id: m2dId } = (await m2dRes.json()) as { id: string };
+
+    await postMapChanges(app, owner.token, advId, m2dId, [createAddWall1(), createAddToken1(owner.uid)]);
+
+    const consRes = await apiPost(app, `/api/adventures/${advId}/maps/${m2dId}/consolidate`, {
+      resync: false,
+    }, owner.token);
+    expect(consRes.status).toBe(204);
+
+    const base2d: Changes | undefined = await getBaseChange(m2dId);
+    expect(base2d).toBeDefined();
+    expect('v' in (base2d as Record<string, unknown>)).toBe(false);
+    expect(base2d!.chs).toHaveLength(2);
+  });
+});

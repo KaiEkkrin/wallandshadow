@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
-import { MapType } from '@wallandshadow/shared';
-import type { Change, IMap } from '@wallandshadow/shared';
+import { is3DMapType, isValidMapType, MapType, normalizeMapOptions3D } from '@wallandshadow/shared';
+import type { IMap } from '@wallandshadow/shared';
 import { authMiddleware, type AuthVariables } from '../auth/middleware.js';
 import { db } from '../db/connection.js';
 import { adventures, maps as mapsTable } from '../db/schema.js';
@@ -37,11 +37,16 @@ mapRoutes.get('/adventures/:id/maps', async (c) => {
       ffa: mapsTable.ffa,
       enableGroupVision: mapsTable.enableGroupVision,
       imagePath: mapsTable.imagePath,
+      options3d: mapsTable.options3d,
     })
     .from(mapsTable)
     .where(and(eq(mapsTable.adventureId, adventureId), isNull(mapsTable.deletedAt)));
 
-  return c.json(rows.map(r => ({ adventureId, ...r })));
+  return c.json(rows.map(({ options3d, ...r }) => ({
+    adventureId,
+    ...r,
+    ...(is3DMapType(r.ty) ? { options3d: normalizeMapOptions3D(options3d) } : {}),
+  })));
 });
 
 // ── Get one map ──────────────────────────────────────────────────────────────
@@ -62,6 +67,7 @@ mapRoutes.get('/adventures/:id/maps/:mapId', async (c) => {
       ffa: mapsTable.ffa,
       enableGroupVision: mapsTable.enableGroupVision,
       imagePath: mapsTable.imagePath,
+      options3d: mapsTable.options3d,
     })
     .from(mapsTable)
     .where(and(
@@ -75,7 +81,12 @@ mapRoutes.get('/adventures/:id/maps/:mapId', async (c) => {
     return c.json({ error: 'Map not found' }, 404);
   }
 
-  return c.json({ adventureId, ...row });
+  const { options3d, ...rest } = row;
+  return c.json({
+    adventureId,
+    ...rest,
+    ...(is3DMapType(rest.ty) ? { options3d: normalizeMapOptions3D(options3d) } : {}),
+  });
 });
 
 // ── Create map ───────────────────────────────────────────────────────────────
@@ -86,17 +97,21 @@ mapRoutes.post('/adventures/:id/maps', async (c) => {
   const body = await c.req.json<{
     name?: string;
     description?: string;
-    ty?: MapType;
+    ty?: unknown;
     ffa?: boolean;
     enableGroupVision?: boolean;
+    options3d?: unknown;
   }>();
-  const { name, description, ty, ffa, enableGroupVision } = body;
+  const { name, description, ty, ffa, enableGroupVision, options3d } = body;
   if (!name || !ty) {
     return c.json({ error: 'name and ty are required' }, 400);
   }
+  if (!isValidMapType(ty)) {
+    return c.json({ error: 'Invalid map type' }, 400);
+  }
   const id = await createMap(
     db, uid, adventureId, name, description ?? '', ty,
-    ffa ?? false, enableGroupVision ?? false,
+    ffa ?? false, enableGroupVision ?? false, options3d,
   );
   return c.json({ id }, 201);
 });
@@ -113,16 +128,18 @@ mapRoutes.patch('/adventures/:id/maps/:mapId', async (c) => {
     imagePath?: string;
     ffa?: boolean;
     enableGroupVision?: boolean;
+    options3d?: unknown;
   }>();
   const fields: {
     name?: string; description?: string; imagePath?: string;
-    ffa?: boolean; enableGroupVision?: boolean;
+    ffa?: boolean; enableGroupVision?: boolean; options3d?: unknown;
   } = {};
   if (body.name !== undefined) fields.name = body.name;
   if (body.description !== undefined) fields.description = body.description;
   if (body.imagePath !== undefined) fields.imagePath = body.imagePath;
   if (body.ffa !== undefined) fields.ffa = body.ffa;
   if (body.enableGroupVision !== undefined) fields.enableGroupVision = body.enableGroupVision;
+  if (body.options3d !== undefined) fields.options3d = body.options3d;
   await updateMap(db, uid, adventureId, mapId, fields);
   return c.body(null, 204);
 });
@@ -151,12 +168,11 @@ mapRoutes.post('/adventures/:id/maps/:mapId/changes', async (c) => {
   const uid = c.get('uid');
   const adventureId = c.req.param('id');
   const mapId = c.req.param('mapId');
-  const body = await c.req.json<{ chs?: Change[] }>();
+  const body = await c.req.json<{ chs?: unknown[]; idempotencyKey?: string }>();
   if (!Array.isArray(body.chs)) {
     return c.json({ error: 'chs array is required' }, 400);
   }
-  const idempotencyKey = (body as { idempotencyKey?: string }).idempotencyKey;
-  const { id, seq } = await addMapChanges(db, uid, adventureId, mapId, body.chs, idempotencyKey);
+  const { id, seq } = await addMapChanges(db, uid, adventureId, mapId, body.chs, body.idempotencyKey);
   return c.json({ id, seq }, 201);
 });
 
@@ -178,6 +194,7 @@ mapRoutes.post('/adventures/:id/maps/:mapId/consolidate', async (c) => {
     ffa: mapsTable.ffa,
     enableGroupVision: mapsTable.enableGroupVision,
     imagePath: mapsTable.imagePath,
+    options3d: mapsTable.options3d,
     adventureName: adventures.name,
     ownerId: adventures.ownerId,
   })
@@ -204,6 +221,7 @@ mapRoutes.post('/adventures/:id/maps/:mapId/consolidate', async (c) => {
     enableGroupVision: row.enableGroupVision,
     imagePath: row.imagePath,
     owner: row.ownerId,
+    ...(is3DMapType(row.ty) ? { options3d: normalizeMapOptions3D(row.options3d) } : {}),
   };
 
   await consolidateMapChanges(db, uid, adventureId, mapId, mapRecord, resync);

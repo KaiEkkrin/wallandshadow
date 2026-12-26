@@ -28,7 +28,7 @@ import { onPresenceSubscribe, onPresenceUnsubscribe, onPresenceUpdate } from './
 import { onLiveOverlaySubscribe, applyOverlayUpdate, allowOverlayFrame } from './liveOverlay.js';
 import { WS_CLOSE_ACCOUNT_SUSPENDED, WS_CLOSE_AUTH_REJECTED } from './closeCodes.js';
 import { validateOutgoingOverlayItem } from '@wallandshadow/shared';
-import type { Change, UpdateScope } from '@wallandshadow/shared';
+import type { UpdateScope } from '@wallandshadow/shared';
 
 const WS_PATH = '/ws';
 
@@ -172,7 +172,7 @@ interface MapChangeFrame {
   ackId?: number;
   adventureId: string;
   mapId: string;
-  chs: Change[];
+  chs: unknown[];
   idempotencyKey?: string;  // client-generated UUID for deduplication on reconnect
 }
 interface PingFrame {
@@ -341,10 +341,16 @@ async function handleMapChange(
   state: SocketState,
   frame: MapChangeFrame,
 ): Promise<void> {
+  if (!Array.isArray(frame.chs)) {
+    if (frame.ackId !== undefined) {
+      sendIfOpen(ws, { type: 'mapChangeAck', ackId: frame.ackId, error: 'chs array is required' });
+    }
+    return;
+  }
   try {
-    // addMapChanges performs its own membership + map lookup, so we don't
-    // need to pre-validate. It inserts and fires NOTIFY, which feeds the
-    // broadcast back to every subscribed socket in the room.
+    // addMapChanges performs its own membership + map lookup + 3D payload validation,
+    // inserts, and fires NOTIFY, which feeds the broadcast back to every subscribed
+    // socket in the room.
     const { id, seq } = await addMapChanges(
       db, state.uid, frame.adventureId, frame.mapId, frame.chs, frame.idempotencyKey,
     );
