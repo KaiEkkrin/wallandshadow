@@ -186,6 +186,9 @@ export function getTokenInteriorFaces3D(
   anchor: TokenAnchor3D,
   size: TokenSize3D,
 ): GridFace3D[] {
+  if (!isValidTokenAnchorForSize3D(ty, size, anchor)) {
+    throw new Error(`Invalid token anchor (${anchor.kind}) for ${ty} size ${size}`);
+  }
   if (size === 1) {
     return [];
   }

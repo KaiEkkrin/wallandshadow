@@ -4,10 +4,12 @@ import { WebSocketServer } from 'ws';
 import { v7 as uuidv7 } from 'uuid';
 import {
   CHANGES_3D_VERSION,
+  MAX_CHANGES_3D_BATCH,
   MapType,
   createFace3DAdd,
   createFace3DRemove,
   createNote3DAdd,
+  createNote3DRemove,
   createToken3DAdd,
   createToken3DMove,
   type Change3D,
@@ -202,10 +204,16 @@ describe('3D Maps server integration (square3d & hex3d)', () => {
     expect(sq2dGet.ty).toBe(MapType.Square);
     expect(sq2dGet.options3d).toBeUndefined();
 
-    // PATCH options3d on 3D map succeeds; on 2D map rejected
+    // Flipping defaultFloor after map creation is rejected with 400 (immutable)
+    const flipDefaultFloor = await apiPatch(app, `/api/adventures/${advId}/maps/${sqId}`, {
+      options3d: { defaultFloor: false },
+    }, owner.token);
+    expect(flipDefaultFloor.status).toBe(400);
+
+    // Renaming + same-value defaultFloor / empty options3d patch succeeds; 2D options3d rejected
     const patch3d = await apiPatch(app, `/api/adventures/${advId}/maps/${sqId}`, {
       name: 'Square 3D Renamed',
-      options3d: { defaultFloor: false },
+      options3d: { defaultFloor: true },
     }, owner.token);
     expect(patch3d.status).toBe(204);
 
@@ -213,7 +221,7 @@ describe('3D Maps server integration (square3d & hex3d)', () => {
       name: string; options3d?: IMapOptions3D;
     };
     expect(sqAfter.name).toBe('Square 3D Renamed');
-    expect(sqAfter.options3d).toEqual({ defaultFloor: false });
+    expect(sqAfter.options3d).toEqual({ defaultFloor: true });
 
     const patch2dOpts = await apiPatch(app, `/api/adventures/${advId}/maps/${sq2dId}`, {
       options3d: { defaultFloor: true },
@@ -224,7 +232,7 @@ describe('3D Maps server integration (square3d & hex3d)', () => {
     const list = (await (await apiGet(app, `/api/adventures/${advId}/maps`, owner.token)).json()) as Array<{
       id: string; ty: string; options3d?: IMapOptions3D;
     }>;
-    expect(list.find(m => m.id === sqId)?.options3d).toEqual({ defaultFloor: false });
+    expect(list.find(m => m.id === sqId)?.options3d).toEqual({ defaultFloor: true });
     expect(list.find(m => m.id === hexId)?.options3d).toEqual({ defaultFloor: false });
     expect(list.find(m => m.id === sq2dId)?.options3d).toBeUndefined();
   });
@@ -474,5 +482,57 @@ describe('3D Maps server integration (square3d & hex3d)', () => {
     expect(base2d).toBeDefined();
     expect('v' in (base2d as Record<string, unknown>)).toBe(false);
     expect(base2d!.chs).toHaveLength(2);
+  });
+
+  test('rejects oversized batches and malformed idempotencyKey with 400, and aborts consolidation on corrupt baseRow without wiping data', async () => {
+    const owner = await registerUser(app, '3D Guard Owner');
+    const advId = await createAdventure(app, owner.token, '3D Guard Adv');
+
+    const mapRes = await apiPost(app, `/api/adventures/${advId}/maps`, {
+      name: 'Guarded 3D', ty: MapType.Square3D,
+    }, owner.token);
+    const { id: mapId } = (await mapRes.json()) as { id: string };
+
+    // Malformed idempotencyKey returns 400 instead of 500
+    const badKeyRes = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
+      chs: [createNote3DRemove({ x: 0, y: 0, z: 0 })],
+      idempotencyKey: 'not-a-uuid',
+    }, owner.token);
+    expect(badKeyRes.status).toBe(400);
+
+    // Oversized chs array returns 400
+    const hugeBatch = Array.from({ length: MAX_CHANGES_3D_BATCH + 1 }, () =>
+      createNote3DRemove({ x: 0, y: 0, z: 0 }),
+    );
+    const hugeRes = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
+      chs: hugeBatch,
+    }, owner.token);
+    expect(hugeRes.status).toBe(400);
+
+    // Corrupt / future-version baseRow causes consolidation to abort (500)
+    // and preserve both the baseRow and the incremental row intact!
+    const corruptBase = { v: 99, chs: [], incremental: false, resync: false, user: owner.uid };
+    await db.insert(mapChanges).values({
+      id: uuidv7(),
+      mapId,
+      changes: corruptBase as unknown as object,
+      isBase: true,
+      resync: false,
+      userId: owner.uid,
+    });
+    const incRes = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
+      chs: [createFace3DAdd({ position: { x: 0, y: 0, z: 0, face: 'f0' }, colour: 1, kind: 'solid' })],
+    }, owner.token);
+    expect(incRes.status).toBe(201);
+
+    const consRes = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/consolidate`, {
+      resync: false,
+    }, owner.token);
+    expect(consRes.status).toBe(500);
+
+    // Neither the base row nor the incremental row was wiped
+    expect(await countMapChanges(mapId)).toBe(2);
+    const preservedBase = await getBaseChange3D(mapId);
+    expect(preservedBase).toEqual(corruptBase);
   });
 });

@@ -6,6 +6,7 @@ import {
   Change3D,
   Changes3D,
   CHANGES_3D_VERSION,
+  MAX_CHANGES_3D_BATCH,
   SimpleChangeTracker,
   SimpleChangeTracker3D,
   trackChanges,
@@ -52,6 +53,7 @@ import {
   getSpritePathFromId,
 } from '@wallandshadow/shared';
 import { throwApiError } from '../errors.js';
+import { logger as serverLogger } from './logger.js';
 import { Db, DbTransaction } from '../db/connection.js';
 import {
   notifyMapChange,
@@ -76,6 +78,10 @@ import {
 import { eq, and, count, sql, inArray, gt, or, isNull } from 'drizzle-orm';
 import { v7 as uuidv7 } from 'uuid';
 import dayjs from 'dayjs';
+
+// Matches a canonical UUID (any version) so malformed keys fail with 400
+// instead of raising a Postgres 22P02 syntax error (500).
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // ─── Shared query helpers ────────────────────────────────────────────────────
 
@@ -749,14 +755,21 @@ async function tryConsolidateMapChanges3D(
   ty: MapType3D,
   resync: boolean,
 ): Promise<ConsolidateResult> {
-  const options3d = normalizeMapOptions3D(m.options3d);
-
   const txResult = await db.transaction(async (tx): Promise<ConsolidateResult & { notifyInfo?: { id: string; seq: string } }> => {
     const lockRows = await tx.execute(
       sql`SELECT pg_try_advisory_xact_lock(hashtext(${mapId})) AS acquired`,
     );
     const acquired = (lockRows.rows[0] as { acquired: boolean }).acquired;
     if (!acquired) return { baseChange: undefined, isNew: false };
+
+    // Read options3d inside the locked transaction so consolidation always uses
+    // the authoritative committed map options.
+    const [freshMapRow] = await tx.select({ options3d: maps.options3d })
+      .from(maps)
+      .where(eq(maps.id, mapId))
+      .limit(1);
+    const options3d = normalizeMapOptions3D(freshMapRow?.options3d ?? m.options3d);
+    const mapForReplay: IMap = { ...m, options3d };
 
     const baseRows = await tx.select({ id: mapChanges.id, seq: mapChanges.seq, changes: mapChanges.changes })
       .from(mapChanges)
@@ -768,11 +781,13 @@ async function tryConsolidateMapChanges3D(
 
     if (baseRow) {
       const parsedBase = validateChanges3D(ty, baseRow.changes);
-      if (parsedBase.ok) {
-        baseChange = parsedBase.value;
-      } else {
-        isResync = true;
+      if (!parsedBase.ok) {
+        serverLogger.logError(
+          `Aborting 3D consolidation for map ${mapId}: invalid persisted base row (${parsedBase.error})`,
+        );
+        throwApiError('internal', 'Corrupted or unsupported 3D map base state');
       }
+      baseChange = parsedBase.value;
     }
 
     const incrementalRows = await tx.select({ id: mapChanges.id, changes: mapChanges.changes })
@@ -789,19 +804,32 @@ async function tryConsolidateMapChanges3D(
       .from(users).where(eq(users.id, m.owner)).limit(1);
     const ownerPolicy = getUserPolicy((user?.level ?? 'basic') as UserLevel);
 
-    const tracker = new SimpleChangeTracker3D(ty, options3d, ownerPolicy);
+    // Load the already-persisted base state BEFORE attaching ownerPolicy so a
+    // subsequent tier demotion never rolls back existing objects and wipes the map.
+    const tracker = new SimpleChangeTracker3D(ty, options3d, undefined);
 
     if (baseChange !== undefined) {
-      trackChanges3D(m, tracker, baseChange.chs, baseChange.user);
+      const baseOk = trackChanges3D(mapForReplay, tracker, baseChange.chs, baseChange.user);
+      if (!baseOk) {
+        serverLogger.logError(
+          `Aborting 3D consolidation for map ${mapId}: failed to replay persisted base state`,
+        );
+        throwApiError('internal', 'Failed to replay 3D map base state');
+      }
     }
+
+    tracker.setUserPolicy(ownerPolicy);
 
     for (const row of incrementalRows) {
       const parsed = validateChanges3D(ty, row.changes);
       if (!parsed.ok) {
+        serverLogger.logWarning(
+          `Skipping invalid 3D incremental change row ${row.id} on map ${mapId}: ${parsed.error}`,
+        );
         isResync = true;
         continue;
       }
-      const success = trackChanges3D(m, tracker, parsed.value.chs, parsed.value.user);
+      const success = trackChanges3D(mapForReplay, tracker, parsed.value.chs, parsed.value.user);
       if (success === false) {
         isResync = true;
       }
@@ -1166,10 +1194,17 @@ export async function updateMap(
     if (patch === null) {
       throwApiError('invalid-argument', 'Invalid options3d');
     }
-    updateValues.options3d = {
-      ...normalizeMapOptions3D(mapRow.options3d),
-      ...patch,
-    };
+    const current = normalizeMapOptions3D(mapRow.options3d);
+    // `defaultFloor` defines whether Y=0 faces exist implicitly and whether
+    // `absent` hole overrides are valid; flipping it post-creation would
+    // invalidate persisted holes or straddling tall tokens.
+    if (patch.defaultFloor !== undefined && patch.defaultFloor !== current.defaultFloor) {
+      throwApiError('invalid-argument', 'defaultFloor cannot be changed after map creation');
+    }
+    const nextOptions: IMapOptions3D = { ...current, ...patch };
+    if (Object.keys(patch).length > 0 && nextOptions.defaultFloor !== current.defaultFloor) {
+      updateValues.options3d = nextOptions;
+    }
   }
 
   if (Object.keys(updateValues).length === 0) return;
@@ -1445,6 +1480,10 @@ export async function addMapChanges(
   chs: unknown[],
   idempotencyKey?: string,
 ): Promise<{ id: string; seq: string }> {
+  if (idempotencyKey !== undefined && (typeof idempotencyKey !== 'string' || !UUID_RE.test(idempotencyKey))) {
+    throwApiError('invalid-argument', 'Invalid idempotencyKey');
+  }
+
   await assertAdventureMember(db, uid, adventureId);
 
   const [mapRow] = await db.select({ id: maps.id, ty: maps.ty })
@@ -1456,7 +1495,7 @@ export async function addMapChanges(
   }
 
   if (is3DMapType(mapRow.ty)) {
-    const validated = validateChanges3DArray(mapRow.ty, chs);
+    const validated = validateChanges3DArray(mapRow.ty, chs, MAX_CHANGES_3D_BATCH);
     if (!validated.ok) {
       throwApiError('invalid-argument', validated.error);
     }
@@ -1531,15 +1570,28 @@ export async function scrubMapSpriteReferences(
     const tracker = new SimpleChangeTracker3D(row.ty, normalizeMapOptions3D(row.options3d), undefined);
     if (baseRow) {
       const parsedBase = validateChanges3D(row.ty, baseRow.changes);
-      if (parsedBase.ok) {
-        trackChanges3D(m, tracker, parsedBase.value.chs, parsedBase.value.user);
+      if (!parsedBase.ok) {
+        serverLogger.logError(
+          `Skipping 3D sprite scrub for map ${mapId}: invalid persisted base row (${parsedBase.error})`,
+        );
+        return undefined;
+      }
+      if (!trackChanges3D(m, tracker, parsedBase.value.chs, parsedBase.value.user)) {
+        serverLogger.logError(
+          `Skipping 3D sprite scrub for map ${mapId}: failed to replay persisted base state`,
+        );
+        return undefined;
       }
     }
     for (const r of incRows) {
       const parsed = validateChanges3D(row.ty, r.changes);
-      if (parsed.ok) {
-        trackChanges3D(m, tracker, parsed.value.chs, parsed.value.user);
+      if (!parsed.ok) {
+        serverLogger.logWarning(
+          `Skipping invalid 3D incremental row during sprite scrub for map ${mapId}: ${parsed.error}`,
+        );
+        continue;
       }
+      trackChanges3D(m, tracker, parsed.value.chs, parsed.value.user);
     }
 
     const cleanupChs: Change3D[] = [];

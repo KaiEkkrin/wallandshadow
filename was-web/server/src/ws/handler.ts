@@ -341,9 +341,14 @@ async function handleMapChange(
   state: SocketState,
   frame: MapChangeFrame,
 ): Promise<void> {
-  if (!Array.isArray(frame.chs)) {
+  if (
+    typeof frame.adventureId !== 'string' ||
+    typeof frame.mapId !== 'string' ||
+    !Array.isArray(frame.chs) ||
+    (frame.idempotencyKey !== undefined && typeof frame.idempotencyKey !== 'string')
+  ) {
     if (frame.ackId !== undefined) {
-      sendIfOpen(ws, { type: 'mapChangeAck', ackId: frame.ackId, error: 'chs array is required' });
+      sendIfOpen(ws, { type: 'mapChangeAck', ackId: frame.ackId, error: 'Invalid mapChange frame' });
     }
     return;
   }

@@ -107,4 +107,10 @@ describe('3D token footprints and vertical occupancy (sizes 1–4)', () => {
     solid.add(face3DString({ x: 0, y: 1, z: 0, face: 'f0' }));
     expect(tokenFitsWithoutClipping3D(MapType.Square3D, anchor, 2, isSolid)).toBe(false);
   });
+
+  test('getTokenInteriorFaces3D validates anchor even for size 1', () => {
+    expect(() =>
+      getTokenInteriorFaces3D(MapType.Square3D, { kind: 'vertex', x: 0, y: 0, z: 0, v: 0 }, 1),
+    ).toThrow(/Invalid token anchor/);
+  });
 });

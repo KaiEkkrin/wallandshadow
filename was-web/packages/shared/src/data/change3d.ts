@@ -134,7 +134,10 @@ export type ValidationResult<T> =
   | { ok: true; value: T }
   | { ok: false; error: string };
 
+export const MAX_CHANGES_3D_BATCH = 2_000;
+
 const MAX_COORD_ABS = 1_000_000;
+const MAX_COLOUR = 0xFFFFFF;
 const MAX_ID_LENGTH = 128;
 const MAX_TOKEN_TEXT_LENGTH = 16;
 const MAX_NOTE_LENGTH = 10_000;
@@ -152,8 +155,12 @@ function isSafeIntCoord(v: unknown): v is number {
   return typeof v === 'number' && Number.isInteger(v) && Math.abs(v) <= MAX_COORD_ABS;
 }
 
-function isNonNegativeInt(v: unknown): v is number {
-  return typeof v === 'number' && Number.isInteger(v) && v >= 0;
+function normalizeZero(n: number): number {
+  return n === 0 ? 0 : n;
+}
+
+function isNonNegativeColour(v: unknown): v is number {
+  return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 && v <= MAX_COLOUR;
 }
 
 function isNonEmptyString(v: unknown, maxLen: number): v is string {
@@ -171,7 +178,14 @@ function validateGridCoord3D(raw: unknown): ValidationResult<GridCoord3D> {
   if (!isSafeIntCoord(raw.x) || !isSafeIntCoord(raw.y) || !isSafeIntCoord(raw.z)) {
     return { ok: false, error: 'GridCoord3D x, y, z must be bounded integers' };
   }
-  return { ok: true, value: { x: raw.x, y: raw.y, z: raw.z } };
+  return {
+    ok: true,
+    value: {
+      x: normalizeZero(raw.x),
+      y: normalizeZero(raw.y),
+      z: normalizeZero(raw.z),
+    },
+  };
 }
 
 function validateGridFace3D(ty: MapType3D, raw: unknown): ValidationResult<GridFace3D> {
@@ -203,7 +217,7 @@ function validateTokenAnchor3D(ty: MapType3D, raw: unknown): ValidationResult<To
     if (!isValidVertexIndex3D(ty, raw.v)) {
       return { ok: false, error: `Invalid vertex index v for ${ty}` };
     }
-    return { ok: true, value: { kind: 'vertex', ...coord.value, v: raw.v } };
+    return { ok: true, value: { kind: 'vertex', ...coord.value, v: normalizeZero(raw.v) } };
   }
   return { ok: false, error: 'TokenAnchor3D kind must be "cell" or "vertex"' };
 }
@@ -230,8 +244,8 @@ function validateFace3D(ty: MapType3D, raw: unknown): ValidationResult<IFace3D> 
   if (!position.ok) {
     return position;
   }
-  if (!isNonNegativeInt(raw.colour)) {
-    return { ok: false, error: 'Face3D colour must be a non-negative integer' };
+  if (!isNonNegativeColour(raw.colour)) {
+    return { ok: false, error: 'Face3D colour must be a bounded non-negative integer' };
   }
   const kind: unknown = raw.kind ?? 'solid';
   if (!validateFaceKind3D(kind)) {
@@ -267,8 +281,8 @@ function validateToken3D(ty: MapType3D, raw: unknown): ValidationResult<IToken3D
   if (!isValidTokenAnchorForSize3D(ty, raw.size, anchor.value)) {
     return { ok: false, error: `Token3D anchor kind "${anchor.value.kind}" does not match size ${raw.size}` };
   }
-  if (!isNonNegativeInt(raw.colour)) {
-    return { ok: false, error: 'Token3D colour must be a non-negative integer' };
+  if (!isNonNegativeColour(raw.colour)) {
+    return { ok: false, error: 'Token3D colour must be a bounded non-negative integer' };
   }
   if (!Array.isArray(raw.players) || raw.players.length > MAX_PLAYERS) {
     return { ok: false, error: 'Token3D players must be an array' };
@@ -351,8 +365,8 @@ function validateAnnotation3D(raw: unknown): ValidationResult<IAnnotation3D> {
   if (!position.ok) {
     return position;
   }
-  if (!isNonNegativeInt(raw.colour)) {
-    return { ok: false, error: 'Annotation3D colour must be a non-negative integer' };
+  if (!isNonNegativeColour(raw.colour)) {
+    return { ok: false, error: 'Annotation3D colour must be a bounded non-negative integer' };
   }
   if (!isBoundedString(raw.text, MAX_NOTE_LENGTH)) {
     return { ok: false, error: 'Annotation3D text must be a bounded string' };
@@ -444,9 +458,16 @@ export function validateChange3D(ty: MapType3D, raw: unknown): ValidationResult<
   }
 }
 
-export function validateChanges3DArray(ty: MapType3D, raw: unknown): ValidationResult<Change3D[]> {
+export function validateChanges3DArray(
+  ty: MapType3D,
+  raw: unknown,
+  maxLength?: number,
+): ValidationResult<Change3D[]> {
   if (!Array.isArray(raw)) {
     return { ok: false, error: 'chs must be an array' };
+  }
+  if (maxLength !== undefined && raw.length > maxLength) {
+    return { ok: false, error: `chs exceeds maximum batch length of ${maxLength}` };
   }
   const out: Change3D[] = [];
   for (let i = 0; i < raw.length; i++) {

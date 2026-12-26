@@ -7,9 +7,11 @@ import {
   defaultMapOptions3D,
 } from './map';
 import { IUserPolicy, basicUser } from './policy';
-import { IToken3D, TokenAnchor3D, TokenSize3D } from './feature3d';
+import { FeatureDictionary3D, IFace3D, IToken3D, TokenAnchor3D, TokenSize3D } from './feature3d';
+import { face3DString, GridFace3D } from './coord3d';
 import {
   CHANGES_3D_VERSION,
+  MAX_CHANGES_3D_BATCH,
   Change3D,
   createFace3DAdd,
   createFace3DRemove,
@@ -173,6 +175,27 @@ describe('Change3D boundary validation', () => {
       resync: false,
       user: 'u1',
     }).ok).toBe(true);
+
+    // Huge unsafe float colour rejected
+    expect(validateChange3D(MapType.Square3D, createFace3DAdd({
+      position: { x: 0, y: 0, z: 0, face: 'f0' },
+      colour: 1e300,
+      kind: 'solid',
+    })).ok).toBe(false);
+
+    // -0 normalized to +0
+    const negZeroRes = validateChange3D(MapType.Square3D, createNote3DRemove({ x: -0, y: -0, z: -0 }));
+    expect(negZeroRes.ok).toBe(true);
+    if (negZeroRes.ok && negZeroRes.value.kind === 'noteRemove') {
+      expect(Object.is(negZeroRes.value.position.x, 0)).toBe(true);
+      expect(Object.is(negZeroRes.value.position.y, 0)).toBe(true);
+      expect(Object.is(negZeroRes.value.position.z, 0)).toBe(true);
+    }
+
+    // Batch length cap enforced when maxLength is supplied
+    const overBatch = Array.from({ length: 3 }, () => createNote3DRemove({ x: 0, y: 0, z: 0 }));
+    expect(validateChanges3DArray(MapType.Square3D, overBatch, 2).ok).toBe(false);
+    expect(validateChanges3DArray(MapType.Square3D, overBatch, MAX_CHANGES_3D_BATCH).ok).toBe(true);
   });
 });
 
@@ -359,5 +382,68 @@ describe('SimpleChangeTracker3D', () => {
       { kind: 'cell', x: 1, y: 0, z: 0 },
       't1',
     )])).toBe(0);
+  });
+
+  test('absent Y=0 hole batches are order-independent and roll back cleanly on failure', () => {
+    const map = makeMap(MapType.Square3D, { options3d: { defaultFloor: true } });
+    const tracker = new SimpleChangeTracker3D(MapType.Square3D, map.options3d, basicUser);
+
+    const tallToken = makeToken('tall', 2, { kind: 'vertex', x: 0, y: -1, z: 0, v: 0 });
+    const holes: Change3D[] = [
+      createFace3DAdd({ position: { x: -1, y: 0, z: -1, face: 'floor' }, colour: 0, kind: 'absent' }),
+      createFace3DAdd({ position: { x: 0, y: 0, z: -1, face: 'floor' }, colour: 0, kind: 'absent' }),
+      createFace3DAdd({ position: { x: -1, y: 0, z: 0, face: 'floor' }, colour: 0, kind: 'absent' }),
+      createFace3DAdd({ position: { x: 0, y: 0, z: 0, face: 'floor' }, colour: 0, kind: 'absent' }),
+    ];
+
+    // Order-independent add: tokenAdd listed BEFORE absent holes still succeeds
+    expect(trackChanges3D(map, tracker, [createToken3DAdd(tallToken), ...holes], map.owner)).toBe(true);
+    expect(tracker.tokens.ofId('tall')).toEqual(tallToken);
+
+    // Failed move out of pit + hole refill rolls back BOTH hole refill and token lift cleanly
+    // Place a blocking wall at destination (x=5, y=0, z=5) so Phase 2b fails
+    const blocker = createFace3DAdd({ position: { x: 5, y: 0, z: 5, face: 'f0' }, colour: 1, kind: 'solid' });
+    expect(trackChanges3D(map, tracker, [blocker], map.owner)).toBe(true);
+    expect(trackChanges3D(map, tracker, [
+      createFace3DRemove({ x: 0, y: 0, z: 0, face: 'floor' }),
+      createToken3DMove(tallToken.anchor, { kind: 'vertex', x: 5, y: -1, z: 5, v: 0 }, 'tall'),
+    ], map.owner)).toBe(false);
+    // Hole and tall token are both intact
+    expect(tracker.isFaceSolid({ x: 0, y: 0, z: 0, face: 'floor' })).toBe(false);
+    expect(tracker.tokens.ofId('tall')?.anchor).toEqual(tallToken.anchor);
+
+    // Order-independent remove: hole refill listed BEFORE tokenRemove still succeeds
+    expect(trackChanges3D(map, tracker, [
+      createFace3DRemove({ x: 0, y: 0, z: 0, face: 'floor' }),
+      createToken3DRemove(tallToken.anchor, tallToken.id),
+    ], map.owner)).toBe(true);
+    expect(tracker.isFaceSolid({ x: 0, y: 0, z: 0, face: 'floor' })).toBe(true);
+    expect(tracker.tokens.size).toBe(0);
+  });
+
+  test('pre-populated dictionaries seed objectCount and setUserPolicy preserves existing base objects', () => {
+    const map = makeMap(MapType.Square3D);
+    const faces = new FeatureDictionary3D<GridFace3D, IFace3D>(face3DString);
+    faces.add({ position: { x: 0, y: 0, z: 0, face: 'f0' }, colour: 0, kind: 'solid' });
+    faces.add({ position: { x: 1, y: 0, z: 0, face: 'f0' }, colour: 0, kind: 'solid' });
+    faces.add({ position: { x: 2, y: 0, z: 0, face: 'f0' }, colour: 0, kind: 'solid' });
+
+    const tracker = new SimpleChangeTracker3D(MapType.Square3D, map.options3d, undefined, faces);
+    expect(tracker.objectCount).toBe(3);
+
+    // Simulate owner tier demotion to cap of 2: existing 3 objects remain intact,
+    // while new additions are rejected until count drops below cap.
+    tracker.setUserPolicy({ ...basicUser, objects: 2 });
+    expect(trackChanges3D(map, tracker, [
+      createFace3DAdd({ position: { x: 3, y: 0, z: 0, face: 'f0' }, colour: 0, kind: 'solid' }),
+    ], map.owner)).toBe(false);
+    expect(tracker.objectCount).toBe(3);
+
+    // Removing objects brings count down without going negative
+    expect(trackChanges3D(map, tracker, [
+      createFace3DRemove({ x: 0, y: 0, z: 0, face: 'f0' }),
+      createFace3DRemove({ x: 1, y: 0, z: 0, face: 'f0' }),
+    ], map.owner)).toBe(true);
+    expect(tracker.objectCount).toBe(1);
   });
 });

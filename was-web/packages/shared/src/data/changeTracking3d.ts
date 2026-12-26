@@ -37,6 +37,7 @@ import { ITokenDictionary3D, Tokens3D } from './tokens3d';
 export interface IChangeTracker3D {
   readonly objectCount: number;
 
+  getFace: (position: GridFace3D) => IFace3D | undefined;
   faceAdd: (feature: IFace3D) => boolean;
   faceRemove: (position: GridFace3D) => IFace3D | undefined;
   tokenAdd: (map: IMap, user: string, feature: IToken3D, oldAnchor: TokenAnchor3D | undefined) => boolean;
@@ -56,7 +57,7 @@ export class SimpleChangeTracker3D implements IChangeTracker3D {
   private readonly _faces: IFeatureDictionary3D<GridFace3D, IFace3D>;
   private readonly _tokens: ITokenDictionary3D;
   private readonly _notes: IFeatureDictionary3D<GridCoord3D, IAnnotation3D>;
-  private readonly _userPolicy: IUserPolicy | undefined;
+  private _userPolicy: IUserPolicy | undefined;
 
   private _objectCount = 0;
 
@@ -74,6 +75,20 @@ export class SimpleChangeTracker3D implements IChangeTracker3D {
     this._tokens = tokens ?? new Tokens3D(ty);
     this._notes = notes ?? new FeatureDictionary3D<GridCoord3D, IAnnotation3D>(coord3DString);
     this._userPolicy = userPolicy;
+    this._objectCount = this._faces.size + this._tokens.size + this._notes.size;
+  }
+
+  /**
+   * Updates the active object-cap policy (e.g. so consolidation can replay an
+   * already-persisted base state without rejecting pre-existing objects after
+   * a user tier demotion, then enforce the current policy on new incrementals).
+   */
+  setUserPolicy(userPolicy: IUserPolicy | undefined): void {
+    this._userPolicy = userPolicy;
+  }
+
+  getFace(position: GridFace3D): IFace3D | undefined {
+    return this._faces.get(position);
   }
 
   get objectCount(): number {
@@ -311,10 +326,14 @@ function continueApplications(applications: IChangeApplication3D[]): boolean {
 /**
  * Applies an ordered batch of `Change3D` atomically: either every change
  * succeeds (calling `changesApplied()`) or the entire batch is rolled back
- * (calling `changesAborted()`).
+ * in exact LIFO order (calling `changesAborted()`).
  *
- * Phase 1 executes all removals (and lifts moved tokens from `oldAnchor`).
- * Phase 2 executes all additions (and places moved tokens at `newAnchor`).
+ * Execution is ordered into four sub-phases so batches are order-independent
+ * even when combining `defaultFloor` `absent` holes with tall tokens:
+ *  - Phase 1a: non-hole removals (solid `faceRemove`, `tokenRemove`, `tokenMove` lift, `noteRemove`)
+ *  - Phase 1b: `faceRemove` of `absent` Y=0 floor holes (restoring solid floor after lifted tokens)
+ *  - Phase 2a: `faceAdd` of `absent` Y=0 floor holes (opening pits before tokens enter)
+ *  - Phase 2b: solid `faceAdd`, `tokenAdd`, `tokenMove` placement, `noteAdd`
  */
 export function trackChanges3D(
   map: IMap,
@@ -322,23 +341,61 @@ export function trackChanges3D(
   chs: Iterable<Change3D>,
   user: string,
 ): boolean {
-  const applications: IChangeApplication3D[] = [];
-  for (const ch of chs) {
+  const ordered = Array.from(chs);
+
+  // Partition into Phase 1a (general removals + phase-2 deferred adds) and
+  // Phase 1b (absent-hole removals that restore solid floor).
+  const phase1a: Change3D[] = [];
+  const phase1b: Face3DRemove[] = [];
+  for (const ch of ordered) {
+    if (ch.kind === 'faceRemove' && tracker.getFace(ch.position)?.kind === 'absent') {
+      phase1b.push(ch);
+    } else {
+      phase1a.push(ch);
+    }
+  }
+
+  const phase1Applications: IChangeApplication3D[] = [];
+  for (const ch of phase1a) {
     const app = trackChange3D(map, tracker, ch, user);
     if (app === undefined) {
-      revertChanges(applications);
+      revertChanges(phase1Applications);
       tracker.changesAborted();
       return false;
     }
-    applications.push(app);
+    phase1Applications.push(app);
   }
 
-  if (continueApplications(applications)) {
+  for (const ch of phase1b) {
+    const app = trackChange3D(map, tracker, ch, user);
+    if (app === undefined) {
+      revertChanges(phase1Applications);
+      tracker.changesAborted();
+      return false;
+    }
+    phase1Applications.push(app);
+  }
+
+  // Run Phase 2a (absent hole additions) before Phase 2b (all other additions/moves)
+  // so opening a Y=0 pit and placing/moving a tall token into it works in any array order.
+  const phase2a: IChangeApplication3D[] = [];
+  const phase2b: IChangeApplication3D[] = [];
+  for (let i = 0; i < phase1a.length; i++) {
+    const ch = phase1a[i];
+    const app = phase1Applications[i];
+    if (ch.kind === 'faceAdd' && ch.feature.kind === 'absent') {
+      phase2a.push(app);
+    } else {
+      phase2b.push(app);
+    }
+  }
+
+  if (continueApplications([...phase2a, ...phase2b])) {
     tracker.changesApplied();
     return true;
   }
 
-  revertChanges(applications);
+  revertChanges(phase1Applications);
   tracker.changesAborted();
   return false;
 }
