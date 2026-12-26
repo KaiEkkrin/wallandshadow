@@ -485,7 +485,7 @@ export class Sandbox3DEngine {
     );
     this._occupancyGrid = grid;
 
-    // 1024×512 (4×2 tiles of 256×256) cached analytical Grid-DDA octahedral hit-distance atlas
+    // 2048×1024 (4×2 tiles of 512×512) cached analytical Grid-DDA octahedral hit-distance atlas
     const octRt = new THREE.RenderTarget(OCT_ATLAS_WIDTH, OCT_ATLAS_HEIGHT, {
       minFilter: THREE.NearestFilter,
       magFilter: THREE.NearestFilter,

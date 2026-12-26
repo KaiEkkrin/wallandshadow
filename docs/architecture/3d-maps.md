@@ -25,7 +25,7 @@ This ADR locks in the core rendering, LoS, projection, shading, and token-asset 
 | Area | Decision | Key Reason |
 | --- | --- | --- |
 | **Rendering Stack** | Three.js `0.188+` **`WebGPURenderer`** (`three/webgpu`) + **TSL** (`three/tsl`), imperative engine behind React wrapper | Native WebGPU + automatic WebGL2 fallback from a single TSL shader graph; zero R3F overhead; shared TypeScript data model with Hono server |
-| **Semantic LoS & Soft Shadows** | **Cached Per-Observer Analytical Grid-DDA Octahedral Hit-Distance Atlas** (`512×512` × 8 observers in one `2048×1024` 16-bit RGBA8 atlas, baked only on observer move / wall edit) + **IGN-rotated 13-tap Vogel-disk PCSS** + back-face early-out, paired with **Hybrid** LoS-masked cubemap lighting | **7×–10.7× faster than 9× multi-sample DDA** (`2.45 ms` vs `17.39 ms` on Stress Square 8-viewer; `1.89 ms` on Stress Hex — faster than 1× Hard DDA!), band-free distance-widening soft penumbra, **100% CPU-vs-GPU semantic parity**, zero shadow-bias leaks, zero out-of-LoS light leaks while preserving doorway light bleed |
+| **Semantic LoS & Soft Shadows** | **Cached Per-Observer Analytical Grid-DDA Octahedral Hit-Distance Atlas** (`512×512` × 8 observers in one `2048×1024` 16-bit RGBA8 atlas, baked only on observer move / wall edit) + **IGN-rotated 13-tap Vogel-disk PCSS** + back-face early-out, with user-selectable **Grid-DDA** or **Hybrid** (LoS-masked cubemap lighting) backend | **7×–12× faster than 9× multi-sample DDA** (`2.30 ms` vs `17.39 ms` on Stress Square 8-viewer; `1.69 ms` on Stress Hex — faster than 1× Hard DDA!), band-free distance-widening soft penumbra, identical semantic LoS across both backends (**100% CPU-vs-GPU parity across all 40/40 scene×viewer configs**), zero shadow-bias leaks, zero out-of-LoS light leaks while preserving doorway light bleed |
 | **Face Occupancy Encoding** | 2 bits per canonical face (`0 = empty`, `1 = solid`, `2 = reserved translucent`) packed into `sizeX × (sizeY * sizeZ)` RGBA8 texture + infinite `Y=0` `defaultFloor` rule with explicit holes | Works identically on WebGPU WGSL and WebGL2 GLSL via `.level(0)` sampling; preserves forward compatibility for future windowed/translucent walls without committing to them in Phase 1 |
 | **Projection Defaults** | **Diablo Persp (`32°` FOV, `50°` pitch)** and **Top-Down** locked as the two production camera modes (`Diablo Ortho` and `Free` retained in sandbox for reference) | Clear multi-level depth separation (pits, balconies, towers) without wide-angle distortion; strict top-down for tactical overview |
 | **Foreground Occlusion Aid** | **4×4 Ordered Bayer Screen-Door Stippling** in TSL: **Corridor (+50% fixed)** locked as default, with **Y-Slice** retained as a selectable helper | Zero alpha-sorting artifacts, strictly visual (never alters DDA occupancy or leaks out-of-LoS geometry) |
@@ -85,7 +85,11 @@ Both `square3d` (3-slab Amanatides-Woo DDA) and `hex3d` (exact 4-slab Hex-Prism 
 DDA_ORIGIN_BIAS = (0.0017, 0.0011, 0.0023)
 ```
 
-**Why this matters:** During the spike, our live GPU readback parity test caught a 2-cell discrepancy on `hex-citadel`: rays traveling at exact multiples of 30° between hex centers ride *coplanar* with a shared hex wall (`f2`), causing `float64` (CPU) and `float32` (GPU) to tie-break opposite sides of the wall. Applying the shared asymmetric bias separates all slab intersections by `~10⁻³` (10,000× larger than `float32` ULP) while shifting rays by less than 0.2% of a cell, achieving **100.0% CPU-vs-GPU parity (`0` mismatches across all 5 scenes and both WebGPU & WebGL2 backends)**.
+**Why this matters:** During the spike, our live GPU readback parity test caught two subtle edge cases:
+1. On `hex-citadel`, rays traveling at exact multiples of 30° between hex centers ride *coplanar* with a shared hex wall (`f2`), causing `float64` (CPU) and `float32` (GPU) to tie-break opposite sides of the wall. Applying the shared asymmetric bias separates all slab intersections by `~10⁻³` (10,000× larger than `float32` ULP) while shifting rays by less than 0.2% of a cell.
+2. In cached `512×512` octahedral lookup mode on `stress-square` (viewers 3–6) and `stress-hex` (viewer 4), 3 doorway-grazing rays cleared a wall jamb by `~0.001` world units (`~0.00014 rad`), smaller than half an octahedral texel (`~0.0017 rad`). Checking the `2×2` octahedral texel quad (`minHitDist` / `maxHitDist`) resolves 99.5%+ of semantic queries purely from the cached atlas and invokes the analytical `traceDdaVisible` tie-breaker only when the 4 surrounding texels straddle a silhouette edge (`minHitDist < dist <= maxHitDist`) or exceed `OCT_MAX_DIST`.
+
+Together, these achieve **100.0% CPU-vs-GPU parity (`1,056 / 1,056` cell checks, `0` mismatches across all 40 scene × 1–8 viewer configurations on both WebGPU and WebGL2 backends)**, backed by 20 unit tests in `was-web/unit/three3dDda.test.ts` (including pure TS reference octahedral math in `was-web/src/models/three3d/octahedral3d.ts`).
 
 ### Measured Benchmarks — AMD Radeon RX 9070 (RDNA 4 / RADV Vulkan, 1280×800)
 
@@ -99,28 +103,28 @@ Measured via `/dev/3d-sandbox` automated benchmark suite inside the AMD GPU dev 
 
 | Scenario | 1× Hard DDA | 9× Multi-Sample DDA | **Cached Octahedral PCSS (512×512)** | Speedup vs 9× Multi | CPU/GPU Parity |
 | --- | ---: | ---: | ---: | ---: | --- |
-| Square Keep — LoS Only (4 viewers) | 0.64 ms | 3.16 ms | **1.06 ms** | **3.0×** | 16/16 (100%) |
-| Hex Citadel — LoS Only (4 viewers) | 0.56 ms | 3.49 ms | **0.73 ms** | **4.8×** | 14/14 (100%) |
-| Occlusion Gauntlet — LoS Parity | 0.47 ms | 2.46 ms | **1.08 ms** | **2.3×** | 41/41 (100%) |
-| Stress Square 48×48×5 — Grid-DDA (8 viewers) | 2.08 ms | 17.39 ms | **2.45 ms** | **7.1×** | 49/49 (100%) |
-| Stress Square 48×48×5 — Hybrid (8 viewers + 16 lights) | — | 43.04 ms | **6.05 ms** | **7.1×** | 49/49 (100%) |
-| Stress Hex R=16 — 4-Slab Hex DDA (8 viewers) | 2.41 ms | 20.17 ms | **1.89 ms** | **10.7×** | 12/12 (100%) |
+| Square Keep — LoS Only (4 viewers) | 0.64 ms | 3.16 ms | **0.84 ms** | **3.8×** | 16/16 (100%) |
+| Hex Citadel — LoS Only (4 viewers) | 0.56 ms | 3.49 ms | **0.74 ms** | **4.7×** | 14/14 (100%) |
+| Occlusion Gauntlet — LoS Parity | 0.47 ms | 2.46 ms | **0.77 ms** | **3.2×** | 41/41 (100%) |
+| Stress Square 48×48×5 — Grid-DDA (8 viewers) | 2.08 ms | 17.39 ms | **2.30 ms** | **7.6×** | 49/49 (100%) |
+| Stress Square 48×48×5 — Hybrid (8 viewers + 16 lights) | — | 43.04 ms | **6.13 ms** | **7.0×** | 49/49 (100%) |
+| Stress Hex R=16 — 4-Slab Hex DDA (8 viewers) | 2.41 ms | 20.17 ms | **1.69 ms** | **11.9×** | 12/12 (100%) |
 
 ##### Full 11-Case Benchmark Suite (Cached Octahedral PCSS, WebGPU)
 
 | Scenario | Grid | Mode | LoS Method | Uncapped GPU (ms) | Draw Calls | CPU/GPU Parity |
 | --- | --- | --- | --- | ---: | ---: | --- |
-| Square Keep — See-Everything (Diorama) | `square3d` | `see-everything` | `grid-dda` | **0.32** | 19 | 16/16 (100%) |
-| Square Keep — LoS Only (4 viewers) | `square3d` | `los-only` | `grid-dda` | **1.06** | 20 | 16/16 (100%) |
-| Square Keep — LoS Only (4 viewers) | `square3d` | `los-only` | `cubemap-shadows` | **0.85** | 22 | 16/16 (100%) |
-| Square Keep — LoS + 4 Colored Lights | `square3d` | `los-and-lights` | `grid-dda` | **2.02** | 23 | 16/16 (100%) |
-| Hex Citadel — LoS Only (4 viewers) | `hex3d` | `los-only` | `grid-dda` | **0.73** | 21 | 14/14 (100%) |
-| Occlusion Gauntlet — Edge-Case Torture | `square3d` | `los-only` | `grid-dda` | **1.08** | 15 | 41/41 (100%) |
-| Stress Square 48×48×5 (8 viewers) | `square3d` | `los-only` | `grid-dda` | **2.45** | 21 | 49/49 (100%) |
-| Stress Square 48×48×5 (16 lights) | `square3d` | `los-and-lights` | `cubemap-shadows` | **2.16** | 22 | 49/49 (100%) |
-| Stress Square 48×48×5 (8 viewers + 16 lights) | `square3d` | `los-and-lights` | `grid-dda` | **4.01** | 22 | 49/49 (100%) |
-| Stress Square 48×48×5 (8 viewers + 16 lights) | `square3d` | `los-and-lights` | `hybrid` | **6.05** | 22 | 49/49 (100%) |
-| Stress Hex R=16 (8 viewers) | `hex3d` | `los-only` | `grid-dda` | **1.89** | 28 | 12/12 (100%) |
+| Square Keep — See-Everything (Diorama) | `square3d` | `see-everything` | `grid-dda` | **0.38** | 19 | 16/16 (100%) |
+| Square Keep — LoS Only (4 viewers) | `square3d` | `los-only` | `grid-dda` | **0.84** | 20 | 16/16 (100%) |
+| Square Keep — LoS Only (4 viewers) | `square3d` | `los-only` | `cubemap-shadows` | **0.87** | 22 | 16/16 (100%) |
+| Square Keep — LoS + 4 Colored Lights | `square3d` | `los-and-lights` | `grid-dda` | **3.03** | 23 | 16/16 (100%) |
+| Hex Citadel — LoS Only (4 viewers) | `hex3d` | `los-only` | `grid-dda` | **0.74** | 21 | 14/14 (100%) |
+| Occlusion Gauntlet — Edge-Case Torture | `square3d` | `los-only` | `grid-dda` | **0.77** | 15 | 41/41 (100%) |
+| Stress Square 48×48×5 (8 viewers) | `square3d` | `los-only` | `grid-dda` | **2.30** | 21 | 49/49 (100%) |
+| Stress Square 48×48×5 (16 lights) | `square3d` | `los-and-lights` | `cubemap-shadows` | **2.21** | 22 | 49/49 (100%) |
+| Stress Square 48×48×5 (8 viewers + 16 lights) | `square3d` | `los-and-lights` | `grid-dda` | **4.11** | 22 | 49/49 (100%) |
+| Stress Square 48×48×5 (8 viewers + 16 lights) | `square3d` | `los-and-lights` | `hybrid` | **6.13** | 22 | 49/49 (100%) |
+| Stress Hex R=16 (8 viewers) | `hex3d` | `los-only` | `grid-dda` | **1.69** | 28 | 12/12 (100%) |
 
 > **Cached Octahedral Atlas + Hybrid LoS Architecture:**
 > - **Baking:** All 8 observers pack into a single `2048×1024` (4×2 tiles of `512×512`) `RGBA8` `RenderTarget` storing 16-bit analytical Grid-DDA wall-hit distances (`±0.001` world-unit precision across `0..64` units; works on 100% of WebGPU and WebGL2 GPUs without float-RT extensions). The atlas bakes ONCE when an observer moves or a wall changes and costs `0.00 ms` on every camera orbit/pan/zoom frame.
@@ -209,7 +213,7 @@ Based on shader throughput ratios (RX 9070 vs. RX 570 ~4–5×, vs. Vega 8 APU ~
 
 ## 8. Running Cross-Hardware Benchmarks (RX 570 / Vega APU / Windows / Linux)
 
-To test the exact same 10-case benchmark suite and visual presets on another machine (e.g., an RX 570 PC) without running PostgreSQL or the Hono API server:
+To test the exact same 11-case benchmark suite and visual presets on another machine (e.g., an RX 570 PC) without running PostgreSQL or the Hono API server:
 
 ```bash
 cd was-web
@@ -225,7 +229,7 @@ npm run preview -- --host
 ```
 
 Inside `/dev/3d-sandbox`:
-1. Click **Run Full Benchmark Matrix (10 Cases)** to capture real GPU burst timings, VSync FPS, draw calls, and CPU/GPU DDA parity.
+1. Click **Run Full Benchmark Matrix (11 Cases)** to capture real GPU burst timings, VSync FPS, draw calls, and CPU/GPU DDA parity.
 2. Click **Copy Markdown** or **Download JSON** to record results for comparison against the RX 9070 baseline above.
 3. Toggle **WebGPU** vs. **WebGL2 Fallback** to verify compatibility on older drivers.
 4. All settings persist in URL query parameters (`?scene=...&style=...&lighting=...&losMethod=...&camera=...&stipple=...&backend=...&hud=0`) for repeatable screenshots.

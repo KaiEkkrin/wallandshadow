@@ -58,18 +58,28 @@ import {
   MAX_SOFT_SAMPLES,
   SOFT_LOS_OFFSETS,
 } from './gridDda3d';
+import {
+  OCT_ATLAS_COLS,
+  OCT_ATLAS_HEIGHT,
+  OCT_ATLAS_ROWS,
+  OCT_ATLAS_WIDTH,
+  OCT_MAX_DIST,
+  OCT_TILE_SIZE,
+} from './octahedral3d';
 import { OccupancyGrid3D } from './occupancyGrid3d';
 import { LightingMode, LosMethod, SoftLosMode, StippleMode, StylizedMode } from './types';
 
+export {
+  OCT_ATLAS_COLS,
+  OCT_ATLAS_HEIGHT,
+  OCT_ATLAS_ROWS,
+  OCT_ATLAS_WIDTH,
+  OCT_MAX_DIST,
+  OCT_TILE_SIZE,
+};
+
 export const MAX_VIEWERS = 8;
 export const MAX_LIGHTS = 16;
-
-export const OCT_ATLAS_COLS = 4;
-export const OCT_ATLAS_ROWS = 2;
-export const OCT_TILE_SIZE = 512;
-export const OCT_ATLAS_WIDTH = OCT_ATLAS_COLS * OCT_TILE_SIZE;
-export const OCT_ATLAS_HEIGHT = OCT_ATLAS_ROWS * OCT_TILE_SIZE;
-export const OCT_MAX_DIST = 64.0;
 
 // 13-tap 2D Vogel disk offsets (unit radius <= 1.0) for silky, band-free PCSS octahedral filtering
 const VOGEL_DISK_13: readonly (readonly [number, number])[] = Array.from({ length: 13 }, (_, idx) => {
@@ -519,7 +529,7 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
       pz.assign(float(1.0).sub(abs(oldX)).mul(signNotZero1(oldZ)));
     });
 
-    // Map octUV [-1, 1] -> localUV clamped strictly inside tile texel centers [0.5/256, 255.5/256]
+    // Map octUV [-1, 1] -> localUV clamped strictly inside tile texel centers [0.5/N, (N-0.5)/N]
     const halfTexel = float(0.5 / OCT_TILE_SIZE);
     const localU = clamp(px.mul(0.5).add(0.5), halfTexel, float(1.0).sub(halfTexel));
     const localV = clamp(pz.mul(0.5).add(0.5), halfTexel, float(1.0).sub(halfTexel));
@@ -531,6 +541,58 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
 
     const texel = texture(uOctAtlasTex, vec2(atlasU, atlasV)).level(mipZero);
     return texel.x.add(texel.y.div(255.0)).mul(float(OCT_MAX_DIST));
+  });
+
+  // Samples the 4 texel centers straddling `dirIn` inside observer `viewerIdxF`'s octahedral tile,
+  // returning vec2(minHitDist, maxHitDist).
+  // - minHitDist >= threshold -> all 4 surrounding texels pass (unambiguously unobstructed)
+  // - maxHitDist <  threshold -> all 4 surrounding texels hit an occluder (unambiguously blocked)
+  // - minHitDist < threshold <= maxHitDist -> `dirIn` lies within ±0.5 octahedral texel (~0.1°)
+  //   of a sharp silhouette edge / doorway jamb.
+  const sampleOctAtlasQuadMinMax = Fn(([viewerIdxF, dirIn]: [FloatNode, Vec3Node]) => {
+    const d = dirIn.toVar();
+    const l1 = abs(d.x).add(abs(d.y)).add(abs(d.z));
+    const px = d.x.div(max(l1, float(1e-6))).toVar();
+    const pz = d.z.div(max(l1, float(1e-6))).toVar();
+
+    If(d.y.lessThan(0.0), () => {
+      const oldX = px.toVar();
+      const oldZ = pz.toVar();
+      px.assign(float(1.0).sub(abs(oldZ)).mul(signNotZero1(oldX)));
+      pz.assign(float(1.0).sub(abs(oldX)).mul(signNotZero1(oldZ)));
+    });
+
+    const tileF = float(OCT_TILE_SIZE);
+    const maxIdx = float(OCT_TILE_SIZE - 1);
+    const tx = px.mul(0.5).add(0.5).mul(tileF).sub(0.5);
+    const ty = pz.mul(0.5).add(0.5).mul(tileF).sub(0.5);
+
+    const ix0 = clamp(floor(tx), 0.0, maxIdx);
+    const iy0 = clamp(floor(ty), 0.0, maxIdx);
+    const ix1 = min(ix0.add(1.0), maxIdx);
+    const iy1 = min(iy0.add(1.0), maxIdx);
+
+    const col = mod(viewerIdxF, float(OCT_ATLAS_COLS));
+    const row = floor(viewerIdxF.div(float(OCT_ATLAS_COLS)));
+
+    const u0 = col.add(ix0.add(0.5).div(tileF)).div(float(OCT_ATLAS_COLS));
+    const u1 = col.add(ix1.add(0.5).div(tileF)).div(float(OCT_ATLAS_COLS));
+    const v0 = row.add(iy0.add(0.5).div(tileF)).div(float(OCT_ATLAS_ROWS));
+    const v1 = row.add(iy1.add(0.5).div(tileF)).div(float(OCT_ATLAS_ROWS));
+
+    const t00 = texture(uOctAtlasTex, vec2(u0, v0)).level(mipZero);
+    const t10 = texture(uOctAtlasTex, vec2(u1, v0)).level(mipZero);
+    const t01 = texture(uOctAtlasTex, vec2(u0, v1)).level(mipZero);
+    const t11 = texture(uOctAtlasTex, vec2(u1, v1)).level(mipZero);
+
+    const d00 = t00.x.add(t00.y.div(255.0)).mul(float(OCT_MAX_DIST));
+    const d10 = t10.x.add(t10.y.div(255.0)).mul(float(OCT_MAX_DIST));
+    const d01 = t01.x.add(t01.y.div(255.0)).mul(float(OCT_MAX_DIST));
+    const d11 = t11.x.add(t11.y.div(255.0)).mul(float(OCT_MAX_DIST));
+
+    const minD = min(min(d00, d10), min(d01, d11));
+    const maxD = max(max(d00, d10), max(d01, d11));
+    return vec2(minD, maxD);
   });
 
   // Fast PCSS-filtered soft LoS lookup from cached 512×512 octahedral hit-distance atlas for 1 observer.
@@ -733,7 +795,7 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
     return hits.mul(invLightSamples);
   });
 
-  // Offscreen Baker Material: populates all active observer tiles in the 1024×512 (4×2)
+  // Offscreen Baker Material: populates all active observer tiles in the 2048×1024 (4×2)
   // octahedral atlas using exact analytical 3D Grid-DDA hit distances (16-bit RGBA8 encoded).
   // Note: Three.js r188 RenderTarget textures invert V relative to PlaneGeometry's `uv().y`
   // consistently on both WebGPU and WebGL2, so `bakerV = 1.0 - uv().y` aligns 1:1 with sampling.
@@ -853,6 +915,7 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
   // Builds the shared stylized + LoS + placed-lights color node for walls, floors, joints, and tokens.
   const buildShadedSurfaceColor = (
     baseColorNode: Vec3Node,
+    sharedLosVisNode: FloatNode,
     isFloor: boolean,
     isToken: boolean,
     isTranslucentWall = false,
@@ -963,7 +1026,7 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
 
       If(useDda, () => {
         const samplePos = positionWorld.add(n.mul(0.03));
-        const losVis = computeMultiViewerSoftLos(samplePos, n, float(1.0));
+        const losVis = sharedLosVisNode;
 
         // Mode 1: Line-of-Sight Only (soft penumbra transitioning cleanly to pitch-black semantic umbra)
         If(uLightingMode.lessThan(1.5), () => {
@@ -1032,26 +1095,38 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
       opacity: isTranslucentWall ? 0.58 : 1.0,
     });
 
-    const shaded = buildShadedSurfaceColor(baseColorNode, isFloor, isToken, isTranslucentWall, isJoint);
     const isCubemapOnly = uLightingMode.greaterThan(0.5).and(abs(uLosMethod.sub(1.0)).lessThan(0.25));
     const isHybrid = uLightingMode.greaterThan(0.5).and(uLosMethod.greaterThan(1.5));
+    const useDda = uLightingMode.greaterThan(0.5).and(abs(uLosMethod.sub(1.0)).greaterThan(0.25));
+
+    // Evaluate multi-viewer soft LoS ONCE per fragment and reuse it across BOTH emissive shading
+    // (`buildShadedSurfaceColor`) AND Hybrid PBR masking (`colorNode`, `specularIntensityNode`,
+    // `metalnessNode`), avoiding duplicate octahedral PCSS lookups in Hybrid mode.
+    const sharedLosVis = Fn(() => {
+      const vis = float(1.0).toVar();
+      If(useDda, () => {
+        const n = normalize(normalWorld);
+        const samplePos = positionWorld.add(n.mul(0.03));
+        vis.assign(computeMultiViewerSoftLos(samplePos, n, float(1.0)));
+      });
+      return vis;
+    })();
+
+    const shaded = buildShadedSurfaceColor(
+      baseColorNode,
+      sharedLosVis,
+      isFloor,
+      isToken,
+      isTranslucentWall,
+      isJoint
+    );
 
     // Shared PBR visibility mask for Hybrid mode:
     // Strictly 0.0 in out-of-LoS semantic umbra (zeroes BOTH diffuse `colorNode` AND dielectric
     // specular `specularIntensityNode` so unseen lights behind walls produce 0.0 radiance!),
     // while in-LoS texels (`losVis > 0`) receive full cubemap lighting including light bleed
     // spilling through doorways/around corners from unseen lights!
-    const pbrMask = Fn(() => {
-      const mask = float(0.0).toVar();
-      If(isCubemapOnly, () => {
-        mask.assign(1.0);
-      }).ElseIf(isHybrid, () => {
-        const n = normalize(normalWorld);
-        const samplePos = positionWorld.add(n.mul(0.03));
-        mask.assign(computeMultiViewerSoftLos(samplePos, n, float(1.0)));
-      });
-      return mask;
-    })();
+    const pbrMask = select(isCubemapOnly, float(1.0), select(isHybrid, sharedLosVis, float(0.0)));
 
     mat.colorNode = Fn(() => {
       applyForegroundStipple(float(isFloor ? 1.0 : 0.0));
@@ -1088,8 +1163,11 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
   })();
 
   // Exact semantic cell visibility check used by parity overlay & offscreen readback:
-  // In octahedral-pcss mode checks exact center-ray octahedral distance (comparing cached atlas vs CPU 1x DDA);
-  // in direct multi-sample modes checks exact multi-sample DDA union vs CPU.
+  // - In `octahedral-pcss` mode: checks the 2×2 octahedral texel quad around `dir` first.
+  //   99%+ of queries resolve directly from the cached atlas (all 4 corners agree); only
+  //   sub-texel grazing rays straddling a sharp wall corner within ±0.5 texel (~0.1°) or
+  //   beyond `OCT_MAX_DIST` invoke the analytical `traceDdaVisible` tie-breaker!
+  // - In direct multi-sample modes: checks exact multi-sample DDA union vs CPU.
   const computeSemanticParityGpuVis = Fn(([targetPos]: [Vec3Node]) => {
     const targetVar = targetPos.toVar();
     const result = float(0.0).toVar();
@@ -1100,19 +1178,39 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
         If(i.greaterThanEqual(vCount), () => {
           Break();
         });
-        const eyeVar = uViewerPos.element(i).add(vec3(DDA_ORIGIN_BIAS_X, DDA_ORIGIN_BIAS_Y, DDA_ORIGIN_BIAS_Z)).toVar();
+        const rawEye = uViewerPos.element(i).toVar();
+        const eyeVar = rawEye
+          .add(vec3(DDA_ORIGIN_BIAS_X, DDA_ORIGIN_BIAS_Y, DDA_ORIGIN_BIAS_Z))
+          .toVar();
         const delta = targetVar.sub(eyeVar).toVar();
         const dist = length(delta).toVar();
         If(dist.lessThanEqual(0.05), () => {
           result.assign(1.0);
           Break();
-        }).Else(() => {
-          const hitDist = sampleOctAtlasDist(float(i), delta.div(dist));
-          If(hitDist.greaterThanEqual(dist.sub(0.035)), () => {
-            result.assign(1.0);
-            Break();
+        })
+          .ElseIf(dist.greaterThanEqual(float(OCT_MAX_DIST - 0.1)), () => {
+            const exactVis = traceDdaVisible(rawEye, targetVar);
+            If(exactVis.greaterThan(0.5), () => {
+              result.assign(1.0);
+              Break();
+            });
+          })
+          .Else(() => {
+            const threshold = dist.sub(0.025).toVar();
+            const quadRange = sampleOctAtlasQuadMinMax(float(i), delta.div(dist));
+            If(quadRange.x.greaterThanEqual(threshold), () => {
+              // All 4 surrounding octahedral texels clear the target -> definitely visible
+              result.assign(1.0);
+              Break();
+            }).ElseIf(quadRange.y.greaterThanEqual(threshold), () => {
+              // Ray grazes a sharp silhouette within ±0.5 texel -> exact analytical tie-breaker
+              const exactVis = traceDdaVisible(rawEye, targetVar);
+              If(exactVis.greaterThan(0.5), () => {
+                result.assign(1.0);
+                Break();
+              });
+            });
           });
-        });
       });
     }).Else(() => {
       const softVis = computeMultiViewerSoftLos(targetVar, vec3(0.0, 1.0, 0.0), float(0.0));
