@@ -199,6 +199,10 @@ export class Sandbox3DEngine {
   private _ready = false;
   private _rendererGen = 0;
   private _pendingParityPromise: Promise<ParityReport> | null = null;
+  private _parityGen = 0;
+  private _pendingParityGen = -1;
+  private _lastParityGen = -1;
+  private _lastParityReport: ParityReport | null = null;
   private _lastFrameTs = 0;
   private _lastStatsEmitTs = 0;
   private _frameTimes: number[] = [];
@@ -552,6 +556,8 @@ export class Sandbox3DEngine {
   }
 
   private _rebuildScene(resetCameraTarget: boolean): void {
+    this._parityGen++;
+    this._lastParityReport = null;
     this._disposeSceneResources();
     this._sceneDef = buildSandboxScene(this._config.scene);
 
@@ -1152,6 +1158,15 @@ export class Sandbox3DEngine {
       next.softLosMode !== prev.softLosMode ||
       next.showParityOverlay !== prev.showParityOverlay
     ) {
+      if (
+        sceneChanged ||
+        backendChanged ||
+        next.viewerCount !== prev.viewerCount ||
+        next.softLosMode !== prev.softLosMode
+      ) {
+        this._parityGen++;
+        this._lastParityReport = null;
+      }
       void this.verifyParityAsync();
     }
   }
@@ -1187,16 +1202,43 @@ export class Sandbox3DEngine {
   /**
    * Executes a real GPU offscreen readback pass (`probeCount × 1` RenderTarget) using the
    * exact GPU TSL `traceDdaVisible` shader and compares every probe cell against CPU
-   * `isCellVisibleToAnyViewer`.
+   * `isCellVisibleToAnyViewer`. Serializes and deduplicates concurrent calls for the same
+   * scene/viewer/soft-mode state so WebGPU readbacks never overlap.
    */
   async verifyParityAsync(): Promise<ParityReport> {
-    const task = this._runParityReadbackImpl();
+    if (this._lastParityReport && this._lastParityGen === this._parityGen) {
+      return this._lastParityReport;
+    }
+    if (this._pendingParityPromise && this._pendingParityGen === this._parityGen) {
+      return this._pendingParityPromise;
+    }
+    if (this._pendingParityPromise) {
+      try {
+        await this._pendingParityPromise;
+      } catch {
+        // Previous readback failed or was superseded; proceed with fresh readback
+      }
+      if (this._lastParityReport && this._lastParityGen === this._parityGen) {
+        return this._lastParityReport;
+      }
+    }
+
+    const myParityGen = this._parityGen;
+    const task = this._runParityReadbackImpl().then((report) => {
+      if (myParityGen === this._parityGen && report.checkedCells > 0) {
+        this._lastParityGen = myParityGen;
+        this._lastParityReport = report;
+      }
+      return report;
+    });
+    this._pendingParityGen = myParityGen;
     this._pendingParityPromise = task;
     try {
       return await task;
     } finally {
       if (this._pendingParityPromise === task) {
         this._pendingParityPromise = null;
+        this._pendingParityGen = -1;
       }
     }
   }

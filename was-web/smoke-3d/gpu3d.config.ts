@@ -65,7 +65,7 @@ export default defineConfig({
       use: {
         ...devices['Desktop Chrome'],
         channel: 'chromium',
-        viewport: { width: 640, height: 400 },
+        viewport: { width: 480, height: 300 },
         launchOptions: {
           args: gpuLaunchArgs,
         },
