@@ -55,6 +55,7 @@ export interface NonOverlappingMapGeometry {
 }
 
 export const HALF_THICKNESS = WALL_THICKNESS * 0.5;
+export const QUARTER_THICKNESS = WALL_THICKNESS * 0.25;
 export const INNER_SPAN = CELL_HEIGHT - WALL_THICKNESS;
 export const HEX_PANEL_WIDTH = INNER_SPAN * HEX_RADIUS;
 export const HEX_FLOOR_RADIUS = INNER_SPAN * HEX_RADIUS;
@@ -65,18 +66,138 @@ function faceKey(x: number, y: number, z: number, ch: CanonicalFaceChannel): str
   return `${x},${y},${z}:${ch}`;
 }
 
+interface HalfSlabSpec {
+  readonly bucket: 'wall' | 'floor';
+  readonly colourIndex: number;
+}
+
+function resolveHalfSlab(wallCol: number, floorCol: number): HalfSlabSpec | null {
+  if (wallCol >= 0) return { bucket: 'wall', colourIndex: wallCol };
+  if (floorCol >= 0) return { bucket: 'floor', colourIndex: floorCol };
+  return null;
+}
+
+/**
+ * Emits a horizontal box joint split at `Y = vy` into strictly disjoint upper (`[vy, vy+h]`)
+ * and lower (`[vy-h, vy]`) half-slabs so walls below a floor NEVER bleed onto the floor's
+ * upper surface and walls above a floor NEVER bleed onto the ceiling underside below.
+ * Merges into a single `t`-thick box when both halves have the identical bucket & colour.
+ */
+function emitSplitBoxJoint(
+  cx: number,
+  vy: number,
+  cz: number,
+  sx: number,
+  sz: number,
+  yawRad: number,
+  upperWallCol: number,
+  lowerWallCol: number,
+  floorCol: number,
+  wallBoxJoints: BoxInstanceTransform[],
+  floorBoxJoints: BoxInstanceTransform[]
+): void {
+  const upper = resolveHalfSlab(upperWallCol, floorCol);
+  const lower = resolveHalfSlab(lowerWallCol, floorCol);
+
+  if (
+    upper !== null &&
+    lower !== null &&
+    upper.bucket === lower.bucket &&
+    upper.colourIndex === lower.colourIndex
+  ) {
+    const target = upper.bucket === 'wall' ? wallBoxJoints : floorBoxJoints;
+    target.push({
+      center: { x: cx, y: vy, z: cz },
+      scale: [sx, WALL_THICKNESS, sz],
+      yawRad,
+      colourIndex: upper.colourIndex,
+    });
+    return;
+  }
+
+  if (upper !== null) {
+    const target = upper.bucket === 'wall' ? wallBoxJoints : floorBoxJoints;
+    target.push({
+      center: { x: cx, y: vy + QUARTER_THICKNESS, z: cz },
+      scale: [sx, HALF_THICKNESS, sz],
+      yawRad,
+      colourIndex: upper.colourIndex,
+    });
+  }
+
+  if (lower !== null) {
+    const target = lower.bucket === 'wall' ? wallBoxJoints : floorBoxJoints;
+    target.push({
+      center: { x: cx, y: vy - QUARTER_THICKNESS, z: cz },
+      scale: [sx, HALF_THICKNESS, sz],
+      yawRad,
+      colourIndex: lower.colourIndex,
+    });
+  }
+}
+
+/**
+ * Same `Y = vy` half-slab split for `hex3d` equilateral-triangle 3D corner prisms.
+ */
+function emitSplitHexTriJoint(
+  cx: number,
+  vy: number,
+  cz: number,
+  yawRad: number,
+  upperWallCol: number,
+  lowerWallCol: number,
+  floorCol: number,
+  wallTriJoints: HexTriInstanceTransform[],
+  floorTriJoints: HexTriInstanceTransform[]
+): void {
+  const upper = resolveHalfSlab(upperWallCol, floorCol);
+  const lower = resolveHalfSlab(lowerWallCol, floorCol);
+
+  if (
+    upper !== null &&
+    lower !== null &&
+    upper.bucket === lower.bucket &&
+    upper.colourIndex === lower.colourIndex
+  ) {
+    const target = upper.bucket === 'wall' ? wallTriJoints : floorTriJoints;
+    target.push({
+      center: { x: cx, y: vy, z: cz },
+      height: WALL_THICKNESS,
+      yawRad,
+      colourIndex: upper.colourIndex,
+    });
+    return;
+  }
+
+  if (upper !== null) {
+    const target = upper.bucket === 'wall' ? wallTriJoints : floorTriJoints;
+    target.push({
+      center: { x: cx, y: vy + QUARTER_THICKNESS, z: cz },
+      height: HALF_THICKNESS,
+      yawRad,
+      colourIndex: upper.colourIndex,
+    });
+  }
+
+  if (lower !== null) {
+    const target = lower.bucket === 'wall' ? wallTriJoints : floorTriJoints;
+    target.push({
+      center: { x: cx, y: vy - QUARTER_THICKNESS, z: cz },
+      height: HALF_THICKNESS,
+      yawRad,
+      colourIndex: lower.colourIndex,
+    });
+  }
+}
+
 /**
  * Builds a mathematically disjoint (zero-overlap, zero-gap) panel + edge + corner
  * instance decomposition of a 3D map for either `square3d` or `hex3d`.
  *
- * - **`square3d`**: Cartesian partition of ℝ³ into `J_k = [k-h, k+h]` and `I_k = (k+h, k+1-h)`.
- *   Covers all 15 non-empty edge subsets per grid edge and all 4,095 non-empty 3D corner
- *   subsets per grid vertex with zero overlapping volume and zero corner pinholes.
- * - **`hex3d`**: Inset pointy-top hex panels (`R' = (1-t)/√3`), inset vertical wall panels
- *   (`W = (1-t)/√3`), horizontal edge beams (`W × t × t`), and exact equilateral-triangle
- *   vertex prisms (`r = t/√3`) across both vertex sublattices (`V_A` yaw=0, `V_B` yaw=π).
- *   Covers all 7 vertical-vertex wall subsets, all 15 horizontal-edge subsets, and all
- *   511 3D hex-corner subsets with zero overlap and zero gaps.
+ * Horizontal edges and 3D corners at `Y = vy` are split into upper (`[vy, vy+h]`)
+ * and lower (`[vy-h, vy]`) half-slabs so vertical walls on a lower level never leak
+ * their colour onto the top surface of a floor above (and walls above never leak onto
+ * the ceiling underside below).
  */
 export function buildNonOverlappingGeometry(
   grid: OccupancyGrid3D,
@@ -88,7 +209,6 @@ export function buildNonOverlappingGeometry(
     faceColourLookup.set(faceKey(f.coord.x, f.coord.y, f.coord.z, f.channel), f.colourIndex ?? 0);
   }
 
-  // Helper to decide whether a cell's floor is rendered (matches hex silhouette bounds & square bounds)
   const renderedFloorSet = new Set<string>();
   const floorPanels: FloorPanelInstance[] = [];
   const maxHexR = Math.max(Math.abs(boundsMax.x) - 1, 5);
@@ -165,7 +285,7 @@ export function buildNonOverlappingGeometry(
     }
   }
 
-  // 3. Emit strictly disjoint edge strips & 3D corner joints
+  // 3. Emit strictly disjoint edge strips & 3D corner joints (with Y-level isolation)
   if (grid.gridType === 'square3d') {
     buildSquareJoints(
       grid,
@@ -219,7 +339,6 @@ function buildSquareJoints(
   const zEnd = grid.minZ + grid.sizeZ;
 
   // 3a. Vertical Y-edges at (vx, ey, vz), spanning Y in [ey + h, ey + 1 - h]
-  // Incident faces: 4 vertical walls (2 X-walls + 2 Z-walls) -> all 15 non-empty subsets
   for (let ey = yStart; ey < yEnd; ey++) {
     for (let vz = zStart; vz <= zEnd; vz++) {
       for (let vx = xStart; vx <= xEnd; vx++) {
@@ -241,103 +360,89 @@ function buildSquareJoints(
     }
   }
 
-  // 3b. Horizontal X-edges at (ex, vy, vz), spanning X in [ex + h, ex + 1 - h]
-  // Incident faces: 2 Z-walls (above/below vy) + 2 floors (front/back of vz) -> all 15 non-empty subsets
+  // 3b. Horizontal X-edges at (ex, vy, vz), split at Y = vy into upper [vy, vy+h] & lower [vy-h, vy]
   for (let vy = yStart; vy <= yEnd; vy++) {
     for (let vz = zStart; vz <= zEnd; vz++) {
       for (let ex = xStart; ex < xEnd; ex++) {
-        let wallCol = -1;
-        if (hasSolidWall(ex, vy, vz, 'f1')) wallCol = getWallColour(ex, vy, vz, 'f1');
-        else if (hasSolidWall(ex, vy - 1, vz, 'f1')) wallCol = getWallColour(ex, vy - 1, vz, 'f1');
-
-        if (wallCol >= 0) {
-          wallBoxJoints.push({
-            center: { x: ex + 0.5, y: vy, z: vz },
-            scale: [INNER_SPAN, WALL_THICKNESS, WALL_THICKNESS],
-            yawRad: 0,
-            colourIndex: wallCol,
-          });
-          continue;
-        }
+        const upperWallCol = hasSolidWall(ex, vy, vz, 'f1') ? getWallColour(ex, vy, vz, 'f1') : -1;
+        const lowerWallCol = hasSolidWall(ex, vy - 1, vz, 'f1') ? getWallColour(ex, vy - 1, vz, 'f1') : -1;
 
         let floorCol = -1;
         if (isFloorRendered(ex, vy, vz)) floorCol = getFloorColour(ex, vy, vz);
         else if (isFloorRendered(ex, vy, vz - 1)) floorCol = getFloorColour(ex, vy, vz - 1);
 
-        if (floorCol >= 0) {
-          floorBoxJoints.push({
-            center: { x: ex + 0.5, y: vy, z: vz },
-            scale: [INNER_SPAN, WALL_THICKNESS, WALL_THICKNESS],
-            yawRad: 0,
-            colourIndex: floorCol,
-          });
+        if (upperWallCol >= 0 || lowerWallCol >= 0 || floorCol >= 0) {
+          emitSplitBoxJoint(
+            ex + 0.5,
+            vy,
+            vz,
+            INNER_SPAN,
+            WALL_THICKNESS,
+            0,
+            upperWallCol,
+            lowerWallCol,
+            floorCol,
+            wallBoxJoints,
+            floorBoxJoints
+          );
         }
       }
     }
   }
 
-  // 3c. Horizontal Z-edges at (vx, vy, ez), spanning Z in [ez + h, ez + 1 - h]
-  // Incident faces: 2 X-walls (above/below vy) + 2 floors (left/right of vx) -> all 15 non-empty subsets
+  // 3c. Horizontal Z-edges at (vx, vy, ez), split at Y = vy
   for (let vy = yStart; vy <= yEnd; vy++) {
     for (let ez = zStart; ez < zEnd; ez++) {
       for (let vx = xStart; vx <= xEnd; vx++) {
-        let wallCol = -1;
-        if (hasSolidWall(vx, vy, ez, 'f0')) wallCol = getWallColour(vx, vy, ez, 'f0');
-        else if (hasSolidWall(vx, vy - 1, ez, 'f0')) wallCol = getWallColour(vx, vy - 1, ez, 'f0');
-
-        if (wallCol >= 0) {
-          wallBoxJoints.push({
-            center: { x: vx, y: vy, z: ez + 0.5 },
-            scale: [WALL_THICKNESS, WALL_THICKNESS, INNER_SPAN],
-            yawRad: 0,
-            colourIndex: wallCol,
-          });
-          continue;
-        }
+        const upperWallCol = hasSolidWall(vx, vy, ez, 'f0') ? getWallColour(vx, vy, ez, 'f0') : -1;
+        const lowerWallCol = hasSolidWall(vx, vy - 1, ez, 'f0') ? getWallColour(vx, vy - 1, ez, 'f0') : -1;
 
         let floorCol = -1;
         if (isFloorRendered(vx, vy, ez)) floorCol = getFloorColour(vx, vy, ez);
         else if (isFloorRendered(vx - 1, vy, ez)) floorCol = getFloorColour(vx - 1, vy, ez);
 
-        if (floorCol >= 0) {
-          floorBoxJoints.push({
-            center: { x: vx, y: vy, z: ez + 0.5 },
-            scale: [WALL_THICKNESS, WALL_THICKNESS, INNER_SPAN],
-            yawRad: 0,
-            colourIndex: floorCol,
-          });
+        if (upperWallCol >= 0 || lowerWallCol >= 0 || floorCol >= 0) {
+          emitSplitBoxJoint(
+            vx,
+            vy,
+            ez + 0.5,
+            WALL_THICKNESS,
+            INNER_SPAN,
+            0,
+            upperWallCol,
+            lowerWallCol,
+            floorCol,
+            wallBoxJoints,
+            floorBoxJoints
+          );
         }
       }
     }
   }
 
-  // 3d. 3D Corner Cubes at (vx, vy, vz), size (t, t, t)
-  // Incident faces: 8 vertical walls + 4 horizontal floors = 12 faces -> all 4,095 non-empty subsets
+  // 3d. 3D Corner Cubes at (vx, vy, vz), split at Y = vy
+  // Upper half sees ONLY walls at layer vy (+ floors at vy); lower half sees ONLY walls at vy-1 (+ floors at vy).
   for (let vy = yStart; vy <= yEnd; vy++) {
     for (let vz = zStart; vz <= zEnd; vz++) {
       for (let vx = xStart; vx <= xEnd; vx++) {
-        let wallCol = -1;
-        for (const dy of [0, -1]) {
-          for (const dz of [0, -1]) {
-            if (wallCol < 0 && hasSolidWall(vx, vy + dy, vz + dz, 'f0')) {
-              wallCol = getWallColour(vx, vy + dy, vz + dz, 'f0');
-            }
+        let upperWallCol = -1;
+        let lowerWallCol = -1;
+
+        for (const dz of [0, -1]) {
+          if (upperWallCol < 0 && hasSolidWall(vx, vy, vz + dz, 'f0')) {
+            upperWallCol = getWallColour(vx, vy, vz + dz, 'f0');
           }
-          for (const dx of [0, -1]) {
-            if (wallCol < 0 && hasSolidWall(vx + dx, vy + dy, vz, 'f1')) {
-              wallCol = getWallColour(vx + dx, vy + dy, vz, 'f1');
-            }
+          if (lowerWallCol < 0 && hasSolidWall(vx, vy - 1, vz + dz, 'f0')) {
+            lowerWallCol = getWallColour(vx, vy - 1, vz + dz, 'f0');
           }
         }
-
-        if (wallCol >= 0) {
-          wallBoxJoints.push({
-            center: { x: vx, y: vy, z: vz },
-            scale: [WALL_THICKNESS, WALL_THICKNESS, WALL_THICKNESS],
-            yawRad: 0,
-            colourIndex: wallCol,
-          });
-          continue;
+        for (const dx of [0, -1]) {
+          if (upperWallCol < 0 && hasSolidWall(vx + dx, vy, vz, 'f1')) {
+            upperWallCol = getWallColour(vx + dx, vy, vz, 'f1');
+          }
+          if (lowerWallCol < 0 && hasSolidWall(vx + dx, vy - 1, vz, 'f1')) {
+            lowerWallCol = getWallColour(vx + dx, vy - 1, vz, 'f1');
+          }
         }
 
         let floorCol = -1;
@@ -349,13 +454,20 @@ function buildSquareJoints(
           }
         }
 
-        if (floorCol >= 0) {
-          floorBoxJoints.push({
-            center: { x: vx, y: vy, z: vz },
-            scale: [WALL_THICKNESS, WALL_THICKNESS, WALL_THICKNESS],
-            yawRad: 0,
-            colourIndex: floorCol,
-          });
+        if (upperWallCol >= 0 || lowerWallCol >= 0 || floorCol >= 0) {
+          emitSplitBoxJoint(
+            vx,
+            vy,
+            vz,
+            WALL_THICKNESS,
+            WALL_THICKNESS,
+            0,
+            upperWallCol,
+            lowerWallCol,
+            floorCol,
+            wallBoxJoints,
+            floorBoxJoints
+          );
         }
       }
     }
@@ -386,50 +498,40 @@ function buildHexJoints(
   const rStart = grid.minZ - 1;
   const rEnd = grid.minZ + grid.sizeZ + 1;
 
-  // 3a. Horizontal hex-edge beams (W_hex x t x t) at elevation vy for each canonical edge (q, r, ch)
-  // Incident faces (4): wall above, wall below, floor left, floor right -> all 15 non-empty subsets
+  // 3a. Horizontal hex-edge beams at elevation vy, split at Y = vy
   for (let vy = yStart; vy <= yEnd; vy++) {
     for (let r = rStart; r <= rEnd; r++) {
       for (let q = qStart; q <= qEnd; q++) {
         for (const [ch, dq, dr] of HEX_EDGE_NEIGHBORS) {
-          let wallCol = -1;
-          if (hasSolidWall(q, vy, r, ch)) wallCol = getWallColour(q, vy, r, ch);
-          else if (hasSolidWall(q, vy - 1, r, ch)) wallCol = getWallColour(q, vy - 1, r, ch);
-
-          if (wallCol >= 0) {
-            const xform = verticalFaceTransform('hex3d', { x: q, y: vy, z: r }, ch);
-            wallBoxJoints.push({
-              center: { x: xform.center.x, y: vy, z: xform.center.z },
-              scale: [HEX_PANEL_WIDTH, WALL_THICKNESS, WALL_THICKNESS],
-              yawRad: xform.yawRad,
-              colourIndex: wallCol,
-            });
-            continue;
-          }
+          const upperWallCol = hasSolidWall(q, vy, r, ch) ? getWallColour(q, vy, r, ch) : -1;
+          const lowerWallCol = hasSolidWall(q, vy - 1, r, ch) ? getWallColour(q, vy - 1, r, ch) : -1;
 
           let floorCol = -1;
           if (isFloorRendered(q, vy, r)) floorCol = getFloorColour(q, vy, r);
           else if (isFloorRendered(q + dq, vy, r + dr)) floorCol = getFloorColour(q + dq, vy, r + dr);
 
-          if (floorCol >= 0) {
+          if (upperWallCol >= 0 || lowerWallCol >= 0 || floorCol >= 0) {
             const xform = verticalFaceTransform('hex3d', { x: q, y: vy, z: r }, ch);
-            floorBoxJoints.push({
-              center: { x: xform.center.x, y: vy, z: xform.center.z },
-              scale: [HEX_PANEL_WIDTH, WALL_THICKNESS, WALL_THICKNESS],
-              yawRad: xform.yawRad,
-              colourIndex: floorCol,
-            });
+            emitSplitBoxJoint(
+              xform.center.x,
+              vy,
+              xform.center.z,
+              HEX_PANEL_WIDTH,
+              WALL_THICKNESS,
+              xform.yawRad,
+              upperWallCol,
+              lowerWallCol,
+              floorCol,
+              wallBoxJoints,
+              floorBoxJoints
+            );
           }
         }
       }
     }
   }
 
-  // 3b & 3c. Hex Vertices: exact 2 canonical vertex sublattices per (q, r):
-  // - V_A(q, r): shared by (q,r), (q+1,r), (q,r+1), yaw = 0
-  //   edges: f0(q,r), f1(q,r), f2(q+1,r)
-  // - V_B(q, r): shared by (q,r), (q+1,r), (q+1,r-1), yaw = Math.PI
-  //   edges: f0(q,r), f1(q+1,r-1), f2(q+1,r-1)
+  // 3b & 3c. Hex Vertices (V_A yaw=0, V_B yaw=Math.PI)
   const vertexDefs = (q: number, r: number): readonly {
     wx: number;
     wz: number;
@@ -478,7 +580,7 @@ function buildHexJoints(
     for (let q = qStart; q <= qEnd; q++) {
       const verts = vertexDefs(q, r);
       for (const v of verts) {
-        // Vertical hex-vertex posts at layer ey (height 1 - t) -> all 7 non-empty wall subsets
+        // Vertical hex-vertex posts at layer ey (height 1 - t)
         for (let ey = yStart; ey < yEnd; ey++) {
           let wallCol = -1;
           for (const [eq, er, ch] of v.edges) {
@@ -497,24 +599,17 @@ function buildHexJoints(
           }
         }
 
-        // 3D hex corner nodes at elevation vy (height t) -> all 511 non-empty 9-face subsets
+        // 3D hex corner nodes at elevation vy, split at Y = vy
         for (let vy = yStart; vy <= yEnd; vy++) {
-          let wallCol = -1;
-          for (const dy of [0, -1]) {
-            for (const [eq, er, ch] of v.edges) {
-              if (wallCol < 0 && hasSolidWall(eq, vy + dy, er, ch)) {
-                wallCol = getWallColour(eq, vy + dy, er, ch);
-              }
+          let upperWallCol = -1;
+          let lowerWallCol = -1;
+          for (const [eq, er, ch] of v.edges) {
+            if (upperWallCol < 0 && hasSolidWall(eq, vy, er, ch)) {
+              upperWallCol = getWallColour(eq, vy, er, ch);
             }
-          }
-          if (wallCol >= 0) {
-            wallTriJoints.push({
-              center: { x: v.wx, y: vy, z: v.wz },
-              height: WALL_THICKNESS,
-              yawRad: v.yawRad,
-              colourIndex: wallCol,
-            });
-            continue;
+            if (lowerWallCol < 0 && hasSolidWall(eq, vy - 1, er, ch)) {
+              lowerWallCol = getWallColour(eq, vy - 1, er, ch);
+            }
           }
 
           let floorCol = -1;
@@ -524,13 +619,19 @@ function buildHexJoints(
               break;
             }
           }
-          if (floorCol >= 0) {
-            floorTriJoints.push({
-              center: { x: v.wx, y: vy, z: v.wz },
-              height: WALL_THICKNESS,
-              yawRad: v.yawRad,
-              colourIndex: floorCol,
-            });
+
+          if (upperWallCol >= 0 || lowerWallCol >= 0 || floorCol >= 0) {
+            emitSplitHexTriJoint(
+              v.wx,
+              vy,
+              v.wz,
+              v.yawRad,
+              upperWallCol,
+              lowerWallCol,
+              floorCol,
+              wallTriJoints,
+              floorTriJoints
+            );
           }
         }
       }

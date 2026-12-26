@@ -12,7 +12,7 @@ import {
   decodeOccupancyByte,
   encodeOccupancyByte,
 } from '../src/models/three3d/occupancyGrid3d';
-import { isCellVisibleToAnyViewer, traceRayDda3D } from '../src/models/three3d/gridDda3d';
+import { computeSoftVisibility3D, isCellVisibleToAnyViewer, traceRayDda3D } from '../src/models/three3d/gridDda3d';
 import { buildSandboxScene } from '../src/models/three3d/sandboxScenes';
 
 describe('3D grid coordinates & token geometry', () => {
@@ -203,11 +203,34 @@ describe('Analytical 3D Grid-DDA (Square3D & Hex3D)', () => {
       .filter((t) => t.isViewer)
       .map((t) => getTokenEyeWorldPosition(def.gridType, t.anchor, t.size));
 
-    // Sealed vault interior cell (-4, 0, -4) must NOT be visible to any outside viewer
-    expect(isCellVisibleToAnyViewer(grid, viewerEyes, { x: -4, y: 0, z: -4 })).toBe(false);
+    // Sealed vault interior cell (-4, 0, -4) must NOT be visible to any outside viewer (even with 13× soft LoS!)
+    expect(isCellVisibleToAnyViewer(grid, viewerEyes, { x: -4, y: 0, z: -4 }, 1)).toBe(false);
+    expect(isCellVisibleToAnyViewer(grid, viewerEyes, { x: -4, y: 0, z: -4 }, 9)).toBe(false);
+    expect(isCellVisibleToAnyViewer(grid, viewerEyes, { x: -4, y: 0, z: -4 }, 13)).toBe(false);
     // Observer's own cell (0, 0, 1) and skylight hole (3, 1, 1) must be visible
-    expect(isCellVisibleToAnyViewer(grid, viewerEyes, { x: 0, y: 0, z: 1 })).toBe(true);
-    expect(isCellVisibleToAnyViewer(grid, viewerEyes, { x: 3, y: 1, z: 1 })).toBe(true);
+    expect(isCellVisibleToAnyViewer(grid, viewerEyes, { x: 0, y: 0, z: 1 }, 9)).toBe(true);
+    expect(isCellVisibleToAnyViewer(grid, viewerEyes, { x: 3, y: 1, z: 1 }, 9)).toBe(true);
+    grid.dispose();
+  });
+
+  it('produces smooth non-semantic penumbra (0 < vis < 1) at wall corners while keeping full umbra strictly 0', () => {
+    const grid = new OccupancyGrid3D(
+      'square3d',
+      true,
+      { x: -3, y: 0, z: -3 },
+      { x: 4, y: 1, z: 4 },
+      [
+        // Wall blocking X=1 for z=0 only (corner at x=1, z=1)
+        { coord: { x: 1, y: 0, z: 0 }, channel: 'f0', occupancy: 1 },
+      ]
+    );
+
+    const observer = [{ x: 0.5, y: 0.65, z: 0.5 }];
+    // Point directly grazing past the wall edge (1, 1): some samples in the 0.22 disk see it, others are blocked!
+    const penumbraPt = { x: 2.0, y: 0.5, z: 2.0 };
+    const vis = computeSoftVisibility3D(grid, observer, penumbraPt, 9);
+    expect(vis).toBeGreaterThan(0);
+    expect(vis).toBeLessThan(1);
     grid.dispose();
   });
 });

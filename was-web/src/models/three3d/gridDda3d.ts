@@ -30,6 +30,37 @@ export const DDA_ORIGIN_BIAS_Y = 0.0011;
 export const DDA_ORIGIN_BIAS_Z = 0.0023;
 
 /**
+ * Deterministic multi-sample observer offsets shared identically by CPU (`gridDda3d.ts`)
+ * and GPU TSL (`materials3d.ts`) for soft 3D Grid-DDA shadows.
+ * All offsets stay strictly inside the observer's open cell (<= 0.22 < 0.46) so no sample
+ * ever pokes across an adjacent wall.
+ * - 1 sample:  [0]        (hard shadow)
+ * - 5 samples: [0..4]     (center + 4 horizontal cardinal ring)
+ * - 9 samples: [0..8]     (center + 8 horizontal ring with slight vertical stagger — default)
+ * - 13 samples: [0..12]   (center + 8 outer ring + 4 inner vertical-staggered ring)
+ */
+const R_OUTER = 0.22;
+const R_DIAG = R_OUTER * Math.SQRT1_2;
+const R_INNER = 0.11;
+export const MAX_SOFT_SAMPLES = 13;
+
+export const SOFT_LOS_OFFSETS: readonly (readonly [number, number, number])[] = [
+  [0, 0, 0],
+  [R_OUTER, 0.05, 0],
+  [-R_OUTER, -0.05, 0],
+  [0, 0.05, R_OUTER],
+  [0, -0.05, -R_OUTER],
+  [R_DIAG, -0.05, R_DIAG],
+  [-R_DIAG, 0.05, R_DIAG],
+  [R_DIAG, 0.05, -R_DIAG],
+  [-R_DIAG, -0.05, -R_DIAG],
+  [R_INNER, 0.11, R_INNER],
+  [-R_INNER, -0.11, R_INNER],
+  [R_INNER, -0.11, -R_INNER],
+  [-R_INNER, 0.11, -R_INNER],
+];
+
+/**
  * Analytical 3D Grid-DDA visibility test on CPU.
  *
  * Uses the exact same cell stepping rules as the GPU TSL shader (`materials3d.ts`):
@@ -260,21 +291,55 @@ function traceHexPrismDda(
 }
 
 /**
- * Multi-viewer semantic Line-of-Sight check: returns true if ANY viewer has
- * unobstructed 3D Grid-DDA line-of-sight to `target`.
+ * Multi-sample soft 3D Grid-DDA visibility in `[0, 1]`, matching the GPU TSL shader.
+ * - `0.0`: full semantic umbra (all samples of all observers blocked -> non-movable).
+ * - `(0, 1)`: non-semantic penumbra (partially visible -> movable).
+ * - `1.0`: full visibility from at least one observer.
+ */
+export function computeSoftVisibility3D(
+  grid: OccupancyGrid3D,
+  viewerEyes: readonly WorldPoint3D[],
+  target: WorldPoint3D,
+  sampleCount = 1
+): number {
+  if (viewerEyes.length === 0) return 1;
+  const kCount = Math.max(1, Math.min(MAX_SOFT_SAMPLES, sampleCount));
+  let combined = 0;
+
+  for (const eye of viewerEyes) {
+    let hits = 0;
+    for (let k = 0; k < kCount; k++) {
+      const [ox, oy, oz] = SOFT_LOS_OFFSETS[k];
+      const sampleOrigin: WorldPoint3D = {
+        x: eye.x + ox,
+        y: eye.y + oy,
+        z: eye.z + oz,
+      };
+      if (traceRayDda3D(grid, sampleOrigin, target).visible) {
+        hits++;
+      }
+    }
+    const viewerVis = hits / kCount;
+    combined = 1 - (1 - combined) * (1 - viewerVis);
+    if (combined >= 0.999) {
+      return 1;
+    }
+  }
+
+  return combined;
+}
+
+/**
+ * Multi-viewer semantic Line-of-Sight check: returns true iff target is NOT in full
+ * Grid-DDA umbra (i.e. at least one observer sample sees `target`; penumbra is non-semantic).
  */
 export function isPointVisibleToAnyViewer(
   grid: OccupancyGrid3D,
   viewerEyes: readonly WorldPoint3D[],
-  target: WorldPoint3D
+  target: WorldPoint3D,
+  sampleCount = 1
 ): boolean {
-  if (viewerEyes.length === 0) return true;
-  for (const eye of viewerEyes) {
-    if (traceRayDda3D(grid, eye, target).visible) {
-      return true;
-    }
-  }
-  return false;
+  return computeSoftVisibility3D(grid, viewerEyes, target, sampleCount) > 0;
 }
 
 /**
@@ -283,8 +348,9 @@ export function isPointVisibleToAnyViewer(
 export function isCellVisibleToAnyViewer(
   grid: OccupancyGrid3D,
   viewerEyes: readonly WorldPoint3D[],
-  cell: GridCoord3D
+  cell: GridCoord3D,
+  sampleCount = 1
 ): boolean {
   const center = cellCenterToWorld(grid.gridType, cell);
-  return isPointVisibleToAnyViewer(grid, viewerEyes, center);
+  return isPointVisibleToAnyViewer(grid, viewerEyes, center, sampleCount);
 }

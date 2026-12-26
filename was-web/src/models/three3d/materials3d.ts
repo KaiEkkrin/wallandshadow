@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import {
   MeshBasicNodeMaterial,
-  MeshStandardNodeMaterial,
+  MeshPhysicalNodeMaterial,
   Node,
   UniformNode,
 } from 'three/webgpu';
@@ -15,6 +15,8 @@ import {
   attribute,
   cameraPosition,
   clamp,
+  cos,
+  cross,
   dot,
   float,
   floor,
@@ -32,6 +34,7 @@ import {
   pow,
   screenCoordinate,
   select,
+  sin,
   smoothstep,
   texture,
   uniform,
@@ -52,12 +55,29 @@ import {
   DDA_ORIGIN_BIAS_X,
   DDA_ORIGIN_BIAS_Y,
   DDA_ORIGIN_BIAS_Z,
+  MAX_SOFT_SAMPLES,
+  SOFT_LOS_OFFSETS,
 } from './gridDda3d';
 import { OccupancyGrid3D } from './occupancyGrid3d';
-import { LightingMode, LosMethod, StippleMode, StylizedMode } from './types';
+import { LightingMode, LosMethod, SoftLosMode, StippleMode, StylizedMode } from './types';
 
 export const MAX_VIEWERS = 8;
 export const MAX_LIGHTS = 16;
+
+export const OCT_ATLAS_COLS = 4;
+export const OCT_ATLAS_ROWS = 2;
+export const OCT_TILE_SIZE = 512;
+export const OCT_ATLAS_WIDTH = OCT_ATLAS_COLS * OCT_TILE_SIZE;
+export const OCT_ATLAS_HEIGHT = OCT_ATLAS_ROWS * OCT_TILE_SIZE;
+export const OCT_MAX_DIST = 64.0;
+
+// 13-tap 2D Vogel disk offsets (unit radius <= 1.0) for silky, band-free PCSS octahedral filtering
+const VOGEL_DISK_13: readonly (readonly [number, number])[] = Array.from({ length: 13 }, (_, idx) => {
+  if (idx === 0) return [0, 0] as const;
+  const r = Math.sqrt((idx + 0.5) / 13);
+  const theta = idx * 2.399963229728653; // golden angle
+  return [Math.cos(theta) * r, Math.sin(theta) * r] as const;
+});
 
 type FloatNode = Node<'float'>;
 type Vec3Node = Node<'vec3'>;
@@ -75,10 +95,29 @@ export interface SandboxShaderUniforms {
   uStyleMode: UniformNode<'float', number>;
   uLightingMode: UniformNode<'float', number>;
   uLosMethod: UniformNode<'float', number>;
+  /** 0 = Cached Octahedral Grid-DDA PCSS, 1 = 1x Hard DDA, 5 = 5x Multi-Sample DDA, 9 = 9x Multi-Sample DDA */
+  uSoftMode: UniformNode<'float', number>;
+  uSoftOffsets: ReturnType<typeof uniformArray<'vec3'>>;
+  uVogelDisk: ReturnType<typeof uniformArray<'vec2'>>;
   uStippleMode: UniformNode<'float', number>;
   uTargetPos: UniformNode<'vec3', THREE.Vector3>;
   uCameraForward: UniformNode<'vec3', THREE.Vector3>;
   uOccTex: THREE.DataTexture;
+  uOctAtlasTex: THREE.Texture;
+}
+
+export function softLosModeToUniform(mode: SoftLosMode): number {
+  if (mode === 'octahedral-pcss') return 0;
+  if (mode === 'dda-1x') return 1;
+  if (mode === 'dda-5x') return 5;
+  return 9;
+}
+
+export function softLosModeToCpuSamples(mode: SoftLosMode): number {
+  if (mode === 'dda-5x') return 5;
+  if (mode === 'dda-9x') return 9;
+  // Both 'octahedral-pcss' and 'dda-1x' use exact center-ray semantic parity on CPU
+  return 1;
 }
 
 export function styleModeToIndex(mode: StylizedMode): number {
@@ -108,10 +147,15 @@ export function stippleModeToIndex(mode: StippleMode): number {
   return 4;
 }
 
-export function createSandboxUniforms(grid: OccupancyGrid3D): SandboxShaderUniforms {
+export function createSandboxUniforms(
+  grid: OccupancyGrid3D,
+  octAtlasTex: THREE.Texture
+): SandboxShaderUniforms {
   const viewerVecs = Array.from({ length: MAX_VIEWERS }, () => new THREE.Vector3());
   const lightPosVecs = Array.from({ length: MAX_LIGHTS }, () => new THREE.Vector3());
   const lightColVecs = Array.from({ length: MAX_LIGHTS }, () => new THREE.Vector4(1, 1, 1, 8));
+  const softOffsetVecs = SOFT_LOS_OFFSETS.map(([x, y, z]) => new THREE.Vector3(x, y, z));
+  const vogelVecs = VOGEL_DISK_13.map(([x, y]) => new THREE.Vector2(x, y));
 
   return {
     uGridMin: uniform(new THREE.Vector3(grid.minX, grid.minY, grid.minZ)),
@@ -126,10 +170,14 @@ export function createSandboxUniforms(grid: OccupancyGrid3D): SandboxShaderUnifo
     uStyleMode: uniform(0),
     uLightingMode: uniform(0),
     uLosMethod: uniform(0),
+    uSoftMode: uniform(0),
+    uSoftOffsets: uniformArray(softOffsetVecs, 'vec3'),
+    uVogelDisk: uniformArray(vogelVecs, 'vec2'),
     uStippleMode: uniform(1),
     uTargetPos: uniform(new THREE.Vector3(0.5, 0.5, 0.5)),
     uCameraForward: uniform(new THREE.Vector3(0, -0.7, -0.7).normalize()),
     uOccTex: grid.getTexture(),
+    uOctAtlasTex: octAtlasTex,
   };
 }
 
@@ -144,14 +192,16 @@ export function createSandboxUniforms(grid: OccupancyGrid3D): SandboxShaderUnifo
  * uniformity validation passes strictly AND WebGL2 fallback compiles identically.
  */
 export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
-  wallMaterial: MeshStandardNodeMaterial;
-  floorMaterial: MeshStandardNodeMaterial;
-  wallJointMaterial: MeshStandardNodeMaterial;
-  floorJointMaterial: MeshStandardNodeMaterial;
-  translucentWallMaterial: MeshStandardNodeMaterial;
+  wallMaterial: MeshPhysicalNodeMaterial;
+  floorMaterial: MeshPhysicalNodeMaterial;
+  wallJointMaterial: MeshPhysicalNodeMaterial;
+  floorJointMaterial: MeshPhysicalNodeMaterial;
+  translucentWallMaterial: MeshPhysicalNodeMaterial;
+  lightFixtureMaterial: MeshBasicNodeMaterial;
+  octahedralBakerMaterial: MeshBasicNodeMaterial;
   parityOverlayMaterial: MeshBasicNodeMaterial;
   createParityReadbackMaterial: (probePositionsTex: THREE.DataTexture) => MeshBasicNodeMaterial;
-  createTokenMaterial: (baseHex: string) => MeshStandardNodeMaterial;
+  createTokenMaterial: (baseHex: string) => MeshPhysicalNodeMaterial;
   dispose: () => void;
 } {
   const {
@@ -167,10 +217,14 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
     uStyleMode,
     uLightingMode,
     uLosMethod,
+    uSoftMode,
+    uSoftOffsets,
+    uVogelDisk,
     uStippleMode,
     uTargetPos,
     uCameraForward,
     uOccTex,
+    uOctAtlasTex,
   } = uniforms;
 
   const occTexNode = texture(uOccTex);
@@ -224,7 +278,200 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
     return result;
   });
 
-  // Exact analytical 3D Grid-DDA in TSL matching CPU `traceRayDda3D` (square3d 3-slab & hex3d 4-slab)
+  // Analytical 3D Grid-DDA hit-distance tracer along unit ray `dir` from `rawOrigin` up to `maxDist`.
+  // Returns the exact distance `t` to the first solid face hit (or `maxDist` if unobstructed).
+  // Used by BOTH direct ray checks (`traceDdaVisible`) AND the cached octahedral atlas baker!
+  const traceDdaHitDist = Fn(([rawOrigin, dirIn, maxDistIn]: [Vec3Node, Vec3Node, FloatNode]) => {
+    const origin = rawOrigin.add(vec3(DDA_ORIGIN_BIAS_X, DDA_ORIGIN_BIAS_Y, DDA_ORIGIN_BIAS_Z)).toVar();
+    const dir = dirIn.toVar();
+    const maxT = maxDistIn.toVar();
+    const hitDist = maxT.toVar();
+
+    const eps = float(1e-6);
+    const largeT = float(1e9);
+
+    const stepY = select(dir.y.greaterThanEqual(0.0), float(1.0), float(-1.0));
+    const invY = select(abs(dir.y).greaterThan(eps), float(1.0).div(abs(dir.y)), largeT);
+
+    If(uGridType.lessThan(0.5), () => {
+      // ---- Square3D 3-Slab Amanatides-Woo DDA ----
+      const cx = floor(origin.x).toVar();
+      const cy = floor(origin.y).toVar();
+      const cz = floor(origin.z).toVar();
+
+      const stepX = select(dir.x.greaterThanEqual(0.0), float(1.0), float(-1.0));
+      const stepZ = select(dir.z.greaterThanEqual(0.0), float(1.0), float(-1.0));
+
+      const invX = select(abs(dir.x).greaterThan(eps), float(1.0).div(abs(dir.x)), largeT);
+      const invZ = select(abs(dir.z).greaterThan(eps), float(1.0).div(abs(dir.z)), largeT);
+
+      const tMaxX = select(
+        abs(dir.x).greaterThan(eps),
+        select(dir.x.greaterThan(0.0), cx.add(1.0).sub(origin.x), origin.x.sub(cx)).mul(invX),
+        largeT
+      ).toVar();
+      const tMaxY = select(
+        abs(dir.y).greaterThan(eps),
+        select(dir.y.greaterThan(0.0), cy.add(1.0).sub(origin.y), origin.y.sub(cy)).mul(invY),
+        largeT
+      ).toVar();
+      const tMaxZ = select(
+        abs(dir.z).greaterThan(eps),
+        select(dir.z.greaterThan(0.0), cz.add(1.0).sub(origin.z), origin.z.sub(cz)).mul(invZ),
+        largeT
+      ).toVar();
+
+      Loop(72, () => {
+        const tNext = min(tMaxX, min(tMaxY, tMaxZ));
+        If(tNext.greaterThanEqual(maxT), () => {
+          Break();
+        });
+
+        If(tMaxX.lessThanEqual(tMaxY).and(tMaxX.lessThanEqual(tMaxZ)), () => {
+          const fx = select(stepX.greaterThan(0.0), cx.add(1.0), cx);
+          const hit = sampleBlocksSight(fx, cy, cz, float(0.0));
+          If(hit.greaterThan(0.5), () => {
+            hitDist.assign(tNext);
+            Break();
+          });
+          cx.assign(cx.add(stepX));
+          tMaxX.assign(tMaxX.add(invX));
+        })
+          .ElseIf(tMaxZ.lessThanEqual(tMaxY), () => {
+            const fz = select(stepZ.greaterThan(0.0), cz.add(1.0), cz);
+            const hit = sampleBlocksSight(cx, cy, fz, float(1.0));
+            If(hit.greaterThan(0.5), () => {
+              hitDist.assign(tNext);
+              Break();
+            });
+            cz.assign(cz.add(stepZ));
+            tMaxZ.assign(tMaxZ.add(invZ));
+          })
+          .Else(() => {
+            const fy = select(stepY.greaterThan(0.0), cy.add(1.0), cy);
+            const hit = sampleBlocksSight(cx, fy, cz, float(3.0));
+            If(hit.greaterThan(0.5), () => {
+              hitDist.assign(tNext);
+              Break();
+            });
+            cy.assign(cy.add(stepY));
+            tMaxY.assign(tMaxY.add(invY));
+          });
+      });
+    }).Else(() => {
+      // ---- Hex3D 4-Slab Hex-Prism DDA ----
+      const fq = origin.x.sub(origin.z.mul(INV_SQRT3));
+      const fr = origin.z.mul(2.0 * INV_SQRT3);
+      const fs = fq.negate().sub(fr);
+
+      const rq = floor(fq.add(0.5)).toVar();
+      const rr = floor(fr.add(0.5)).toVar();
+      const rs = floor(fs.add(0.5));
+
+      const dq = abs(rq.sub(fq));
+      const dr = abs(rr.sub(fr));
+      const ds = abs(rs.sub(fs));
+
+      If(dq.greaterThan(dr).and(dq.greaterThan(ds)), () => {
+        rq.assign(rr.negate().sub(rs));
+      }).ElseIf(dr.greaterThan(ds), () => {
+        rr.assign(rq.negate().sub(rs));
+      });
+
+      const cq = rq.toVar();
+      const cy = floor(origin.y).toVar();
+      const cr = rr.toVar();
+
+      const o0 = origin.x;
+      const o1 = origin.x.mul(0.5).add(origin.z.mul(HALF_SQRT3));
+      const o2 = origin.x.mul(-0.5).add(origin.z.mul(HALF_SQRT3));
+
+      const d0 = dir.x;
+      const d1 = dir.x.mul(0.5).add(dir.z.mul(HALF_SQRT3));
+      const d2 = dir.x.mul(-0.5).add(dir.z.mul(HALF_SQRT3));
+
+      const tMaxY = select(
+        abs(dir.y).greaterThan(eps),
+        select(dir.y.greaterThan(0.0), cy.add(1.0).sub(origin.y), origin.y.sub(cy)).mul(invY),
+        largeT
+      ).toVar();
+
+      Loop(72, () => {
+        const c0 = cq.add(cr.mul(0.5));
+        const c1 = cq.mul(0.5).add(cr);
+        const c2 = cq.mul(-0.5).add(cr.mul(0.5));
+
+        const rawT0 = select(
+          abs(d0).greaterThan(eps),
+          select(d0.greaterThan(0.0), c0.add(HEX_APOTHEM).sub(o0), c0.sub(HEX_APOTHEM).sub(o0)).div(d0),
+          largeT
+        );
+        const rawT1 = select(
+          abs(d1).greaterThan(eps),
+          select(d1.greaterThan(0.0), c1.add(HEX_APOTHEM).sub(o1), c1.sub(HEX_APOTHEM).sub(o1)).div(d1),
+          largeT
+        );
+        const rawT2 = select(
+          abs(d2).greaterThan(eps),
+          select(d2.greaterThan(0.0), c2.add(HEX_APOTHEM).sub(o2), c2.sub(HEX_APOTHEM).sub(o2)).div(d2),
+          largeT
+        );
+
+        const t0 = select(rawT0.greaterThan(-1e-5), rawT0, largeT);
+        const t1 = select(rawT1.greaterThan(-1e-5), rawT1, largeT);
+        const t2 = select(rawT2.greaterThan(-1e-5), rawT2, largeT);
+
+        const tNext = min(min(t0, t1), min(t2, tMaxY));
+        If(tNext.greaterThanEqual(maxT), () => {
+          Break();
+        });
+
+        If(t0.lessThanEqual(t1).and(t0.lessThanEqual(t2)).and(t0.lessThanEqual(tMaxY)), () => {
+          const fqHit = select(d0.greaterThan(0.0), cq, cq.sub(1.0));
+          const hit = sampleBlocksSight(fqHit, cy, cr, float(0.0));
+          If(hit.greaterThan(0.5), () => {
+            hitDist.assign(tNext);
+            Break();
+          });
+          cq.assign(select(d0.greaterThan(0.0), cq.add(1.0), cq.sub(1.0)));
+        })
+          .ElseIf(t1.lessThanEqual(t2).and(t1.lessThanEqual(tMaxY)), () => {
+            const frHit = select(d1.greaterThan(0.0), cr, cr.sub(1.0));
+            const hit = sampleBlocksSight(cq, cy, frHit, float(1.0));
+            If(hit.greaterThan(0.5), () => {
+              hitDist.assign(tNext);
+              Break();
+            });
+            cr.assign(select(d1.greaterThan(0.0), cr.add(1.0), cr.sub(1.0)));
+          })
+          .ElseIf(t2.lessThanEqual(tMaxY), () => {
+            const fqHit = select(d2.greaterThan(0.0), cq, cq.add(1.0));
+            const frHit = select(d2.greaterThan(0.0), cr, cr.sub(1.0));
+            const hit = sampleBlocksSight(fqHit, cy, frHit, float(2.0));
+            If(hit.greaterThan(0.5), () => {
+              hitDist.assign(tNext);
+              Break();
+            });
+            cq.assign(select(d2.greaterThan(0.0), cq.sub(1.0), cq.add(1.0)));
+            cr.assign(select(d2.greaterThan(0.0), cr.add(1.0), cr.sub(1.0)));
+          })
+          .Else(() => {
+            const fyHit = select(stepY.greaterThan(0.0), cy.add(1.0), cy);
+            const hit = sampleBlocksSight(cq, fyHit, cr, float(3.0));
+            If(hit.greaterThan(0.5), () => {
+              hitDist.assign(tNext);
+              Break();
+            });
+            cy.assign(cy.add(stepY));
+            tMaxY.assign(tMaxY.add(invY));
+          });
+      });
+    });
+
+    return hitDist;
+  });
+
+  // Direct point-to-point binary analytical Grid-DDA visibility matching CPU `traceRayDda3D`
   const traceDdaVisible = Fn(([rawOrigin, target]: [Vec3Node, Vec3Node]) => {
     const origin = rawOrigin.add(vec3(DDA_ORIGIN_BIAS_X, DDA_ORIGIN_BIAS_Y, DDA_ORIGIN_BIAS_Z));
     const delta = target.sub(origin);
@@ -234,190 +481,288 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
     If(dist.greaterThan(0.001), () => {
       const dir = delta.div(dist);
       const maxT = max(float(0.0), dist.sub(0.015));
-      const eps = float(1e-6);
-      const largeT = float(1e9);
-
-      const stepY = select(dir.y.greaterThanEqual(0.0), float(1.0), float(-1.0));
-      const invY = select(abs(dir.y).greaterThan(eps), float(1.0).div(abs(dir.y)), largeT);
-
-      If(uGridType.lessThan(0.5), () => {
-        // ---- Square3D 3-Slab Amanatides-Woo DDA ----
-        const cx = floor(origin.x).toVar();
-        const cy = floor(origin.y).toVar();
-        const cz = floor(origin.z).toVar();
-
-        const stepX = select(dir.x.greaterThanEqual(0.0), float(1.0), float(-1.0));
-        const stepZ = select(dir.z.greaterThanEqual(0.0), float(1.0), float(-1.0));
-
-        const invX = select(abs(dir.x).greaterThan(eps), float(1.0).div(abs(dir.x)), largeT);
-        const invZ = select(abs(dir.z).greaterThan(eps), float(1.0).div(abs(dir.z)), largeT);
-
-        const tMaxX = select(
-          abs(dir.x).greaterThan(eps),
-          select(dir.x.greaterThan(0.0), cx.add(1.0).sub(origin.x), origin.x.sub(cx)).mul(invX),
-          largeT
-        ).toVar();
-        const tMaxY = select(
-          abs(dir.y).greaterThan(eps),
-          select(dir.y.greaterThan(0.0), cy.add(1.0).sub(origin.y), origin.y.sub(cy)).mul(invY),
-          largeT
-        ).toVar();
-        const tMaxZ = select(
-          abs(dir.z).greaterThan(eps),
-          select(dir.z.greaterThan(0.0), cz.add(1.0).sub(origin.z), origin.z.sub(cz)).mul(invZ),
-          largeT
-        ).toVar();
-
-        Loop(72, () => {
-          const tNext = min(tMaxX, min(tMaxY, tMaxZ));
-          If(tNext.greaterThanEqual(maxT), () => {
-            Break();
-          });
-
-          If(tMaxX.lessThanEqual(tMaxY).and(tMaxX.lessThanEqual(tMaxZ)), () => {
-            const fx = select(stepX.greaterThan(0.0), cx.add(1.0), cx);
-            const hit = sampleBlocksSight(fx, cy, cz, float(0.0));
-            If(hit.greaterThan(0.5), () => {
-              visible.assign(0.0);
-              Break();
-            });
-            cx.assign(cx.add(stepX));
-            tMaxX.assign(tMaxX.add(invX));
-          })
-            .ElseIf(tMaxZ.lessThanEqual(tMaxY), () => {
-              const fz = select(stepZ.greaterThan(0.0), cz.add(1.0), cz);
-              const hit = sampleBlocksSight(cx, cy, fz, float(1.0));
-              If(hit.greaterThan(0.5), () => {
-                visible.assign(0.0);
-                Break();
-              });
-              cz.assign(cz.add(stepZ));
-              tMaxZ.assign(tMaxZ.add(invZ));
-            })
-            .Else(() => {
-              const fy = select(stepY.greaterThan(0.0), cy.add(1.0), cy);
-              const hit = sampleBlocksSight(cx, fy, cz, float(3.0));
-              If(hit.greaterThan(0.5), () => {
-                visible.assign(0.0);
-                Break();
-              });
-              cy.assign(cy.add(stepY));
-              tMaxY.assign(tMaxY.add(invY));
-            });
-        });
-      }).Else(() => {
-        // ---- Hex3D 4-Slab Hex-Prism DDA ----
-        const fq = origin.x.sub(origin.z.mul(INV_SQRT3));
-        const fr = origin.z.mul(2.0 * INV_SQRT3);
-        const fs = fq.negate().sub(fr);
-
-        const rq = floor(fq.add(0.5)).toVar();
-        const rr = floor(fr.add(0.5)).toVar();
-        const rs = floor(fs.add(0.5));
-
-        const dq = abs(rq.sub(fq));
-        const dr = abs(rr.sub(fr));
-        const ds = abs(rs.sub(fs));
-
-        If(dq.greaterThan(dr).and(dq.greaterThan(ds)), () => {
-          rq.assign(rr.negate().sub(rs));
-        }).ElseIf(dr.greaterThan(ds), () => {
-          rr.assign(rq.negate().sub(rs));
-        });
-
-        const cq = rq.toVar();
-        const cy = floor(origin.y).toVar();
-        const cr = rr.toVar();
-
-        const o0 = origin.x;
-        const o1 = origin.x.mul(0.5).add(origin.z.mul(HALF_SQRT3));
-        const o2 = origin.x.mul(-0.5).add(origin.z.mul(HALF_SQRT3));
-
-        const d0 = dir.x;
-        const d1 = dir.x.mul(0.5).add(dir.z.mul(HALF_SQRT3));
-        const d2 = dir.x.mul(-0.5).add(dir.z.mul(HALF_SQRT3));
-
-        const tMaxY = select(
-          abs(dir.y).greaterThan(eps),
-          select(dir.y.greaterThan(0.0), cy.add(1.0).sub(origin.y), origin.y.sub(cy)).mul(invY),
-          largeT
-        ).toVar();
-
-        Loop(72, () => {
-          const c0 = cq.add(cr.mul(0.5));
-          const c1 = cq.mul(0.5).add(cr);
-          const c2 = cq.mul(-0.5).add(cr.mul(0.5));
-
-          const rawT0 = select(
-            abs(d0).greaterThan(eps),
-            select(d0.greaterThan(0.0), c0.add(HEX_APOTHEM).sub(o0), c0.sub(HEX_APOTHEM).sub(o0)).div(d0),
-            largeT
-          );
-          const rawT1 = select(
-            abs(d1).greaterThan(eps),
-            select(d1.greaterThan(0.0), c1.add(HEX_APOTHEM).sub(o1), c1.sub(HEX_APOTHEM).sub(o1)).div(d1),
-            largeT
-          );
-          const rawT2 = select(
-            abs(d2).greaterThan(eps),
-            select(d2.greaterThan(0.0), c2.add(HEX_APOTHEM).sub(o2), c2.sub(HEX_APOTHEM).sub(o2)).div(d2),
-            largeT
-          );
-
-          const t0 = select(rawT0.greaterThan(-1e-5), rawT0, largeT);
-          const t1 = select(rawT1.greaterThan(-1e-5), rawT1, largeT);
-          const t2 = select(rawT2.greaterThan(-1e-5), rawT2, largeT);
-
-          const tNext = min(min(t0, t1), min(t2, tMaxY));
-          If(tNext.greaterThanEqual(maxT), () => {
-            Break();
-          });
-
-          If(t0.lessThanEqual(t1).and(t0.lessThanEqual(t2)).and(t0.lessThanEqual(tMaxY)), () => {
-            const fqHit = select(d0.greaterThan(0.0), cq, cq.sub(1.0));
-            const hit = sampleBlocksSight(fqHit, cy, cr, float(0.0));
-            If(hit.greaterThan(0.5), () => {
-              visible.assign(0.0);
-              Break();
-            });
-            cq.assign(select(d0.greaterThan(0.0), cq.add(1.0), cq.sub(1.0)));
-          })
-            .ElseIf(t1.lessThanEqual(t2).and(t1.lessThanEqual(tMaxY)), () => {
-              const frHit = select(d1.greaterThan(0.0), cr, cr.sub(1.0));
-              const hit = sampleBlocksSight(cq, cy, frHit, float(1.0));
-              If(hit.greaterThan(0.5), () => {
-                visible.assign(0.0);
-                Break();
-              });
-              cr.assign(select(d1.greaterThan(0.0), cr.add(1.0), cr.sub(1.0)));
-            })
-            .ElseIf(t2.lessThanEqual(tMaxY), () => {
-              const fqHit = select(d2.greaterThan(0.0), cq, cq.add(1.0));
-              const frHit = select(d2.greaterThan(0.0), cr, cr.sub(1.0));
-              const hit = sampleBlocksSight(fqHit, cy, frHit, float(2.0));
-              If(hit.greaterThan(0.5), () => {
-                visible.assign(0.0);
-                Break();
-              });
-              cq.assign(select(d2.greaterThan(0.0), cq.sub(1.0), cq.add(1.0)));
-              cr.assign(select(d2.greaterThan(0.0), cr.add(1.0), cr.sub(1.0)));
-            })
-            .Else(() => {
-              const fyHit = select(stepY.greaterThan(0.0), cy.add(1.0), cy);
-              const hit = sampleBlocksSight(cq, fyHit, cr, float(3.0));
-              If(hit.greaterThan(0.5), () => {
-                visible.assign(0.0);
-                Break();
-              });
-              cy.assign(cy.add(stepY));
-              tMaxY.assign(tMaxY.add(invY));
-            });
-        });
-      });
+      const hitDist = traceDdaHitDist(rawOrigin, dir, maxT);
+      visible.assign(select(hitDist.lessThan(maxT.sub(1e-5)), float(0.0), float(1.0)));
     });
 
     return visible;
   });
+
+  // ---- Octahedral S² <-> [-1, 1]² mapping (Y-up, Cigolle et al. 2014) ----
+  const signNotZero1 = (v: FloatNode) => select(v.greaterThanEqual(0.0), float(1.0), float(-1.0));
+
+  // Decode octUV in [-1, 1]^2 -> unit 3D direction (Y-up)
+  const octDecodeDir = Fn(([e]: [Node<'vec2'>]) => {
+    const vy = float(1.0).sub(abs(e.x)).sub(abs(e.y));
+    const vx = e.x.toVar();
+    const vz = e.y.toVar();
+    If(vy.lessThan(0.0), () => {
+      const newX = float(1.0).sub(abs(e.y)).mul(signNotZero1(e.x));
+      const newZ = float(1.0).sub(abs(e.x)).mul(signNotZero1(e.y));
+      vx.assign(newX);
+      vz.assign(newZ);
+    });
+    return normalize(vec3(vx, vy, vz));
+  });
+
+  // Sample 16-bit encoded hit distance from observer tile `viewerIdx` in the 4×2 octahedral atlas
+  const sampleOctAtlasDist = Fn(([viewerIdxF, dirIn]: [FloatNode, Vec3Node]) => {
+    const d = dirIn.toVar();
+    const l1 = abs(d.x).add(abs(d.y)).add(abs(d.z));
+    const px = d.x.div(max(l1, float(1e-6))).toVar();
+    const pz = d.z.div(max(l1, float(1e-6))).toVar();
+
+    If(d.y.lessThan(0.0), () => {
+      const oldX = px.toVar();
+      const oldZ = pz.toVar();
+      px.assign(float(1.0).sub(abs(oldZ)).mul(signNotZero1(oldX)));
+      pz.assign(float(1.0).sub(abs(oldX)).mul(signNotZero1(oldZ)));
+    });
+
+    // Map octUV [-1, 1] -> localUV clamped strictly inside tile texel centers [0.5/256, 255.5/256]
+    const halfTexel = float(0.5 / OCT_TILE_SIZE);
+    const localU = clamp(px.mul(0.5).add(0.5), halfTexel, float(1.0).sub(halfTexel));
+    const localV = clamp(pz.mul(0.5).add(0.5), halfTexel, float(1.0).sub(halfTexel));
+
+    const col = mod(viewerIdxF, float(OCT_ATLAS_COLS));
+    const row = floor(viewerIdxF.div(float(OCT_ATLAS_COLS)));
+    const atlasU = col.add(localU).div(float(OCT_ATLAS_COLS));
+    const atlasV = row.add(localV).div(float(OCT_ATLAS_ROWS));
+
+    const texel = texture(uOctAtlasTex, vec2(atlasU, atlasV)).level(mipZero);
+    return texel.x.add(texel.y.div(255.0)).mul(float(OCT_MAX_DIST));
+  });
+
+  // Fast PCSS-filtered soft LoS lookup from cached 512×512 octahedral hit-distance atlas for 1 observer.
+  // - Back-facing surfaces (`dot(n, eye - pos) < -0.01`): immediate 0.0 early-out (0 lookups; prevents
+  //   grazing balcony/ceiling underside self-shadowing artifacts!)
+  // - Deep in lit space: fast early-out after 5 L2-cached texture lookups
+  // - Near shadow boundaries: interleaved-gradient-noise-rotated 13-tap Vogel-disk PCSS penumbra
+  const sampleOctahedralViewerSoftLos = Fn(
+    ([viewerIdxF, viewerEye, samplePos, surfNormal, useNormalCheck]: [
+      FloatNode,
+      Vec3Node,
+      Vec3Node,
+      Vec3Node,
+      FloatNode,
+    ]) => {
+      const idxF = viewerIdxF.toVar();
+      const eyeVar = viewerEye
+        .add(vec3(DDA_ORIGIN_BIAS_X, DDA_ORIGIN_BIAS_Y, DDA_ORIGIN_BIAS_Z))
+        .toVar();
+      const delta = samplePos.sub(eyeVar).toVar();
+      const dist = length(delta).toVar();
+      const vis = float(0.0).toVar();
+
+      If(dist.lessThanEqual(0.05), () => {
+        vis.assign(1.0);
+      }).Else(() => {
+        const dir = delta.div(dist).toVar();
+        // Skip surfaces facing strictly away from the observer (e.g. top of a balcony viewed from below!)
+        const ndv = dot(surfNormal, dir.negate());
+        const facing = useNormalCheck.lessThan(0.5).or(ndv.greaterThan(-0.01));
+
+        If(facing, () => {
+          const upRef = select(abs(dir.y).lessThan(0.95), vec3(0.0, 1.0, 0.0), vec3(1.0, 0.0, 0.0));
+          const tangent = normalize(cross(upRef, dir)).toVar();
+          const bitangent = cross(dir, tangent).toVar();
+
+          // Slight grazing slope bias so steep surfaces don't self-shadow on 512×512 texel edges
+          const receiverDist = dist.sub(0.03).toVar();
+          const centerHit = sampleOctAtlasDist(idxF, dir).toVar();
+
+          // Blocker search radius scaled to observer eye radius (0.18 world units), capped tight
+          const searchAng = clamp(float(0.18).div(max(dist, float(0.55))), 0.008, 0.065).toVar();
+          const blockerSum = float(0.0).toVar();
+          const blockerCount = float(0.0).toVar();
+
+          If(centerHit.lessThan(receiverDist), () => {
+            blockerSum.assign(blockerSum.add(centerHit));
+            blockerCount.assign(blockerCount.add(1.0));
+          });
+
+          const d1 = sampleOctAtlasDist(idxF, normalize(dir.add(tangent.mul(searchAng))));
+          If(d1.lessThan(receiverDist), () => {
+            blockerSum.assign(blockerSum.add(d1));
+            blockerCount.assign(blockerCount.add(1.0));
+          });
+          const d2 = sampleOctAtlasDist(idxF, normalize(dir.sub(tangent.mul(searchAng))));
+          If(d2.lessThan(receiverDist), () => {
+            blockerSum.assign(blockerSum.add(d2));
+            blockerCount.assign(blockerCount.add(1.0));
+          });
+          const d3 = sampleOctAtlasDist(idxF, normalize(dir.add(bitangent.mul(searchAng))));
+          If(d3.lessThan(receiverDist), () => {
+            blockerSum.assign(blockerSum.add(d3));
+            blockerCount.assign(blockerCount.add(1.0));
+          });
+          const d4 = sampleOctAtlasDist(idxF, normalize(dir.sub(bitangent.mul(searchAng))));
+          If(d4.lessThan(receiverDist), () => {
+            blockerSum.assign(blockerSum.add(d4));
+            blockerCount.assign(blockerCount.add(1.0));
+          });
+
+          // Fast path 1: no blockers anywhere within observer eye cone -> 100% lit (5 lookups total!)
+          If(blockerCount.lessThan(0.5), () => {
+            vis.assign(1.0);
+          }).Else(() => {
+            const avgBlocker = blockerSum.div(blockerCount);
+            const penumbraAng = clamp(
+              float(0.18)
+                .mul(max(float(0.0), dist.sub(avgBlocker)))
+                .div(max(avgBlocker, float(0.45)).mul(max(dist, float(0.45)))),
+              0.005,
+              0.065
+            ).toVar();
+
+            // Fast path 2: deep inside umbra -> 0.0 immediately
+            If(blockerCount.greaterThan(4.5).and(penumbraAng.lessThanEqual(searchAng)), () => {
+              vis.assign(0.0);
+            }).Else(() => {
+              // Interleaved gradient noise rotates the 13-tap Vogel disk per screen pixel
+              // to eliminate any discrete tap combing while keeping edges silky smooth!
+              const ign = fract(
+                float(52.9829189).mul(
+                  fract(
+                    screenCoordinate.x.mul(0.06711056).add(screenCoordinate.y.mul(0.00583715))
+                  )
+                )
+              );
+              const angle = ign.mul(6.2831853);
+              const ca = cos(angle).toVar();
+              const sa = sin(angle).toVar();
+
+              const litHits = float(0.0).toVar();
+              Loop(13, ({ i }) => {
+                const disk = uVogelDisk.element(i);
+                const rx = disk.x.mul(ca).sub(disk.y.mul(sa));
+                const ry = disk.x.mul(sa).add(disk.y.mul(ca));
+                const tapDir = normalize(
+                  dir
+                    .add(tangent.mul(rx.mul(penumbraAng)))
+                    .add(bitangent.mul(ry.mul(penumbraAng)))
+                );
+                const tapHit = sampleOctAtlasDist(idxF, tapDir);
+                If(tapHit.greaterThanEqual(receiverDist), () => {
+                  litHits.assign(litHits.add(1.0));
+                });
+              });
+              vis.assign(litHits.div(13.0));
+            });
+          });
+        });
+      });
+
+      return vis;
+    }
+  );
+
+  // Single-viewer direct multi-sample soft DDA (for side-by-side comparison in sandbox)
+  const computeSingleViewerSoftLos = Fn(([viewerEye, samplePos]: [Vec3Node, Vec3Node]) => {
+    const eyeVar = viewerEye.toVar();
+    const targetVar = samplePos.toVar();
+    const hits = float(0.0).toVar();
+    const sCount = int(uSoftMode);
+
+    Loop(MAX_SOFT_SAMPLES, ({ i }) => {
+      If(i.greaterThanEqual(sCount), () => {
+        Break();
+      });
+      const sampleOrigin = eyeVar.add(uSoftOffsets.element(i)).toVar();
+      hits.assign(hits.add(traceDdaVisible(sampleOrigin, targetVar)));
+    });
+
+    return hits.div(max(uSoftMode, float(1.0)));
+  });
+
+  // Unified multi-viewer LoS visibility in [0, 1]:
+  // - `uSoftMode < 0.5`: Cached Per-Observer Octahedral Grid-DDA Atlas + PCSS (fast!)
+  // - `uSoftMode >= 0.5`: Direct per-pixel Grid-DDA (`1x`, `5x`, `9x`)
+  const computeMultiViewerSoftLos = Fn(
+    ([samplePos, surfNormal, useNormalCheck]: [Vec3Node, Vec3Node, FloatNode]) => {
+      const targetVar = samplePos.toVar();
+      const normVar = surfNormal.toVar();
+      const checkVar = useNormalCheck.toVar();
+      const combined = float(0.0).toVar();
+      const vCount = int(uViewerCount);
+
+      Loop(MAX_VIEWERS, ({ i }) => {
+        If(i.greaterThanEqual(vCount), () => {
+          Break();
+        });
+        const viewerEye = uViewerPos.element(i).toVar();
+        const viewerIdxF = float(i).toVar();
+        const viewerVis = float(0.0).toVar();
+
+        If(uSoftMode.lessThan(0.5), () => {
+          viewerVis.assign(
+            sampleOctahedralViewerSoftLos(viewerIdxF, viewerEye, targetVar, normVar, checkVar)
+          );
+        }).Else(() => {
+          viewerVis.assign(computeSingleViewerSoftLos(viewerEye, targetVar));
+        });
+
+        combined.assign(float(1.0).sub(float(1.0).sub(combined).mul(float(1.0).sub(viewerVis))));
+        If(combined.greaterThan(0.999), () => {
+          combined.assign(1.0);
+          Break();
+        });
+      });
+
+      return combined;
+    }
+  );
+
+  // Soft visibility from a placed light bulb (used in pure Grid-DDA mode)
+  const computePlacedLightSoftVis = Fn(([lightPos, samplePos]: [Vec3Node, Vec3Node]) => {
+    const lightVar = lightPos.toVar();
+    const targetVar = samplePos.toVar();
+    const hits = float(0.0).toVar();
+    const isSoft = uSoftMode.lessThan(0.5).or(uSoftMode.greaterThan(1.5));
+    const lightSampleCount = select(isSoft, int(5), int(1));
+    const invLightSamples = select(isSoft, float(0.2), float(1.0));
+
+    Loop(5, ({ i }) => {
+      If(i.greaterThanEqual(lightSampleCount), () => {
+        Break();
+      });
+      const sampleOrigin = lightVar.add(uSoftOffsets.element(i).mul(0.55)).toVar();
+      hits.assign(hits.add(traceDdaVisible(sampleOrigin, targetVar)));
+    });
+
+    return hits.mul(invLightSamples);
+  });
+
+  // Offscreen Baker Material: populates all active observer tiles in the 1024×512 (4×2)
+  // octahedral atlas using exact analytical 3D Grid-DDA hit distances (16-bit RGBA8 encoded).
+  // Note: Three.js r188 RenderTarget textures invert V relative to PlaneGeometry's `uv().y`
+  // consistently on both WebGPU and WebGL2, so `bakerV = 1.0 - uv().y` aligns 1:1 with sampling.
+  const octahedralBakerMaterial = new MeshBasicNodeMaterial();
+  octahedralBakerMaterial.colorNode = Fn(() => {
+    const uvC = uv();
+    const bakerV = float(1.0).sub(uvC.y);
+    const col = floor(uvC.x.mul(float(OCT_ATLAS_COLS)));
+    const row = floor(bakerV.mul(float(OCT_ATLAS_ROWS)));
+    const viewerIdx = int(row.mul(float(OCT_ATLAS_COLS)).add(col)).toVar();
+    const vCount = int(uViewerCount);
+
+    const outRgba = vec4(1.0, 0.0, 0.0, 1.0).toVar();
+    If(viewerIdx.lessThan(vCount), () => {
+      const localU = fract(uvC.x.mul(float(OCT_ATLAS_COLS)));
+      const localV = fract(bakerV.mul(float(OCT_ATLAS_ROWS)));
+      const octUV = vec2(localU.mul(2.0).sub(1.0), localV.mul(2.0).sub(1.0));
+      const dir = octDecodeDir(octUV);
+      const eye = uViewerPos.element(viewerIdx).toVar();
+      const hitDist = traceDdaHitDist(eye, dir, float(OCT_MAX_DIST));
+
+      const dNorm = clamp(hitDist.div(float(OCT_MAX_DIST)), 0.0, 1.0);
+      const scaled = dNorm.mul(255.0);
+      const hi = floor(scaled).div(255.0);
+      const lo = fract(scaled);
+      outRgba.assign(vec4(hi, lo, 0.0, 1.0));
+    });
+    return outRgba;
+  })();
 
   // 4x4 ordered Bayer screen-door dither threshold in [0, 1)
   const bayer4x4 = Fn(([px, py]: [FloatNode, FloatNode]) => {
@@ -618,58 +963,54 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
 
       If(useDda, () => {
         const samplePos = positionWorld.add(n.mul(0.03));
+        const losVis = computeMultiViewerSoftLos(samplePos, n, float(1.0));
 
-        const losVisible = float(0.0).toVar();
-        const vCount = int(uViewerCount);
-
-        Loop(MAX_VIEWERS, ({ i }) => {
-          If(i.greaterThanEqual(vCount), () => {
-            Break();
-          });
-          const viewerEye = uViewerPos.element(i);
-          const hitVis = traceDdaVisible(viewerEye, samplePos);
-          If(hitVis.greaterThan(0.5), () => {
-            losVisible.assign(1.0);
-            Break();
-          });
-        });
-
-        // Mode 1: Line-of-Sight Only (white LoS vs pitch-black semantic umbra)
+        // Mode 1: Line-of-Sight Only (soft penumbra transitioning cleanly to pitch-black semantic umbra)
         If(uLightingMode.lessThan(1.5), () => {
-          finalColor.assign(stylized.mul(losVisible));
+          finalColor.assign(stylized.mul(losVis));
         })
           // Mode 2: LoS + Placed Colored Lights (semantic umbra vs dim cool penumbra vs lit colored light)
           .Else(() => {
-            If(losVisible.lessThan(0.5), () => {
+            If(losVis.lessThan(0.001), () => {
               finalColor.assign(vec3(0.0));
             }).Else(() => {
-              const lightAccum = vec3(0.0).toVar();
-              const lCount = int(uLightCount);
+              const penumbra = stylized.mul(vec3(0.19, 0.23, 0.32));
 
-              Loop(MAX_LIGHTS, ({ i }) => {
-                If(i.greaterThanEqual(lCount), () => {
-                  Break();
-                });
-                const lPos = uLightPos.element(i);
-                const lColRad = uLightColorRadius.element(i);
-                const toLight = lPos.sub(samplePos);
-                const lDist = length(toLight);
-                const radius = max(lColRad.w, float(0.1));
+              // In pure Grid-DDA mode (uLosMethod == 0), accumulate soft Grid-DDA colored lights here.
+              // In Hybrid mode (uLosMethod == 2), hardware cubemap PointLights supply the smooth
+              // colored lighting & light bleed (strictly masked by `losVis` in `colorNode` below),
+              // while `emissiveNode` supplies the crisp non-semantic cool penumbra!
+              If(uLosMethod.lessThan(0.5), () => {
+                const lightAccum = vec3(0.0).toVar();
+                const lCount = int(uLightCount);
 
-                If(lDist.lessThan(radius), () => {
-                  const lVis = traceDdaVisible(lPos, samplePos);
-                  If(lVis.greaterThan(0.5), () => {
-                    const lDir = toLight.div(max(lDist, float(0.001)));
-                    const atten = pow(clamp(float(1.0).sub(lDist.div(radius)), 0.0, 1.0), 1.65);
-                    const lambert = max(dot(n, lDir), float(0.28));
-                    lightAccum.assign(lightAccum.add(lColRad.xyz.mul(atten.mul(lambert))));
+                Loop(MAX_LIGHTS, ({ i }) => {
+                  If(i.greaterThanEqual(lCount), () => {
+                    Break();
+                  });
+                  const lPos = uLightPos.element(i).toVar();
+                  const lColRad = uLightColorRadius.element(i).toVar();
+                  const toLight = lPos.sub(samplePos);
+                  const lDist = length(toLight);
+                  const radius = max(lColRad.w, float(0.1));
+
+                  If(lDist.lessThan(radius), () => {
+                    const lVis = computePlacedLightSoftVis(lPos, samplePos);
+                    If(lVis.greaterThan(0.001), () => {
+                      const lDir = toLight.div(max(lDist, float(0.001)));
+                      const atten = pow(clamp(float(1.0).sub(lDist.div(radius)), 0.0, 1.0), 1.65);
+                      const lambert = max(dot(n, lDir), float(0.28));
+                      lightAccum.assign(lightAccum.add(lColRad.xyz.mul(atten.mul(lambert).mul(lVis))));
+                    });
                   });
                 });
-              });
 
-              const penumbra = stylized.mul(vec3(0.19, 0.23, 0.32));
-              const litByPlaced = stylized.mul(lightAccum);
-              finalColor.assign(penumbra.add(litByPlaced));
+                const litByPlaced = stylized.mul(lightAccum);
+                finalColor.assign(penumbra.add(litByPlaced).mul(losVis));
+              }).Else(() => {
+                // Hybrid mode: soft non-semantic cool penumbra gated strictly by soft observer LoS
+                finalColor.assign(penumbra.mul(losVis));
+              });
             });
           });
       });
@@ -683,8 +1024,8 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
     isToken: boolean,
     isTranslucentWall = false,
     isJoint = false
-  ): MeshStandardNodeMaterial => {
-    const mat = new MeshStandardNodeMaterial({
+  ): MeshPhysicalNodeMaterial => {
+    const mat = new MeshPhysicalNodeMaterial({
       roughness: isToken ? 0.42 : 0.78,
       metalness: isToken ? 0.14 : 0.04,
       transparent: isTranslucentWall,
@@ -695,21 +1036,32 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
     const isCubemapOnly = uLightingMode.greaterThan(0.5).and(abs(uLosMethod.sub(1.0)).lessThan(0.25));
     const isHybrid = uLightingMode.greaterThan(0.5).and(uLosMethod.greaterThan(1.5));
 
-    const stippledBase = Fn(() => {
-      applyForegroundStipple(float(isFloor ? 1.0 : 0.0));
-      return baseColorNode;
+    // Shared PBR visibility mask for Hybrid mode:
+    // Strictly 0.0 in out-of-LoS semantic umbra (zeroes BOTH diffuse `colorNode` AND dielectric
+    // specular `specularIntensityNode` so unseen lights behind walls produce 0.0 radiance!),
+    // while in-LoS texels (`losVis > 0`) receive full cubemap lighting including light bleed
+    // spilling through doorways/around corners from unseen lights!
+    const pbrMask = Fn(() => {
+      const mask = float(0.0).toVar();
+      If(isCubemapOnly, () => {
+        mask.assign(1.0);
+      }).ElseIf(isHybrid, () => {
+        const n = normalize(normalWorld);
+        const samplePos = positionWorld.add(n.mul(0.03));
+        mask.assign(computeMultiViewerSoftLos(samplePos, n, float(1.0)));
+      });
+      return mask;
     })();
 
-    mat.colorNode = select(
-      isCubemapOnly,
-      stippledBase,
-      select(isHybrid, stippledBase.mul(0.35), vec3(0.0))
-    );
-    mat.emissiveNode = select(
-      isCubemapOnly,
-      vec3(0.0),
-      select(isHybrid, shaded.mul(0.88), shaded)
-    );
+    mat.colorNode = Fn(() => {
+      applyForegroundStipple(float(isFloor ? 1.0 : 0.0));
+      return baseColorNode.mul(pbrMask);
+    })();
+
+    // Zero BOTH dielectric specular AND metallic reflectance in out-of-LoS Hybrid umbra!
+    mat.specularIntensityNode = pbrMask;
+    mat.metalnessNode = float(isToken ? 0.14 : 0.04).mul(pbrMask);
+    mat.emissiveNode = select(isCubemapOnly, vec3(0.0), shaded);
 
     return mat;
   };
@@ -720,26 +1072,62 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
   const floorJointMaterial = makeSwitchableMaterial(instanceColor, true, false, false, true);
   const translucentWallMaterial = makeSwitchableMaterial(instanceColor, false, false, true, false);
 
+  // Visual light-source fixture material:
+  // Hides out-of-LoS light bulbs in Grid-DDA and Hybrid modes (while the PointLight itself stays active
+  // in the scene so its light bleed into visible texels is still rendered!).
+  const lightFixtureMaterial = new MeshBasicNodeMaterial();
+  lightFixtureMaterial.colorNode = Fn(() => {
+    const outCol = instanceColor.toVar();
+    const useDdaGate = uLightingMode.greaterThan(0.5).and(abs(uLosMethod.sub(1.0)).greaterThan(0.25));
+    If(useDdaGate, () => {
+      const vis = computeMultiViewerSoftLos(positionWorld, vec3(0.0, 1.0, 0.0), float(0.0));
+      Discard(vis.lessThan(0.001));
+      outCol.assign(instanceColor.mul(vis));
+    });
+    return outCol;
+  })();
+
+  // Exact semantic cell visibility check used by parity overlay & offscreen readback:
+  // In octahedral-pcss mode checks exact center-ray octahedral distance (comparing cached atlas vs CPU 1x DDA);
+  // in direct multi-sample modes checks exact multi-sample DDA union vs CPU.
+  const computeSemanticParityGpuVis = Fn(([targetPos]: [Vec3Node]) => {
+    const targetVar = targetPos.toVar();
+    const result = float(0.0).toVar();
+
+    If(uSoftMode.lessThan(0.5), () => {
+      const vCount = int(uViewerCount);
+      Loop(MAX_VIEWERS, ({ i }) => {
+        If(i.greaterThanEqual(vCount), () => {
+          Break();
+        });
+        const eyeVar = uViewerPos.element(i).add(vec3(DDA_ORIGIN_BIAS_X, DDA_ORIGIN_BIAS_Y, DDA_ORIGIN_BIAS_Z)).toVar();
+        const delta = targetVar.sub(eyeVar).toVar();
+        const dist = length(delta).toVar();
+        If(dist.lessThanEqual(0.05), () => {
+          result.assign(1.0);
+          Break();
+        }).Else(() => {
+          const hitDist = sampleOctAtlasDist(float(i), delta.div(dist));
+          If(hitDist.greaterThanEqual(dist.sub(0.035)), () => {
+            result.assign(1.0);
+            Break();
+          });
+        });
+      });
+    }).Else(() => {
+      const softVis = computeMultiViewerSoftLos(targetVar, vec3(0.0, 1.0, 0.0), float(0.0));
+      result.assign(select(softVis.greaterThan(0.001), float(1.0), float(0.0)));
+    });
+
+    return result;
+  });
+
   // 3D Parity Probe Overlay Material:
-  // `aCpuVis` carries CPU semantic visibility; `aProbePos` carries exact cell center so the entire
-  // marker sphere evaluates parity at the exact semantic cell center (zero grazing-rim false positives).
   const parityOverlayMaterial = new MeshBasicNodeMaterial();
   const cpuVisAttr = attribute('aCpuVis', 'float');
   const probePosAttr = attribute('aProbePos', 'vec3');
   parityOverlayMaterial.colorNode = Fn(() => {
-    const gpuVis = float(0.0).toVar();
-    const vCount = int(uViewerCount);
-    Loop(MAX_VIEWERS, ({ i }) => {
-      If(i.greaterThanEqual(vCount), () => {
-        Break();
-      });
-      const hitVis = traceDdaVisible(uViewerPos.element(i), probePosAttr);
-      If(hitVis.greaterThan(0.5), () => {
-        gpuVis.assign(1.0);
-        Break();
-      });
-    });
-
+    const gpuVis = computeSemanticParityGpuVis(probePosAttr);
     const cpuVis = select(cpuVisAttr.greaterThan(0.5), float(1.0), float(0.0));
     const mismatch = abs(gpuVis.sub(cpuVis)).greaterThan(0.5);
     const matchColor = select(
@@ -756,26 +1144,15 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
     const mat = new MeshBasicNodeMaterial();
     mat.colorNode = Fn(() => {
       const targetPos = probeTexNode.sample(uv()).level(mipZero).xyz;
-      const gpuVis = float(0.0).toVar();
-      const vCount = int(uViewerCount);
-      Loop(MAX_VIEWERS, ({ i }) => {
-        If(i.greaterThanEqual(vCount), () => {
-          Break();
-        });
-        const hitVis = traceDdaVisible(uViewerPos.element(i), targetPos);
-        If(hitVis.greaterThan(0.5), () => {
-          gpuVis.assign(1.0);
-          Break();
-        });
-      });
+      const gpuVis = computeSemanticParityGpuVis(targetPos);
       return vec4(gpuVis, gpuVis, gpuVis, 1.0);
     })();
     createdParityReadbackMaterials.push(mat);
     return mat;
   };
 
-  const createdTokenMaterials: MeshStandardNodeMaterial[] = [];
-  const createTokenMaterial = (baseHex: string): MeshStandardNodeMaterial => {
+  const createdTokenMaterials: MeshPhysicalNodeMaterial[] = [];
+  const createTokenMaterial = (baseHex: string): MeshPhysicalNodeMaterial => {
     const c = new THREE.Color(baseHex);
     const mat = makeSwitchableMaterial(vec3(c.r, c.g, c.b), false, true, false);
     createdTokenMaterials.push(mat);
@@ -788,6 +1165,8 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
     wallJointMaterial,
     floorJointMaterial,
     translucentWallMaterial,
+    lightFixtureMaterial,
+    octahedralBakerMaterial,
     parityOverlayMaterial,
     createParityReadbackMaterial,
     createTokenMaterial,
@@ -797,6 +1176,8 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
       wallJointMaterial.dispose();
       floorJointMaterial.dispose();
       translucentWallMaterial.dispose();
+      lightFixtureMaterial.dispose();
+      octahedralBakerMaterial.dispose();
       parityOverlayMaterial.dispose();
       for (const m of createdParityReadbackMaterials) {
         m.dispose();

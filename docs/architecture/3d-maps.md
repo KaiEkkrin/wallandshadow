@@ -25,11 +25,11 @@ This ADR locks in the core rendering, LoS, projection, shading, and token-asset 
 | Area | Decision | Key Reason |
 | --- | --- | --- |
 | **Rendering Stack** | Three.js `0.188+` **`WebGPURenderer`** (`three/webgpu`) + **TSL** (`three/tsl`), imperative engine behind React wrapper | Native WebGPU + automatic WebGL2 fallback from a single TSL shader graph; zero R3F overhead; shared TypeScript data model with Hono server |
-| **Semantic LoS & Lighting** | **Analytical 3D Grid-DDA in TSL** (`square3d` 3-slab Amanatides-Woo + `hex3d` 4-slab Hex-Prism DDA) backed by a packed 2-bit RGBA8 `DataTexture`, paired with identical CPU DDA | **100% CPU-vs-GPU semantic parity** (zero mismatches across all test scenes), zero shadow-bias leaks, single-pass scaling to 8 viewers + 16 colored lights (`2.12 ms` uncapped on RX 9070), 128 KB GPU footprint for 64×64×8 maps |
+| **Semantic LoS & Soft Shadows** | **Cached Per-Observer Analytical Grid-DDA Octahedral Hit-Distance Atlas** (`512×512` × 8 observers in one `2048×1024` 16-bit RGBA8 atlas, baked only on observer move / wall edit) + **IGN-rotated 13-tap Vogel-disk PCSS** + back-face early-out, paired with **Hybrid** LoS-masked cubemap lighting | **7×–10.7× faster than 9× multi-sample DDA** (`2.45 ms` vs `17.39 ms` on Stress Square 8-viewer; `1.89 ms` on Stress Hex — faster than 1× Hard DDA!), band-free distance-widening soft penumbra, **100% CPU-vs-GPU semantic parity**, zero shadow-bias leaks, zero out-of-LoS light leaks while preserving doorway light bleed |
 | **Face Occupancy Encoding** | 2 bits per canonical face (`0 = empty`, `1 = solid`, `2 = reserved translucent`) packed into `sizeX × (sizeY * sizeZ)` RGBA8 texture + infinite `Y=0` `defaultFloor` rule with explicit holes | Works identically on WebGPU WGSL and WebGL2 GLSL via `.level(0)` sampling; preserves forward compatibility for future windowed/translucent walls without committing to them in Phase 1 |
 | **Projection Defaults** | **Diablo Persp (`32°` FOV, `50°` pitch)** and **Top-Down** locked as the two production camera modes (`Diablo Ortho` and `Free` retained in sandbox for reference) | Clear multi-level depth separation (pits, balconies, towers) without wide-angle distortion; strict top-down for tactical overview |
-| **Foreground Occlusion Aid** | **4×4 Ordered Bayer Screen-Door Stippling** in TSL: **Corridor (+50% fixed)**, **Corridor (50% View)** (zoom-proportional ~50% viewport-area cone), and **Y-Slice** | Zero alpha-sorting artifacts, strictly visual (never alters DDA occupancy or leaks out-of-LoS geometry); viewport-proportional cone stays usable when zoomed out |
-| **Wall & Floor Geometry** | **Disjoint Panel + Edge-Beam + Corner-Joint** decomposition (`geometryBuilder3d.ts`) — Cartesian `J/I` cube partition for `square3d`, equilateral-triangle vertex prisms (`r = t / √3`) for `hex3d` | Mathematically zero overlapping volume (zero z-fighting or crossed-over geometry at any zoom) and zero corner pinholes across every possible 3D wall/floor junction |
+| **Foreground Occlusion Aid** | **4×4 Ordered Bayer Screen-Door Stippling** in TSL: **Corridor (+50% fixed)** locked as default, with **Y-Slice** retained as a selectable helper | Zero alpha-sorting artifacts, strictly visual (never alters DDA occupancy or leaks out-of-LoS geometry) |
+| **Wall & Floor Geometry** | **Disjoint Panel + Edge-Beam + Corner-Joint** decomposition (`geometryBuilder3d.ts`) with **`Y = vy` half-slab level isolation** — Cartesian `J/I` cube partition for `square3d`, equilateral-triangle vertex prisms (`r = t / √3`) for `hex3d` | Mathematically zero overlapping volume (zero z-fighting or crossed-over geometry at any zoom), zero corner pinholes across all 3D junctions, and zero vertical-wall color bleed onto upper floors or lower ceiling undersides |
 | **Stylized Look** | **Tabletop Diorama** default (angled warm key + cool fill + hemisphere + orientation contrast + base cavity AO + beveled edge accents), with **Luminous Rim / Reverse-AO** and **Toon / Ink-Edge** presets | High contrast and unambiguous wall/floor orientation in "see-everything" mode with basic instanced geometry and zero decorative clutter |
 | **Token Pipeline** | Standard **glTF 2.0 `.glb`** loaded via `GLTFLoader` with named **`AnchorSphere`** node + screen-space circular sprite projection; sizes `1..4` (`size` cells tall; cell-anchored for `1,3`, vertex-anchored for `2,4`) | Artists can author miniature pieces in Blender around an `AnchorSphere` with zero custom code |
 
@@ -95,20 +95,38 @@ Measured via `/dev/3d-sandbox` automated benchmark suite inside the AMD GPU dev 
 
 #### WebGPU Backend (`WebGPURenderer` native, non-overlapping disjoint geometry)
 
-| Scenario | Grid | Mode | LoS Method | Uncapped GPU (ms) | Draw Calls | Instances (W+J / F+J) | CPU/GPU Parity |
-| --- | --- | --- | --- | ---: | ---: | ---: | --- |
-| Square Keep — See-Everything (Diorama) | `square3d` | `see-everything` | `grid-dda` | **0.29** | 19 | 809 / 980 | 16/16 (100%) |
-| Square Keep — LoS Only (4 viewers) | `square3d` | `los-only` | `grid-dda` | **0.64** | 20 | 809 / 980 | 16/16 (100%) |
-| Square Keep — LoS Only (4 viewers) | `square3d` | `los-only` | `cubemap-shadows` | **1.63** | 22 | 809 / 980 | 16/16 (100%) |
-| Square Keep — LoS + 4 Colored Lights | `square3d` | `los-and-lights` | `grid-dda` | **0.91** | 23 | 809 / 980 | 16/16 (100%) |
-| Hex Citadel — LoS Only (4 viewers) | `hex3d` | `los-only` | `grid-dda` | **0.56** | 21 | 554 / 715 | 14/14 (100%) |
-| Occlusion Gauntlet — Edge-Case Torture | `square3d` | `los-only` | `grid-dda` | **0.47** | 15 | 969 / 940 | 41/41 (100%) |
-| Stress Square 48×48×5 (8 viewers) | `square3d` | `los-only` | `grid-dda` | **2.08** | 21 | 8,888 / 14,952 | 49/49 (100%) |
-| Stress Square 48×48×5 (16 lights) | `square3d` | `los-and-lights` | `cubemap-shadows` | **1.93** | 22 | 8,888 / 14,952 | 49/49 (100%) |
-| Stress Square 48×48×5 (8 viewers + 16 lights) | `square3d` | `los-and-lights` | `grid-dda` | **4.09** | 22 | 8,888 / 14,952 | 49/49 (100%) |
-| Stress Hex R=16 (8 viewers) | `hex3d` | `los-only` | `grid-dda` | **2.41** | 28 | 2,265 / 5,113 | 12/12 (100%) |
+##### Soft Shadow Strategy Comparison (RX 9070 WebGPU, Uncapped GPU ms)
 
-> **WebGPU Device Limit Note for 16 Shadow-Casting Lights (Cubemap / Hybrid):** WebGPU's conservative default `maxSampledTexturesPerShaderStage` / `maxSamplersPerShaderStage` is `16`, which 16 shadow-casting `PointLight`s + `uOccTex` exceeds (`18 > 16`). `Sandbox3DEngine` inspects `adapter.limits` before `renderer.init()` and requests up to `32` sampled textures/samplers via `requiredLimits` (RADV supports `48`), while gracefully capping `castShadow` on WebGL2 / strict-16 devices so all 16 lights still illuminate with zero pipeline validation errors.
+| Scenario | 1× Hard DDA | 9× Multi-Sample DDA | **Cached Octahedral PCSS (512×512)** | Speedup vs 9× Multi | CPU/GPU Parity |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Square Keep — LoS Only (4 viewers) | 0.64 ms | 3.16 ms | **1.06 ms** | **3.0×** | 16/16 (100%) |
+| Hex Citadel — LoS Only (4 viewers) | 0.56 ms | 3.49 ms | **0.73 ms** | **4.8×** | 14/14 (100%) |
+| Occlusion Gauntlet — LoS Parity | 0.47 ms | 2.46 ms | **1.08 ms** | **2.3×** | 41/41 (100%) |
+| Stress Square 48×48×5 — Grid-DDA (8 viewers) | 2.08 ms | 17.39 ms | **2.45 ms** | **7.1×** | 49/49 (100%) |
+| Stress Square 48×48×5 — Hybrid (8 viewers + 16 lights) | — | 43.04 ms | **6.05 ms** | **7.1×** | 49/49 (100%) |
+| Stress Hex R=16 — 4-Slab Hex DDA (8 viewers) | 2.41 ms | 20.17 ms | **1.89 ms** | **10.7×** | 12/12 (100%) |
+
+##### Full 11-Case Benchmark Suite (Cached Octahedral PCSS, WebGPU)
+
+| Scenario | Grid | Mode | LoS Method | Uncapped GPU (ms) | Draw Calls | CPU/GPU Parity |
+| --- | --- | --- | --- | ---: | ---: | --- |
+| Square Keep — See-Everything (Diorama) | `square3d` | `see-everything` | `grid-dda` | **0.32** | 19 | 16/16 (100%) |
+| Square Keep — LoS Only (4 viewers) | `square3d` | `los-only` | `grid-dda` | **1.06** | 20 | 16/16 (100%) |
+| Square Keep — LoS Only (4 viewers) | `square3d` | `los-only` | `cubemap-shadows` | **0.85** | 22 | 16/16 (100%) |
+| Square Keep — LoS + 4 Colored Lights | `square3d` | `los-and-lights` | `grid-dda` | **2.02** | 23 | 16/16 (100%) |
+| Hex Citadel — LoS Only (4 viewers) | `hex3d` | `los-only` | `grid-dda` | **0.73** | 21 | 14/14 (100%) |
+| Occlusion Gauntlet — Edge-Case Torture | `square3d` | `los-only` | `grid-dda` | **1.08** | 15 | 41/41 (100%) |
+| Stress Square 48×48×5 (8 viewers) | `square3d` | `los-only` | `grid-dda` | **2.45** | 21 | 49/49 (100%) |
+| Stress Square 48×48×5 (16 lights) | `square3d` | `los-and-lights` | `cubemap-shadows` | **2.16** | 22 | 49/49 (100%) |
+| Stress Square 48×48×5 (8 viewers + 16 lights) | `square3d` | `los-and-lights` | `grid-dda` | **4.01** | 22 | 49/49 (100%) |
+| Stress Square 48×48×5 (8 viewers + 16 lights) | `square3d` | `los-and-lights` | `hybrid` | **6.05** | 22 | 49/49 (100%) |
+| Stress Hex R=16 (8 viewers) | `hex3d` | `los-only` | `grid-dda` | **1.89** | 28 | 12/12 (100%) |
+
+> **Cached Octahedral Atlas + Hybrid LoS Architecture:**
+> - **Baking:** All 8 observers pack into a single `2048×1024` (4×2 tiles of `512×512`) `RGBA8` `RenderTarget` storing 16-bit analytical Grid-DDA wall-hit distances (`±0.001` world-unit precision across `0..64` units; works on 100% of WebGPU and WebGL2 GPUs without float-RT extensions). The atlas bakes ONCE when an observer moves or a wall changes and costs `0.00 ms` on every camera orbit/pan/zoom frame.
+> - **Filtering:** Each fragment skips back-facing observers (`dot(n, eye - pos) < -0.01`, eliminating grazing balcony/ceiling self-shadowing), runs a 5-tap blocker search in 3D tangent space (seam-free across octahedral folds!), and near shadow edges evaluates a 13-tap interleaved-gradient-noise-rotated Vogel-disk PCSS filter whose angular width scales with `(dist - blockerDist) / (blockerDist * dist)`. Only full umbra (`0.0`) is semantic; penumbra (`> 0.0`) is non-semantic.
+> - **Hybrid LoS Masking:** Using `MeshPhysicalNodeMaterial`, `Hybrid` mode multiplies `colorNode`, `specularIntensityNode`, and `metalnessNode` by `losVis` (and discards out-of-LoS light fixture crystals), guaranteeing `rgb(0, 0, 0)` pitch-black umbra in unseen rooms while keeping unseen `PointLight`s active in the scene so their light bleed spilling through doorways and around corners into in-LoS texels renders naturally.
+> - **WebGPU Device Limit Note for 16 Shadow-Casting Lights (Cubemap / Hybrid):** WebGPU's conservative default `maxSampledTexturesPerShaderStage` / `maxSamplersPerShaderStage` is `16`, which 16 shadow-casting `PointLight`s + occupancy/octahedral textures exceeds. `Sandbox3DEngine` inspects `adapter.limits` before `renderer.init()` and requests up to `32` sampled textures/samplers via `requiredLimits` (RADV supports `48`), while gracefully capping `castShadow` on WebGL2 / strict-16 devices so all 16 lights still illuminate with zero pipeline validation errors.
 
 #### WebGL2 Fallback Backend (`WebGPURenderer({ forceWebGL: true })`)
 
@@ -147,10 +165,10 @@ Based on shader throughput ratios (RX 9070 vs. RX 570 ~4–5×, vs. Vega 8 APU ~
 
 ### Foreground Screen-Door Stippling
 - Implemented via a 4×4 ordered Bayer dither threshold in `screenCoordinate.xy` using TSL `Discard(...)`.
-- **Supported modes:**
-  - **`corridor` (Fixed +50% wider):** World-space sightline corridor from camera to `uTargetPos` (`smoothstep(1.72, 3.98, radialDist)`), fading foreground walls/tokens closer than `uTargetPos` while keeping the `Y <= targetY` floor solid.
-  - **`corridor-50` (50% Viewport Area):** Zoom-proportional perspective cone evaluated in normalized viewport coordinates (`||(viewportUV - 0.5) * 2|| <= √(2/π) ≈ 0.798`), keeping the cleared foreground opening at ~50% of the visible screen area even when zoomed far out on large maps.
-  - **`y-slice`:** Fades geometry strictly above `targetY + 0.95` (selectable helper, especially effective in `top-down` view).
+- **Locked-in production settings:**
+  - **`corridor` (Fixed +50% wider — default):** World-space sightline corridor from camera to `uTargetPos` (`smoothstep(1.72, 3.98, radialDist)`), fading foreground walls/tokens closer than `uTargetPos` while keeping the `Y <= targetY` floor solid.
+  - **`y-slice` (selectable helper):** Fades geometry strictly above `targetY + 0.95` (especially effective in `top-down` view).
+- `corridor-50` and `depth-plane` remain in `/dev/3d-sandbox` for reference.
 - **Invariant:** Stippling is strictly a fragment-display aid; it never modifies the occupancy texture, never reveals out-of-LoS geometry, and never affects move legality.
 
 ---
@@ -174,7 +192,8 @@ Based on shader throughput ratios (RX 9070 vs. RX 570 ~4–5×, vs. Vega 8 APU ~
     - Inset vertical hex wall panels of width `W_hex = (1 - t) / √3` and height `1 - t`, and inset pointy-top hex floor tiles of radius `R' = (1 - t) / √3` and thickness `t`.
     - Horizontal hex-edge beams (`W_hex × t × t`) emitted whenever `>= 1` of the 4 incident faces exists (all **15 non-empty subsets**).
     - Exact **equilateral-triangle prisms** (`CylinderGeometry(t / √3, t / √3, h, 3)`) at both canonical hex vertex sublattices (`V_A` yaw `0`, `V_B` yaw `π`): flat side width equals `t`, apothem equals `h / √3`, meeting all 3 incident 120° walls and 3 hex floors flush to machine precision. Covers all **7 non-empty vertical-vertex wall subsets** and all **511 non-empty 3D hex corner subsets** (6 walls + 3 floors).
-  - **Result:** Proven `0.0` overlap volume in `was-web/unit/three3dJoints.test.ts` across all enumerated subsets and full scenes, zero corner pinholes at any zoom level, rendered in ~20 instanced draw calls total.
+  - **Y-Level Semantic Isolation (`Y = vy` Half-Slab Split):** Every horizontal edge beam and 3D corner joint at elevation `vy` splits into an upper half (`[vy, vy+h]`, seeing only walls at `y = vy` and floors at `vy`) and a lower half (`[vy-h, vy]`, seeing only walls at `y = vy-1` and floors at `vy`), merging into a single `t`-thick piece whenever both halves share the same bucket & color. This guarantees vertical walls on a lower level NEVER reveal themselves on the floor above, and walls above NEVER reveal themselves on the ceiling underside below.
+  - **Result:** Proven `0.0` overlap volume and strict floor/ceiling level isolation in `was-web/unit/three3dJoints.test.ts` across all enumerated subsets and full scenes, zero corner pinholes at any zoom level, rendered in ~20 instanced draw calls total.
 
 ---
 

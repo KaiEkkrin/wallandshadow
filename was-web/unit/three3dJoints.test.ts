@@ -119,8 +119,9 @@ describe('Non-overlapping 3D wall & floor geometry decomposition', () => {
     }
   });
 
-  it('enumerates all 16 horizontal-edge subsets (walls + floors) in square3d with zero overlap', () => {
-    // The 4 faces incident to horizontal X-edge at (x in 0..1, y=0, z=0)
+  it('enumerates all 16 horizontal-edge subsets (walls + floors) in square3d with Y-level isolation and zero overlap', () => {
+    // The 4 faces incident to horizontal X-edge at (x in 0..1, y=0, z=0):
+    // bit 0: upper wall (y=0), bit 1: lower wall (y=-1), bit 2: floor front, bit 3: floor back
     const incident: readonly FacePlacement3D[] = [
       { coord: { x: 0, y: 0, z: 0 }, channel: 'f1', occupancy: 1 },
       { coord: { x: 0, y: -1, z: 0 }, channel: 'f1', occupancy: 1 },
@@ -143,25 +144,42 @@ describe('Non-overlapping 3D wall & floor geometry decomposition', () => {
       );
       const geom = buildNonOverlappingGeometry(grid, { x: 2, y: 1, z: 2 }, subset);
 
-      const hasWall = (mask & 0b0011) !== 0;
+      const hasUpperWall = (mask & 0b0001) !== 0;
+      const hasLowerWall = (mask & 0b0010) !== 0;
       const hasFloor = (mask & 0b1100) !== 0;
-      const matchWallEdge = geom.wallBoxJoints.filter(
-        (j) =>
-          Math.abs(j.center.x - 0.5) < 1e-6 &&
-          Math.abs(j.center.y - 0) < 1e-6 &&
-          Math.abs(j.center.z - 0) < 1e-6
-      );
-      const matchFloorEdge = geom.floorBoxJoints.filter(
-        (j) =>
-          Math.abs(j.center.x - 0.5) < 1e-6 &&
-          Math.abs(j.center.y - 0) < 1e-6 &&
-          Math.abs(j.center.z - 0) < 1e-6
-      );
 
-      expect(matchWallEdge).toHaveLength(hasWall ? 1 : 0);
-      expect(matchFloorEdge).toHaveLength(!hasWall && hasFloor ? 1 : 0);
+      const atEdge = (list: typeof geom.wallBoxJoints) =>
+        list.filter(
+          (j) =>
+            Math.abs(j.center.x - 0.5) < 1e-6 &&
+            Math.abs(j.center.z - 0) < 1e-6 &&
+            Math.abs(j.center.y) <= HALF_THICKNESS
+        );
+
+      const wallPieces = atEdge(geom.wallBoxJoints);
+      const floorPieces = atEdge(geom.floorBoxJoints);
+
+      // Key semantic isolation invariant:
+      // - Upper surface (y > 0) MUST be floor-colored whenever a floor exists and NO upper wall exists,
+      //   even when a lower wall is directly underneath!
+      if (hasFloor && !hasUpperWall && hasLowerWall) {
+        expect(floorPieces.some((p) => p.center.y > 0)).toBe(true);
+        expect(wallPieces.some((p) => p.center.y > 0)).toBe(false);
+        expect(wallPieces.some((p) => p.center.y < 0)).toBe(true);
+      }
+      // - Lower surface / ceiling underside (y < 0) MUST be floor-colored whenever a floor exists
+      //   and NO lower wall exists, even when an upper wall stands directly on top!
+      if (hasFloor && hasUpperWall && !hasLowerWall) {
+        expect(floorPieces.some((p) => p.center.y < 0)).toBe(true);
+        expect(wallPieces.some((p) => p.center.y < 0)).toBe(false);
+        expect(wallPieces.some((p) => p.center.y > 0)).toBe(true);
+      }
+      if (!hasUpperWall && !hasLowerWall && !hasFloor) {
+        expect(wallPieces).toHaveLength(0);
+        expect(floorPieces).toHaveLength(0);
+      }
+
       grid.dispose();
-
       assertNoSquareOverlaps(subset, false);
     }
   });

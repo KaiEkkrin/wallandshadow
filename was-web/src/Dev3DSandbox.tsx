@@ -13,6 +13,7 @@ import {
   RendererBackendMode,
   SandboxConfig,
   ScenePresetId,
+  SoftLosMode,
   StippleMode,
   StylizedMode,
 } from './models/three3d/types';
@@ -28,7 +29,8 @@ const DEFAULT_CONFIG: SandboxConfig = {
   scene: 'square-rooms',
   style: 'diorama',
   lighting: 'see-everything',
-  losMethod: 'grid-dda',
+  losMethod: 'hybrid',
+  softLosMode: 'octahedral-pcss',
   camera: 'diablo-persp',
   fov: 32,
   pitchDeg: 50,
@@ -47,6 +49,7 @@ const VALID_SCENES = new Set<string>(SCENE_PRESET_IDS);
 const VALID_STYLES = new Set<string>(['diorama', 'toon', 'luminous', 'clay']);
 const VALID_LIGHTING = new Set<string>(['see-everything', 'los-only', 'los-and-lights']);
 const VALID_LOS = new Set<string>(['grid-dda', 'cubemap-shadows', 'hybrid']);
+const VALID_SOFT = new Set<string>(['octahedral-pcss', 'dda-1x', 'dda-5x', 'dda-9x']);
 const VALID_CAMERA = new Set<string>(['diablo-persp', 'diablo-ortho', 'top-down', 'free']);
 const VALID_STIPPLE = new Set<string>(['corridor', 'corridor-50', 'depth-plane', 'y-slice', 'off']);
 const VALID_BACKEND = new Set<string>(['webgpu', 'webgl2']);
@@ -71,6 +74,12 @@ function parseInitialConfig(): SandboxConfig {
   const scene: ScenePresetId =
     sceneParam && VALID_SCENES.has(sceneParam) ? (sceneParam as ScenePresetId) : DEFAULT_CONFIG.scene;
 
+  const softParam = params.get('soft');
+  const softLosMode: SoftLosMode =
+    softParam && VALID_SOFT.has(softParam)
+      ? (softParam as SoftLosMode)
+      : DEFAULT_CONFIG.softLosMode;
+
   return {
     scene,
     style:
@@ -81,6 +90,7 @@ function parseInitialConfig(): SandboxConfig {
         : DEFAULT_CONFIG.lighting,
     losMethod:
       losParam && VALID_LOS.has(losParam) ? (losParam as LosMethod) : DEFAULT_CONFIG.losMethod,
+    softLosMode,
     camera:
       camParam && VALID_CAMERA.has(camParam) ? (camParam as CameraMode) : DEFAULT_CONFIG.camera,
     fov: num('fov', DEFAULT_CONFIG.fov),
@@ -109,6 +119,7 @@ function syncConfigToUrl(cfg: SandboxConfig): void {
   params.set('style', cfg.style);
   params.set('lighting', cfg.lighting);
   params.set('losMethod', cfg.losMethod);
+  params.set('soft', cfg.softLosMode);
   params.set('camera', cfg.camera);
   params.set('fov', String(cfg.fov));
   params.set('pitch', String(cfg.pitchDeg));
@@ -513,6 +524,29 @@ function Dev3DSandbox() {
               ))}
             </div>
 
+            <div className="sandbox3d-section-title" style={{ marginTop: 4 }}>
+              Grid-DDA Soft Shadows (Non-Semantic Penumbra)
+            </div>
+            <div className="sandbox3d-btn-group">
+              {(
+                [
+                  ['octahedral-pcss', 'Octahedral PCSS'],
+                  ['dda-1x', '1× Hard'],
+                  ['dda-5x', '5× Multi'],
+                  ['dda-9x', '9× Multi'],
+                ] as const
+              ).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  className={`sandbox3d-btn ${config.softLosMode === mode ? 'active' : ''}`}
+                  onClick={() => applyUpdate({ softLosMode: mode })}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
             <div className="sandbox3d-row">
               <span>Viewers: {config.viewerCount}</span>
               <input
@@ -589,7 +623,7 @@ function Dev3DSandbox() {
               <span>Pitch: {config.pitchDeg}°</span>
               <input
                 type="range"
-                min={20}
+                min={config.camera === 'free' ? -75 : 20}
                 max={85}
                 value={config.pitchDeg}
                 disabled={config.camera === 'top-down'}

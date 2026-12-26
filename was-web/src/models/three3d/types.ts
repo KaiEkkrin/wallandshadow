@@ -79,6 +79,7 @@ export type LightingMode = 'see-everything' | 'los-only' | 'los-and-lights';
 export type LosMethod = 'grid-dda' | 'cubemap-shadows' | 'hybrid';
 export type CameraMode = 'diablo-persp' | 'diablo-ortho' | 'top-down' | 'free';
 export type StippleMode = 'corridor' | 'corridor-50' | 'depth-plane' | 'y-slice' | 'off';
+export type SoftLosMode = 'octahedral-pcss' | 'dda-1x' | 'dda-5x' | 'dda-9x';
 export type RendererBackendMode = 'webgpu' | 'webgl2';
 
 export type ScenePresetId =
@@ -109,6 +110,7 @@ export interface SandboxConfig {
   readonly style: StylizedMode;
   readonly lighting: LightingMode;
   readonly losMethod: LosMethod;
+  readonly softLosMode: SoftLosMode;
   readonly camera: CameraMode;
   readonly fov: number;
   readonly pitchDeg: number;

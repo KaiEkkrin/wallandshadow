@@ -71,7 +71,9 @@ export class CameraController3D {
   }): void {
     this._mode = params.mode;
     this._fov = THREE.MathUtils.clamp(params.fov, 15, 75);
-    this._pitchDeg = THREE.MathUtils.clamp(params.pitchDeg, 12, 89);
+    // Allow Free camera to pitch below horizontal (down to -75°) to inspect ceiling undersides!
+    const minPitch = params.mode === 'free' ? -75 : 12;
+    this._pitchDeg = THREE.MathUtils.clamp(params.pitchDeg, minPitch, 89);
     this._yawDeg = params.yawDeg;
     this._zoom = THREE.MathUtils.clamp(params.zoom, 5, 65);
     if (params.target) {
@@ -88,7 +90,7 @@ export class CameraController3D {
   orbitBy(deltaYawDeg: number, deltaPitchDeg: number): void {
     this._yawDeg = (this._yawDeg + deltaYawDeg) % 360;
     if (this._mode === 'free') {
-      this._pitchDeg = THREE.MathUtils.clamp(this._pitchDeg + deltaPitchDeg, 10, 88);
+      this._pitchDeg = THREE.MathUtils.clamp(this._pitchDeg + deltaPitchDeg, -75, 88);
     } else if (this._mode === 'diablo-persp' || this._mode === 'diablo-ortho') {
       this._pitchDeg = THREE.MathUtils.clamp(this._pitchDeg + deltaPitchDeg, 28, 72);
     }

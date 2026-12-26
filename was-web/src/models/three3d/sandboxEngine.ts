@@ -46,11 +46,15 @@ import {
 import {
   MAX_LIGHTS,
   MAX_VIEWERS,
+  OCT_ATLAS_HEIGHT,
+  OCT_ATLAS_WIDTH,
   SandboxShaderUniforms,
   createSandboxMaterialBundle,
   createSandboxUniforms,
   lightingModeToIndex,
   losMethodToIndex,
+  softLosModeToCpuSamples,
+  softLosModeToUniform,
   stippleModeToIndex,
   styleModeToIndex,
 } from './materials3d';
@@ -154,6 +158,11 @@ export class Sandbox3DEngine {
   private _config: SandboxConfig;
   private _sceneDef: SandboxSceneDefinition;
   private _occupancyGrid: OccupancyGrid3D | null = null;
+  private _octAtlasRt: THREE.RenderTarget | null = null;
+  private _octBakeScene: THREE.Scene | null = null;
+  private _octBakeCam: THREE.OrthographicCamera | null = null;
+  private _octBakeQuadGeom: THREE.BufferGeometry | null = null;
+  private _octAtlasDirty = true;
   private _uniforms: SandboxShaderUniforms | null = null;
   private _materials: ReturnType<typeof createSandboxMaterialBundle> | null = null;
   private _templates: Record<TokenModelKind, LoadedTokenTemplate> | null = null;
@@ -447,6 +456,18 @@ export class Sandbox3DEngine {
       this._occupancyGrid = null;
     }
 
+    if (this._octAtlasRt) {
+      this._octAtlasRt.dispose();
+      this._octAtlasRt = null;
+    }
+    if (this._octBakeQuadGeom) {
+      this._octBakeQuadGeom.dispose();
+      this._octBakeQuadGeom = null;
+    }
+    this._octBakeScene = null;
+    this._octBakeCam = null;
+    this._octAtlasDirty = true;
+
     this._uniforms = null;
   }
 
@@ -464,10 +485,35 @@ export class Sandbox3DEngine {
     );
     this._occupancyGrid = grid;
 
-    const uniforms = createSandboxUniforms(grid);
+    // 1024×512 (4×2 tiles of 256×256) cached analytical Grid-DDA octahedral hit-distance atlas
+    const octRt = new THREE.RenderTarget(OCT_ATLAS_WIDTH, OCT_ATLAS_HEIGHT, {
+      minFilter: THREE.NearestFilter,
+      magFilter: THREE.NearestFilter,
+      format: THREE.RGBAFormat,
+      type: THREE.UnsignedByteType,
+      depthBuffer: false,
+      stencilBuffer: false,
+      generateMipmaps: false,
+    });
+    octRt.texture.wrapS = THREE.ClampToEdgeWrapping;
+    octRt.texture.wrapT = THREE.ClampToEdgeWrapping;
+    octRt.texture.colorSpace = THREE.NoColorSpace;
+    this._octAtlasRt = octRt;
+    this._octAtlasDirty = true;
+
+    const uniforms = createSandboxUniforms(grid, octRt.texture);
     this._uniforms = uniforms;
     const materials = createSandboxMaterialBundle(uniforms);
     this._materials = materials;
+
+    // Offscreen quad scene used to bake the octahedral atlas ONLY when observers or walls change
+    const bakeGeom = new THREE.PlaneGeometry(2, 2);
+    this._octBakeQuadGeom = bakeGeom;
+    const bakeMesh = new THREE.Mesh(bakeGeom, materials.octahedralBakerMaterial);
+    const bakeScene = new THREE.Scene();
+    bakeScene.add(bakeMesh);
+    this._octBakeScene = bakeScene;
+    this._octBakeCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color('#0c101a');
@@ -656,13 +702,15 @@ export class Sandbox3DEngine {
       }
     }
 
-    // 8. Build visual light fixtures + hardware cubemap PointLights (all MAX_LIGHTS = 16 supported!)
+    // 8. Build visual light fixtures (LoS-gated so out-of-LoS bulbs don't show in darkness)
     const lightFixtureGeom = new THREE.OctahedronGeometry(0.14, 0);
     this._ownedGeometries.push(lightFixtureGeom);
-    const lightFixtureMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
-    this._ownedMaterials.push(lightFixtureMat);
     if (def.lights.length > 0) {
-      const fixtureMesh = new THREE.InstancedMesh(lightFixtureGeom, lightFixtureMat, def.lights.length);
+      const fixtureMesh = new THREE.InstancedMesh(
+        lightFixtureGeom,
+        materials.lightFixtureMaterial,
+        def.lights.length
+      );
       for (let i = 0; i < def.lights.length; i++) {
         const l = def.lights[i];
         const cellOrigin = cellCenterToWorld(def.gridType, l.coord);
@@ -780,23 +828,35 @@ export class Sandbox3DEngine {
     uniforms.uStyleMode.value = styleModeToIndex(this._config.style);
     uniforms.uLightingMode.value = lightingModeToIndex(this._config.lighting);
     uniforms.uLosMethod.value = losMethodToIndex(this._config.losMethod);
+    uniforms.uSoftMode.value = softLosModeToUniform(this._config.softLosMode);
     uniforms.uStippleMode.value = stippleModeToIndex(this._config.stipple);
 
-    // Populate active viewers
+    // Populate active viewers & invalidate octahedral atlas if viewer count or any position changed
     const viewerTokens = def.tokens.filter((t) => t.isViewer);
     const activeViewerCount = Math.min(
       MAX_VIEWERS,
       Math.max(1, Math.min(this._config.viewerCount, viewerTokens.length || 1))
     );
     const viewerArr = uniforms.uViewerPos.array as THREE.Vector3[];
+    let viewersChanged = uniforms.uViewerCount.value !== activeViewerCount;
     this._viewerEyes = [];
     for (let i = 0; i < activeViewerCount; i++) {
       const tok = viewerTokens[i % viewerTokens.length];
       const eye = getTokenEyeWorldPosition(def.gridType, tok.anchor, tok.size);
+      if (
+        Math.abs(viewerArr[i].x - eye.x) > 1e-5 ||
+        Math.abs(viewerArr[i].y - eye.y) > 1e-5 ||
+        Math.abs(viewerArr[i].z - eye.z) > 1e-5
+      ) {
+        viewersChanged = true;
+      }
       viewerArr[i].set(eye.x, eye.y, eye.z);
       this._viewerEyes.push(eye);
     }
     uniforms.uViewerCount.value = activeViewerCount;
+    if (viewersChanged) {
+      this._octAtlasDirty = true;
+    }
 
     // Populate active placed lights
     const activeLightCount = Math.min(
@@ -848,14 +908,16 @@ export class Sandbox3DEngine {
         const lz = def.gridType === 'square3d' ? l.coord.z + l.offset[2] : cellOrigin.z + l.offset[2];
         pl.position.set(lx, ly, lz);
         pl.color.set(l.colour);
-        pl.intensity = this._config.losMethod === 'cubemap-shadows' ? 18 : 6;
+        // Full bright cubemap intensity in both Cubemap Shadows & Hybrid (Hybrid strictly gates
+        // out-of-LoS texels to 0 in `colorNode` while preserving in-LoS light bleed!)
+        pl.intensity = this._config.losMethod === 'cubemap-shadows' ? 18 : 16;
         pl.distance = l.radius * 1.4;
         pl.visible = true;
       } else if (i < activeViewerCount) {
         const eye = this._viewerEyes[i];
         pl.position.set(eye.x, eye.y, eye.z);
         pl.color.set('#ffffff');
-        pl.intensity = this._config.losMethod === 'cubemap-shadows' ? 20 : 5;
+        pl.intensity = this._config.losMethod === 'cubemap-shadows' ? 20 : 4;
         pl.distance = 22;
         pl.visible = true;
       } else {
@@ -868,8 +930,14 @@ export class Sandbox3DEngine {
     if (this._parityMesh && this._parityCpuAttr) {
       this._parityMesh.visible = this._config.showParityOverlay;
       const arr = this._parityCpuAttr.array as Float32Array;
+      const cpuSamples = softLosModeToCpuSamples(this._config.softLosMode);
       for (let i = 0; i < def.parityProbeCells.length; i++) {
-        const cpuVis = isCellVisibleToAnyViewer(grid, this._viewerEyes, def.parityProbeCells[i]);
+        const cpuVis = isCellVisibleToAnyViewer(
+          grid,
+          this._viewerEyes,
+          def.parityProbeCells[i],
+          cpuSamples
+        );
         arr[i] = cpuVis ? 1.0 : 0.0;
       }
       this._parityCpuAttr.needsUpdate = true;
@@ -928,7 +996,13 @@ export class Sandbox3DEngine {
       this._frameTimes = [];
     }
 
-    if (sceneChanged || backendChanged || next.viewerCount !== prev.viewerCount || next.showParityOverlay !== prev.showParityOverlay) {
+    if (
+      sceneChanged ||
+      backendChanged ||
+      next.viewerCount !== prev.viewerCount ||
+      next.softLosMode !== prev.softLosMode ||
+      next.showParityOverlay !== prev.showParityOverlay
+    ) {
       void this.verifyParityAsync();
     }
   }
@@ -1037,6 +1111,7 @@ export class Sandbox3DEngine {
     });
 
     try {
+      this._bakeOctahedralAtlasIfNeeded();
       const prevRt = this._renderer.getRenderTarget();
       this._renderer.setRenderTarget(rt);
       this._renderer.render(offScene, offCam);
@@ -1045,11 +1120,17 @@ export class Sandbox3DEngine {
       const pixels = await this._renderer.readRenderTargetPixelsAsync(rt, 0, 0, width, 1);
       if (this._disposed || gen !== this._rendererGen || !this._occupancyGrid) return empty;
 
+      const cpuSamples = softLosModeToCpuSamples(this._config.softLosMode);
       let matched = 0;
       const mismatchCoords: GridCoord3D[] = [];
       for (let i = 0; i < width; i++) {
         const gpuVis = pixels[i * 4] > 127;
-        const cpuVis = isCellVisibleToAnyViewer(this._occupancyGrid, this._viewerEyes, probes[i]);
+        const cpuVis = isCellVisibleToAnyViewer(
+          this._occupancyGrid,
+          this._viewerEyes,
+          probes[i],
+          cpuSamples
+        );
         if (gpuVis === cpuVis) {
           matched++;
         } else {
@@ -1221,6 +1302,15 @@ export class Sandbox3DEngine {
         lightCount: 16,
       },
       {
+        name: 'Stress Square 48×48×5 — Hybrid (8 viewers + 16 lights)',
+        scene: 'stress-square',
+        lighting: 'los-and-lights',
+        losMethod: 'hybrid',
+        style: 'diorama',
+        viewerCount: 8,
+        lightCount: 16,
+      },
+      {
         name: 'Stress Hex R=16 — 4-Slab Hex DDA (8 viewers)',
         scene: 'stress-hex',
         lighting: 'los-only',
@@ -1331,8 +1421,28 @@ export class Sandbox3DEngine {
     };
   }
 
+  private _bakeOctahedralAtlasIfNeeded(): void {
+    if (
+      !this._octAtlasDirty ||
+      !this._renderer ||
+      !this._octAtlasRt ||
+      !this._octBakeScene ||
+      !this._octBakeCam ||
+      this._disposed
+    ) {
+      return;
+    }
+    const prevRt = this._renderer.getRenderTarget();
+    this._renderer.setRenderTarget(this._octAtlasRt);
+    this._renderer.render(this._octBakeScene, this._octBakeCam);
+    this._renderer.setRenderTarget(prevRt);
+    this._octAtlasDirty = false;
+  }
+
   private _renderSingleFrame(): void {
     if (!this._renderer || !this._scene || this._disposed) return;
+
+    this._bakeOctahedralAtlasIfNeeded();
 
     const cam = this._cameraController.activeCamera;
     if (this._uniforms) {
@@ -1364,7 +1474,8 @@ export class Sandbox3DEngine {
         inLos = isPointVisibleToAnyViewer(
           this._occupancyGrid,
           this._viewerEyes,
-          tv.anchorWorldCenter
+          tv.anchorWorldCenter,
+          softLosModeToCpuSamples(this._config.softLosMode)
         );
       }
 
