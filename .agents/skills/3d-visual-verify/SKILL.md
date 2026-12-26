@@ -27,8 +27,8 @@ Interpret the output:
 2. Launch Playwright Chromium with `channel: 'chromium'` and the verified Vulkan/WebGPU flags:
    - Hardware GPU container (`.devcontainer/amd/devcontainer.json`):
      `['--enable-unsafe-webgpu', '--enable-features=Vulkan', '--use-gl=angle', '--use-angle=vulkan', '--ignore-gpu-blocklist']`
-   - Software fallback container (no `/dev/dri`):
-     `['--enable-unsafe-webgpu', '--enable-features=Vulkan', '--ignore-gpu-blocklist']`
+   - Software fallback / CI (SwiftShader WebGPU + WebGL2):
+     `['--enable-unsafe-webgpu', '--enable-features=Vulkan', '--use-gl=angle', '--use-angle=swiftshader', '--use-vulkan=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist']`
 3. Navigate to the target preset URL (e.g., `http://localhost:5000/dev/3d-sandbox?...`), wait for the canvas render-ready signal (never fixed `waitForTimeout`), fail on any `console.error` or `pageerror`, and save PNG screenshots into the conversation scratch directory (not inside the git working tree).
 4. Inspect the saved PNGs directly with `read_file` to verify:
    - No blank canvas, inverted normals, z-fighting, or corner-junction gaps.
