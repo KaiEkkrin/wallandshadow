@@ -1,9 +1,4 @@
 import * as THREE from 'three';
-import { RenderPipeline, WebGPURenderer } from 'three/webgpu';
-import { pass } from 'three/tsl';
-import { fsr1 } from 'three/addons/tsl/display/FSR1Node.js';
-import type PassNode from 'three/src/nodes/display/PassNode.js';
-import type FSR1Node from 'three/addons/tsl/display/FSR1Node.js';
 
 import {
   AdapterDiagnostics,
@@ -50,8 +45,6 @@ import {
 import {
   MAX_LIGHTS,
   MAX_VIEWERS,
-  OCT_ATLAS_HEIGHT,
-  OCT_ATLAS_WIDTH,
   SandboxShaderUniforms,
   createSandboxMaterialBundle,
   createSandboxUniforms,
@@ -63,6 +56,8 @@ import {
   styleModeToIndex,
 } from './materials3d';
 import { CameraController3D } from './camera3d';
+import { OctahedralBaker3D } from './octahedralBaker3d';
+import { RendererCore3D } from './rendererCore3d';
 
 export interface ProjectedTokenSprite {
   readonly id: string;
@@ -162,22 +157,15 @@ export class Sandbox3DEngine {
   private readonly _container: HTMLElement;
   private readonly _callbacks: SandboxEngineCallbacks;
   private readonly _cameraController: CameraController3D;
+  private readonly _rendererCore: RendererCore3D;
 
-  private _renderer: WebGPURenderer | null = null;
   private _scene: THREE.Scene | null = null;
   private _sceneRoot: THREE.Group | null = null;
-  private _renderPipeline: RenderPipeline | null = null;
-  private _scenePass: PassNode | null = null;
-  private _fsr1Node: FSR1Node | null = null;
-  private _activeBackend: 'webgpu' | 'webgl2' | 'unknown' = 'unknown';
 
   private _config: SandboxConfig;
   private _sceneDef: SandboxSceneDefinition;
   private _occupancyGrid: OccupancyGrid3D | null = null;
-  private _octAtlasRt: THREE.RenderTarget | null = null;
-  private _octBakeScene: THREE.Scene | null = null;
-  private _octBakeCam: THREE.OrthographicCamera | null = null;
-  private _octBakeQuadGeom: THREE.BufferGeometry | null = null;
+  private _octBaker: OctahedralBaker3D | null = null;
   private _octAtlasDirty = true;
   private _uniforms: SandboxShaderUniforms | null = null;
   private _materials: ReturnType<typeof createSandboxMaterialBundle> | null = null;
@@ -185,7 +173,6 @@ export class Sandbox3DEngine {
 
   private _tokenVisuals: ActiveTokenVisual[] = [];
   private _cubemapLights: THREE.PointLight[] = [];
-  private _maxShadowCasters = MAX_LIGHTS;
   private _lightFixtureMesh: THREE.InstancedMesh | null = null;
   private _targetRingMesh: THREE.Mesh | null = null;
   private _parityMesh: THREE.InstancedMesh | null = null;
@@ -197,7 +184,6 @@ export class Sandbox3DEngine {
   private _rafId: number | null = null;
   private _disposed = false;
   private _ready = false;
-  private _rendererGen = 0;
   private _pendingParityPromise: Promise<ParityReport> | null = null;
   private _parityGen = 0;
   private _pendingParityGen = -1;
@@ -229,6 +215,10 @@ export class Sandbox3DEngine {
     const rect = container.getBoundingClientRect();
     const aspect = rect.width > 0 && rect.height > 0 ? rect.width / rect.height : 16 / 9;
     this._cameraController = new CameraController3D(aspect);
+    this._rendererCore = new RendererCore3D({
+      container,
+      onError: callbacks.onError,
+    });
 
     this._diagnostics = {
       requestedBackend: initialConfig.backend,
@@ -300,7 +290,6 @@ export class Sandbox3DEngine {
   }
 
   private async _initRenderer(backendMode: RendererBackendMode): Promise<void> {
-    this._rendererGen++;
     if (this._pendingParityPromise) {
       try {
         await this._pendingParityPromise;
@@ -309,206 +298,41 @@ export class Sandbox3DEngine {
       }
       this._pendingParityPromise = null;
     }
-    this._disposeRendererOnly();
+    if (this._disposed) return;
 
-    const forceWebGL = backendMode === 'webgl2';
-    let requiredLimits: Record<string, number> | undefined;
-    this._maxShadowCasters = 12;
-
-    if (!forceWebGL && typeof navigator !== 'undefined' && 'gpu' in navigator && navigator.gpu) {
-      try {
-        const adapter = await navigator.gpu.requestAdapter();
-        if (adapter) {
-          const maxTex = Math.min(32, adapter.limits.maxSampledTexturesPerShaderStage);
-          const maxSamp = Math.min(32, adapter.limits.maxSamplersPerShaderStage);
-          requiredLimits = {
-            maxSampledTexturesPerShaderStage: maxTex,
-            maxSamplersPerShaderStage: maxSamp,
-          };
-          // Reserve 4 bindings for occupancy texture + internal renderer textures
-          this._maxShadowCasters = Math.min(MAX_LIGHTS, Math.max(0, Math.min(maxTex, maxSamp) - 4));
-        }
-      } catch {
-        // Fall back to default limits
-      }
-    } else if (forceWebGL) {
-      try {
-        const probeCanvas = document.createElement('canvas');
-        const gl = probeCanvas.getContext('webgl2');
-        if (gl) {
-          const maxUnits = Number(gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS)) || 16;
-          this._maxShadowCasters = Math.min(MAX_LIGHTS, Math.max(0, maxUnits - 4));
-          gl.getExtension('WEBGL_lose_context')?.loseContext();
-        }
-      } catch {
-        this._maxShadowCasters = 12;
-      }
-    }
-
-    const renderer = new WebGPURenderer({
-      antialias: true,
-      forceWebGL,
-      requiredLimits,
+    const diag = await this._rendererCore.init({
+      backend: backendMode,
+      renderScale: this._config.renderScale,
+      upscaler: this._config.upscaler,
+      scene: this._scene ?? new THREE.Scene(),
+      camera: this._cameraController.activeCamera,
     });
-    renderer.shadowMap.enabled = true;
-    renderer.info.autoReset = false;
+    if (this._disposed || !this._rendererCore.renderer) return;
 
-    const { displayDpr, renderDpr } = this._computeTargetDprs();
-    renderer.setPixelRatio(this._config.upscaler === 'fsr1' ? displayDpr : renderDpr);
-
-    const rect = this._container.getBoundingClientRect();
-    const width = Math.max(1, Math.floor(rect.width || window.innerWidth));
-    const height = Math.max(1, Math.floor(rect.height || window.innerHeight));
-    renderer.setSize(width, height);
-    this._cameraController.setAspect(width / height);
-
-    await renderer.init();
-    if (this._disposed) {
-      renderer.dispose();
-      return;
+    if (this._rendererCore.renderer.domElement) {
+      this._rendererCore.renderer.domElement.dataset.sandboxCanvas = 'true';
     }
-
-    renderer.domElement.style.display = 'block';
-    renderer.domElement.style.width = '100%';
-    renderer.domElement.style.height = '100%';
-    renderer.domElement.dataset.sandboxCanvas = 'true';
-    this._container.innerHTML = '';
-    this._container.appendChild(renderer.domElement);
-    this._renderer = renderer;
-
-    // Detect active backend and real GPU adapter diagnostics
-    const backendName = (renderer.backend as { isWebGPUBackend?: boolean; isWebGLBackend?: boolean });
-    if (backendName.isWebGPUBackend) {
-      this._activeBackend = 'webgpu';
-    } else if (backendName.isWebGLBackend) {
-      this._activeBackend = 'webgl2';
-    } else {
-      this._activeBackend = forceWebGL ? 'webgl2' : 'webgpu';
-    }
-
-    this._diagnostics = await this._collectDiagnostics(backendMode, this._activeBackend);
+    this._diagnostics = diag;
     this._callbacks.onDiagnostics?.(this._diagnostics);
   }
 
-  private async _collectDiagnostics(
-    requested: RendererBackendMode,
-    active: 'webgpu' | 'webgl2' | 'unknown'
-  ): Promise<AdapterDiagnostics> {
-    let gpuVendor = 'unknown';
-    let gpuArchitecture = '';
-    let gpuDevice = '';
-    let gpuDescription = '';
-    let webglRenderer = '';
-    let maxTextureSize = 0;
-
-    if (typeof navigator !== 'undefined' && 'gpu' in navigator && navigator.gpu) {
-      try {
-        const adapter = await navigator.gpu.requestAdapter();
-        if (adapter) {
-          const info = adapter.info;
-          gpuVendor = info.vendor || 'unknown';
-          gpuArchitecture = info.architecture || '';
-          gpuDevice = info.device || '';
-          gpuDescription = info.description || '';
-          maxTextureSize = adapter.limits.maxTextureDimension2D;
-        }
-      } catch (err) {
-        this._callbacks.onError?.('Failed to query WebGPU adapter info', err);
-      }
-    }
-
-    try {
-      const probeCanvas = document.createElement('canvas');
-      const gl = probeCanvas.getContext('webgl2');
-      if (gl) {
-        const dbg = gl.getExtension('WEBGL_debug_renderer_info');
-        webglRenderer = String(
-          dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)
-        );
-        if (maxTextureSize === 0) {
-          maxTextureSize = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 0;
-        }
-        gl.getExtension('WEBGL_lose_context')?.loseContext();
-      }
-    } catch {
-      // ignore probe failure
-    }
-
-    return {
-      requestedBackend: requested,
-      activeBackend: active,
-      gpuVendor,
-      gpuArchitecture,
-      gpuDevice,
-      gpuDescription,
-      webglRenderer,
-      maxTextureSize,
-    };
-  }
-
-  private _computeTargetDprs(): { displayDpr: number; renderDpr: number; fsrPassScale: number } {
-    const displayDpr = Math.min(window.devicePixelRatio || 1, 2);
-    let renderDpr = displayDpr;
-    if (this._config.renderScale === '100') renderDpr = 1.0;
-    else if (this._config.renderScale === '75') renderDpr = 0.75;
-    else if (this._config.renderScale === '50') renderDpr = 0.5;
-    const fsrPassScale = Math.max(0.25, Math.min(1.0, renderDpr / displayDpr));
-    return { displayDpr, renderDpr, fsrPassScale };
-  }
-
-  private _disposeRenderPipeline(): void {
-    if (this._fsr1Node) {
-      this._fsr1Node.dispose();
-      this._fsr1Node = null;
-    }
-    if (this._scenePass) {
-      this._scenePass.dispose();
-      this._scenePass = null;
-    }
-    if (this._renderPipeline) {
-      this._renderPipeline.dispose();
-      this._renderPipeline = null;
-    }
-  }
-
   private _syncRenderResolutionAndPipeline(): void {
-    if (!this._renderer || this._disposed) return;
-    const { displayDpr, renderDpr, fsrPassScale } = this._computeTargetDprs();
-
+    if (!this._rendererCore.renderer || this._disposed) return;
     const rect = this._container.getBoundingClientRect();
     const width = Math.max(1, Math.floor(rect.width || window.innerWidth));
     const height = Math.max(1, Math.floor(rect.height || window.innerHeight));
-
-    if (this._config.upscaler === 'fsr1' && this._scene) {
-      this._renderer.setPixelRatio(displayDpr);
-      this._renderer.setSize(width, height);
-      this._cameraController.setAspect(width / height);
-
-      const cam = this._cameraController.activeCamera;
-      if (!this._renderPipeline || !this._scenePass) {
-        this._disposeRenderPipeline();
-        const scenePass = pass(this._scene, cam);
-        scenePass.setResolutionScale(fsrPassScale);
-        // denoise=true keeps 4x4 Bayer foreground stippling from over-sharpening
-        const upscaled = fsr1(scenePass.getTextureNode(), 0.25, true);
-        const pipeline = new RenderPipeline(this._renderer, upscaled);
-        this._scenePass = scenePass;
-        this._fsr1Node = upscaled;
-        this._renderPipeline = pipeline;
-      } else {
-        this._scenePass.camera = cam;
-        this._scenePass.setResolutionScale(fsrPassScale);
-      }
-    } else {
-      this._disposeRenderPipeline();
-      this._renderer.setPixelRatio(renderDpr);
-      this._renderer.setSize(width, height);
-      this._cameraController.setAspect(width / height);
-    }
+    this._cameraController.setAspect(width / height);
+    if (!this._scene) return;
+    this._rendererCore.setDisplayOptions(
+      this._config.renderScale,
+      this._config.upscaler,
+      this._scene,
+      this._cameraController.activeCamera
+    );
   }
 
   private _disposeSceneResources(): void {
-    this._disposeRenderPipeline();
+    this._rendererCore.disposePipeline();
     if (this._sceneRoot && this._scene) {
       this._scene.remove(this._sceneRoot);
     }
@@ -540,16 +364,10 @@ export class Sandbox3DEngine {
       this._occupancyGrid = null;
     }
 
-    if (this._octAtlasRt) {
-      this._octAtlasRt.dispose();
-      this._octAtlasRt = null;
+    if (this._octBaker) {
+      this._octBaker.dispose();
+      this._octBaker = null;
     }
-    if (this._octBakeQuadGeom) {
-      this._octBakeQuadGeom.dispose();
-      this._octBakeQuadGeom = null;
-    }
-    this._octBakeScene = null;
-    this._octBakeCam = null;
     this._octAtlasDirty = true;
 
     this._uniforms = null;
@@ -572,34 +390,14 @@ export class Sandbox3DEngine {
     this._occupancyGrid = grid;
 
     // 2048×1024 (4×2 tiles of 512×512) cached analytical Grid-DDA octahedral hit-distance atlas
-    const octRt = new THREE.RenderTarget(OCT_ATLAS_WIDTH, OCT_ATLAS_HEIGHT, {
-      minFilter: THREE.NearestFilter,
-      magFilter: THREE.NearestFilter,
-      format: THREE.RGBAFormat,
-      type: THREE.UnsignedByteType,
-      depthBuffer: false,
-      stencilBuffer: false,
-      generateMipmaps: false,
-    });
-    octRt.texture.wrapS = THREE.ClampToEdgeWrapping;
-    octRt.texture.wrapT = THREE.ClampToEdgeWrapping;
-    octRt.texture.colorSpace = THREE.NoColorSpace;
-    this._octAtlasRt = octRt;
+    const octBaker = new OctahedralBaker3D();
+    this._octBaker = octBaker;
     this._octAtlasDirty = true;
 
-    const uniforms = createSandboxUniforms(grid, octRt.texture);
+    const uniforms = createSandboxUniforms(grid, octBaker.texture);
     this._uniforms = uniforms;
     const materials = createSandboxMaterialBundle(uniforms);
     this._materials = materials;
-
-    // Offscreen quad scene used to bake the octahedral atlas ONLY when observers or walls change
-    const bakeGeom = new THREE.PlaneGeometry(2, 2);
-    this._octBakeQuadGeom = bakeGeom;
-    const bakeMesh = new THREE.Mesh(bakeGeom, materials.octahedralBakerMaterial);
-    const bakeScene = new THREE.Scene();
-    bakeScene.add(bakeMesh);
-    this._octBakeScene = bakeScene;
-    this._octBakeCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color('#0c101a');
@@ -839,7 +637,7 @@ export class Sandbox3DEngine {
     const shadowSize = this._config.shadowMapSize;
     for (let i = 0; i < MAX_LIGHTS; i++) {
       const pl = new THREE.PointLight(0xffffff, 0, 18, 1.4);
-      pl.castShadow = i < this._maxShadowCasters;
+      pl.castShadow = i < this._rendererCore.maxShadowCasters;
       pl.shadow.mapSize.set(shadowSize, shadowSize);
       pl.shadow.bias = -0.00012;
       pl.shadow.normalBias = 0.005;
@@ -1195,8 +993,13 @@ export class Sandbox3DEngine {
   }
 
   resize(): void {
-    if (!this._renderer || this._disposed) return;
-    this._syncRenderResolutionAndPipeline();
+    if (!this._rendererCore.renderer || this._disposed) return;
+    const rect = this._container.getBoundingClientRect();
+    const width = Math.max(1, Math.floor(rect.width || window.innerWidth));
+    const height = Math.max(1, Math.floor(rect.height || window.innerHeight));
+    this._cameraController.setAspect(width / height);
+    if (!this._scene) return;
+    this._rendererCore.resize(this._scene, this._cameraController.activeCamera);
   }
 
   /**
@@ -1251,8 +1054,9 @@ export class Sandbox3DEngine {
       mismatchCoords: [],
       maxStepDelta: 0,
     };
-    const gen = this._rendererGen;
-    if (!this._renderer || !this._occupancyGrid || !this._materials || this._disposed) {
+    const gen = this._rendererCore.generation;
+    const renderer = this._rendererCore.renderer;
+    if (!renderer || !this._occupancyGrid || !this._materials || this._disposed) {
       return empty;
     }
 
@@ -1300,13 +1104,13 @@ export class Sandbox3DEngine {
 
     try {
       this._bakeOctahedralAtlasIfNeeded();
-      const prevRt = this._renderer.getRenderTarget();
-      this._renderer.setRenderTarget(rt);
-      this._renderer.render(offScene, offCam);
-      this._renderer.setRenderTarget(prevRt);
+      const prevRt = renderer.getRenderTarget();
+      renderer.setRenderTarget(rt);
+      renderer.render(offScene, offCam);
+      renderer.setRenderTarget(prevRt);
 
-      const pixels = await this._renderer.readRenderTargetPixelsAsync(rt, 0, 0, width, 1);
-      if (this._disposed || gen !== this._rendererGen || !this._occupancyGrid) return empty;
+      const pixels = await renderer.readRenderTargetPixelsAsync(rt, 0, 0, width, 1);
+      if (this._disposed || gen !== this._rendererCore.generation || !this._occupancyGrid) return empty;
 
       const cpuSamples = softLosModeToCpuSamples(this._config.softLosMode);
       let matched = 0;
@@ -1336,7 +1140,7 @@ export class Sandbox3DEngine {
       this._callbacks.onParity?.(report);
       return report;
     } catch (err) {
-      if (this._disposed || gen !== this._rendererGen) {
+      if (this._disposed || gen !== this._rendererCore.generation) {
         return empty;
       }
       this._callbacks.onError?.('GPU parity readback failed', err);
@@ -1353,7 +1157,8 @@ export class Sandbox3DEngine {
    * renders into an offscreen target of matching viewport size and synchronizing via a 1×1 readback.
    */
   private async _measureUncappedGpuBurstMs(burstCount = 16): Promise<number> {
-    if (!this._renderer || !this._scene || this._disposed) return 0;
+    const renderer = this._rendererCore.renderer;
+    if (!renderer || !this._scene || this._disposed) return 0;
     const rect = this._container.getBoundingClientRect();
     const w = Math.max(1, Math.floor(rect.width || 1280));
     const h = Math.max(1, Math.floor(rect.height || 800));
@@ -1367,23 +1172,23 @@ export class Sandbox3DEngine {
     });
 
     try {
-      const prevRt = this._renderer.getRenderTarget();
+      const prevRt = renderer.getRenderTarget();
       // Warmup 2 renders + flush
-      this._renderer.setRenderTarget(rt);
-      this._renderer.render(this._scene, cam);
-      await this._renderer.readRenderTargetPixelsAsync(rt, 0, 0, 1, 1);
+      renderer.setRenderTarget(rt);
+      renderer.render(this._scene, cam);
+      await renderer.readRenderTargetPixelsAsync(rt, 0, 0, 1, 1);
 
       const t0 = performance.now();
       for (let i = 0; i < burstCount; i++) {
         this._cameraController.orbitBy(0.25, 0);
         this._syncUniformsAndLights();
-        this._renderer.info.reset();
-        this._renderer.render(this._scene, cam);
+        renderer.info.reset();
+        renderer.render(this._scene, cam);
       }
       // 1x1 readback forces GPU queue completion so elapsed time includes true GPU shader execution
-      await this._renderer.readRenderTargetPixelsAsync(rt, 0, 0, 1, 1);
+      await renderer.readRenderTargetPixelsAsync(rt, 0, 0, 1, 1);
       const elapsed = performance.now() - t0;
-      this._renderer.setRenderTarget(prevRt);
+      renderer.setRenderTarget(prevRt);
       return elapsed / burstCount;
     } finally {
       rt.dispose();
@@ -1555,8 +1360,8 @@ export class Sandbox3DEngine {
         }
 
         const gpuBurstMs = await this._measureUncappedGpuBurstMs(16);
-        const drawCalls = this._renderer?.info.render.drawCalls ?? 0;
-        const triangles = this._renderer?.info.render.triangles ?? 0;
+        const drawCalls = this._rendererCore.renderer?.info.render.drawCalls ?? 0;
+        const triangles = this._rendererCore.renderer?.info.render.triangles ?? 0;
         const parity = await this.verifyParityAsync();
         const sorted = [...times].sort((a, b) => a - b);
         const avgMs = times.reduce((a, b) => a + b, 0) / Math.max(1, times.length);
@@ -1570,7 +1375,7 @@ export class Sandbox3DEngine {
           style: spec.style,
           viewerCount: spec.viewerCount,
           lightCount: spec.lightCount,
-          backend: this._activeBackend,
+          backend: this._rendererCore.activeBackend,
           framesSampled: times.length,
           gpuBurstMs: Number(gpuBurstMs.toFixed(2)),
           avgMs: Number(avgMs.toFixed(2)),
@@ -1610,25 +1415,22 @@ export class Sandbox3DEngine {
   }
 
   private _bakeOctahedralAtlasIfNeeded(): void {
+    const renderer = this._rendererCore.renderer;
     if (
       !this._octAtlasDirty ||
-      !this._renderer ||
-      !this._octAtlasRt ||
-      !this._octBakeScene ||
-      !this._octBakeCam ||
+      !renderer ||
+      !this._octBaker ||
+      !this._materials ||
       this._disposed
     ) {
       return;
     }
-    const prevRt = this._renderer.getRenderTarget();
-    this._renderer.setRenderTarget(this._octAtlasRt);
-    this._renderer.render(this._octBakeScene, this._octBakeCam);
-    this._renderer.setRenderTarget(prevRt);
+    this._octBaker.bake(renderer, this._materials.octahedralBakerMaterial);
     this._octAtlasDirty = false;
   }
 
   private _renderSingleFrame(): void {
-    if (!this._renderer || !this._scene || this._disposed) return;
+    if (!this._rendererCore.renderer || !this._scene || this._disposed) return;
 
     this._bakeOctahedralAtlasIfNeeded();
 
@@ -1639,13 +1441,7 @@ export class Sandbox3DEngine {
       this._uniforms.uCameraForward.value.copy(SCRATCH_FWD);
     }
 
-    this._renderer.info.reset();
-    if (this._config.upscaler === 'fsr1' && this._renderPipeline && this._scenePass) {
-      this._scenePass.camera = cam;
-      this._renderPipeline.render();
-    } else {
-      this._renderer.render(this._scene, cam);
-    }
+    this._rendererCore.render(this._scene, cam);
     this._emitProjectedSprites(cam);
   }
 
@@ -1723,12 +1519,9 @@ export class Sandbox3DEngine {
         this._lastStatsEmitTs = ts;
         const sorted = [...this._frameTimes].sort((a, b) => a - b);
         const avgMs = this._frameTimes.reduce((a, b) => a + b, 0) / this._frameTimes.length;
-        const info = this._renderer?.info.render;
-
-        const rect = this._container.getBoundingClientRect();
-        const cssW = Math.max(1, Math.floor(rect.width || window.innerWidth));
-        const cssH = Math.max(1, Math.floor(rect.height || window.innerHeight));
-        const { displayDpr, renderDpr } = this._computeTargetDprs();
+        const info = this._rendererCore.renderer?.info.render;
+        const { renderWidth, renderHeight, displayWidth, displayHeight } =
+          this._rendererCore.computeCurrentSize();
 
         this._callbacks.onStats?.({
           fps: avgMs > 0 ? 1000 / avgMs : 0,
@@ -1745,10 +1538,10 @@ export class Sandbox3DEngine {
           activeLights: this._uniforms ? Number(this._uniforms.uLightCount.value) : 0,
           drawCalls: info?.drawCalls ?? 0,
           triangles: info?.triangles ?? 0,
-          renderWidth: Math.round(cssW * renderDpr),
-          renderHeight: Math.round(cssH * renderDpr),
-          displayWidth: Math.round(cssW * displayDpr),
-          displayHeight: Math.round(cssH * displayDpr),
+          renderWidth,
+          renderHeight,
+          displayWidth,
+          displayHeight,
         });
       }
 
@@ -1819,14 +1612,6 @@ export class Sandbox3DEngine {
     this._container.removeEventListener('wheel', this._onWheel);
   }
 
-  private _disposeRendererOnly(): void {
-    this._disposeRenderPipeline();
-    if (this._renderer) {
-      this._renderer.dispose();
-      this._renderer = null;
-    }
-  }
-
   dispose(): void {
     this._disposed = true;
     this._ready = false;
@@ -1843,8 +1628,7 @@ export class Sandbox3DEngine {
       disposeTokenTemplate(this._templates.behemoth);
       this._templates = null;
     }
-    this._disposeRendererOnly();
-    this._container.innerHTML = '';
+    this._rendererCore.dispose();
   }
 }
 
