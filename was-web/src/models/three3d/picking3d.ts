@@ -3,6 +3,7 @@ import {
   canonicalizeHexFace3D,
   canonicalizeHexVertex3D,
   canonicalizeSquareFace3D,
+  faces3DEqual,
   isFaceSolid3D,
   type GridCoord3D,
   type GridFace3D,
@@ -24,6 +25,7 @@ import {
   type WorldPoint3D,
   cellCenterToWorld,
   tokenAnchor3DToWorldBase,
+  verticalFaceTransform,
   vertex3DToWorld,
   worldToCellCoord,
 } from './grid3d';
@@ -45,6 +47,16 @@ export const STIPPLE_CORRIDOR_FLOOR_SAFE_OFFSET = 0.35;
 export const STIPPLE_CORRIDOR_PICK_FADE_THRESHOLD = 0.25;
 export const STIPPLE_Y_SLICE_CUT_OFFSET = 0.95;
 
+/**
+ * Hysteresis threshold (fraction of a cell width) for orthogonal wall-drag snapping.
+ * While dragging a wall on `square3d`, perpendicular pointer drift below this fraction
+ * stays locked onto the current wall line so hand-drawn straight walls don't sprout
+ * stray perpendicular stubs; swerving past it cleanly turns a corner.
+ */
+export const WALL_DRAG_ORTHO_HYSTERESIS = 0.38;
+export const HEX_WALL_DRAG_HYSTERESIS = 0.22;
+
+const TOKEN_BODY_RADIUS_FACTOR = 0.45;
 const RAY_PARALLEL_EPS = 1e-6;
 const FLOOR_TOP_Y_OFFSET = FLOOR_THICKNESS / 2;
 
@@ -267,6 +279,74 @@ export function snapWorldPointToWallFace(
     z: normalizeZero(face.z),
     face: face.face,
   };
+}
+
+/**
+ * Wall-drag snapping with orthogonal hysteresis:
+ * - On `square3d`: while the pointer remains within `WALL_DRAG_ORTHO_HYSTERESIS` of the
+ *   current wall line (`X = lastFace.x` for `f0`, or `Z = lastFace.z` for `f1`), stays
+ *   locked along that line and interpolates any skipped collinear segments. Once the
+ *   pointer swerves past the threshold, snaps freely to turn a clean corner.
+ * - On `hex3d`: suppresses minor perpendicular jitter right along `lastFace` within
+ *   `HEX_WALL_DRAG_HYSTERESIS` before committing to a different edge orientation.
+ */
+export function snapWallDragFaces(
+  gridType: GridType3D,
+  world: WorldPoint3D,
+  activeY: number,
+  lastFace: GridFace3D
+): GridFace3D[] {
+  const y = normalizeZero(Math.trunc(activeY));
+  if (gridType === 'square3d') {
+    if (lastFace.face === 'f0') {
+      const perpDist = Math.abs(world.x - lastFace.x);
+      if (perpDist < WALL_DRAG_ORTHO_HYSTERESIS) {
+        const targetZ = normalizeZero(Math.floor(world.z));
+        if (targetZ === lastFace.z) {
+          return [];
+        }
+        const step = targetZ > lastFace.z ? 1 : -1;
+        const faces: GridFace3D[] = [];
+        for (let z = lastFace.z + step; step > 0 ? z <= targetZ : z >= targetZ; z += step) {
+          faces.push({ x: normalizeZero(lastFace.x), y, z: normalizeZero(z), face: 'f0' });
+        }
+        return faces;
+      }
+    } else if (lastFace.face === 'f1') {
+      const perpDist = Math.abs(world.z - lastFace.z);
+      if (perpDist < WALL_DRAG_ORTHO_HYSTERESIS) {
+        const targetX = normalizeZero(Math.floor(world.x));
+        if (targetX === lastFace.x) {
+          return [];
+        }
+        const step = targetX > lastFace.x ? 1 : -1;
+        const faces: GridFace3D[] = [];
+        for (let x = lastFace.x + step; step > 0 ? x <= targetX : x >= targetX; x += step) {
+          faces.push({ x: normalizeZero(x), y, z: normalizeZero(lastFace.z), face: 'f1' });
+        }
+        return faces;
+      }
+    }
+    const corner = snapWorldPointToWallFace('square3d', world, y);
+    return faces3DEqual(corner, lastFace) ? [] : [corner];
+  }
+
+  const candidate = snapWorldPointToWallFace('hex3d', world, y);
+  if (faces3DEqual(candidate, lastFace)) {
+    return [];
+  }
+  if (lastFace.face === 'f0' || lastFace.face === 'f1' || lastFace.face === 'f2') {
+    const idx = lastFace.face === 'f0' ? 0 : lastFace.face === 'f1' ? 1 : 2;
+    const [nx, nz] = HEX_CANONICAL_NORMALS[idx];
+    const xform = verticalFaceTransform('hex3d', lastFace, lastFace.face);
+    const perpDist = Math.abs(
+      (world.x - xform.center.x) * nx + (world.z - xform.center.z) * nz
+    );
+    if (candidate.face !== lastFace.face && perpDist < HEX_WALL_DRAG_HYSTERESIS) {
+      return [];
+    }
+  }
+  return [candidate];
 }
 
 /**
@@ -530,15 +610,75 @@ export function pickDirectFloorDestination(params: PickDirectFloorParams): Token
   return snapWorldPointToTokenAnchor(gridType, fallbackPoint, normalizedActiveY, size);
 }
 
+export interface TokenPickHit3D {
+  readonly token: IToken3D;
+  readonly selectable: boolean;
+}
+
 /**
- * Picks the closest visible, selectable, non-stippled token whose projected overlay circle
- * contains `(screenX, screenY)`. Ties on camera distance break toward the overlay center
- * closest to the cursor.
+ * Analytical intersection of `ray` against a vertical cylinder centered at `(cx, cz)`,
+ * spanning `[minY, maxY]` with horizontal radius `radius`.
+ * Returns the nearest non-negative ray parameter `t`, or `null` if no hit.
  */
-export function pickTokenAtScreenPoint(
-  params: PickTokenAtScreenPointParams
-): IToken3D | undefined {
+function intersectRayVerticalCylinder(
+  ray: THREE.Ray,
+  cx: number,
+  cz: number,
+  minY: number,
+  maxY: number,
+  radius: number
+): number | null {
+  const ox = ray.origin.x - cx;
+  const oz = ray.origin.z - cz;
+  const dx = ray.direction.x;
+  const dy = ray.direction.y;
+  const dz = ray.direction.z;
+  const r2 = radius * radius;
+
+  let bestT = Infinity;
+
+  // Curved side wall: (ox + t*dx)^2 + (oz + t*dz)^2 = r^2
+  const a = dx * dx + dz * dz;
+  if (a > 1e-10) {
+    const b = 2 * (ox * dx + oz * dz);
+    const c = ox * ox + oz * oz - r2;
+    const disc = b * b - 4 * a * c;
+    if (disc >= 0) {
+      const sqrtD = Math.sqrt(disc);
+      for (const t of [(-b - sqrtD) / (2 * a), (-b + sqrtD) / (2 * a)]) {
+        if (t >= 0 && t < bestT) {
+          const hy = ray.origin.y + t * dy;
+          if (hy >= minY && hy <= maxY) {
+            bestT = t;
+          }
+        }
+      }
+    }
+  }
+
+  // Top and bottom circular caps
+  if (Math.abs(dy) > RAY_PARALLEL_EPS) {
+    for (const capY of [maxY, minY]) {
+      const t = (capY - ray.origin.y) / dy;
+      if (t >= 0 && t < bestT) {
+        const hx = ox + t * dx;
+        const hz = oz + t * dz;
+        if (hx * hx + hz * hz <= r2) {
+          bestT = t;
+        }
+      }
+    }
+  }
+
+  return bestT < Infinity ? bestT : null;
+}
+
+function pickTokenInternal(
+  params: PickTokenAtScreenPointParams,
+  requireSelectable: boolean
+): TokenPickHit3D | undefined {
   const {
+    ray,
     screenX,
     screenY,
     cameraPos,
@@ -555,16 +695,15 @@ export function pickTokenAtScreenPoint(
     tokenById.set(token.id, token);
   }
 
-  let bestToken: IToken3D | undefined;
+  let bestHit: TokenPickHit3D | undefined;
   let bestCamDist = Infinity;
   let bestScreenDist = Infinity;
 
   for (const overlay of overlays) {
-    if (!overlay.visible || !overlay.selectable) {
+    if (!overlay.visible) {
       continue;
     }
-    const screenDist = Math.hypot(screenX - overlay.screenX, screenY - overlay.screenY);
-    if (screenDist > overlay.radiusPx) {
+    if (requireSelectable && !overlay.selectable) {
       continue;
     }
     const token = tokenById.get(overlay.id);
@@ -573,16 +712,35 @@ export function pickTokenAtScreenPoint(
     }
 
     const base = tokenAnchor3DToWorldBase(gridType, token.anchor, token.size);
+    const bodyMinY = base.y + FLOOR_TOP_Y_OFFSET;
+    const bodyMaxY = bodyMinY + token.size;
     const center: WorldPoint3D = {
       x: base.x,
-      y: base.y + FLOOR_TOP_Y_OFFSET + token.size * 0.5,
+      y: bodyMinY + token.size * 0.5,
       z: base.z,
     };
+
+    const screenDist = Math.hypot(screenX - overlay.screenX, screenY - overlay.screenY);
+    const hitOverlay = screenDist <= overlay.radiusPx;
+    const bodyT = hitOverlay
+      ? null
+      : intersectRayVerticalCylinder(
+          ray,
+          base.x,
+          base.z,
+          bodyMinY,
+          bodyMaxY,
+          TOKEN_BODY_RADIUS_FACTOR * token.size
+        );
+    if (!hitOverlay && bodyT === null) {
+      continue;
+    }
+
     const stipplePoint: WorldPoint3D =
       stippleMode === 'y-slice'
         ? {
             x: base.x,
-            y: base.y + FLOOR_TOP_Y_OFFSET + Math.min(token.size * 0.5, 0.5),
+            y: bodyMinY + Math.min(token.size * 0.5, 0.5),
             z: base.z,
           }
         : center;
@@ -599,13 +757,37 @@ export function pickTokenAtScreenPoint(
     const sameDepthCloserOnScreen =
       Math.abs(camDist - bestCamDist) <= 1e-4 && screenDist < bestScreenDist;
     if (closerInDepth || sameDepthCloserOnScreen) {
-      bestToken = token;
+      bestHit = { token, selectable: overlay.selectable };
       bestCamDist = camDist;
       bestScreenDist = screenDist;
     }
   }
 
-  return bestToken;
+  return bestHit;
+}
+
+/**
+ * Picks the closest visible, non-stippled token (selectable OR unselectable) hit by either
+ * its projected `AnchorSphere` overlay circle or a 3D ray intersection with its body cylinder.
+ * Used in Select mode so clicking an unselectable enemy token triggers an error flash
+ * instead of starting a camera pan.
+ */
+export function pickTokenHitAtScreenPoint(
+  params: PickTokenAtScreenPointParams
+): TokenPickHit3D | undefined {
+  // Prefer a selectable token when overlapping with an unselectable token at the cursor.
+  return pickTokenInternal(params, true) ?? pickTokenInternal(params, false);
+}
+
+/**
+ * Picks the closest visible, selectable, non-stippled token hit by either its projected
+ * overlay circle or its 3D body cylinder. Ties on camera distance break toward the overlay
+ * center closest to the cursor.
+ */
+export function pickTokenAtScreenPoint(
+  params: PickTokenAtScreenPointParams
+): IToken3D | undefined {
+  return pickTokenInternal(params, true)?.token;
 }
 
 /**

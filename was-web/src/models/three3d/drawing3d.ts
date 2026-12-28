@@ -121,6 +121,7 @@ export interface ProjectedTokenOverlay3D {
   readonly visible: boolean;
   readonly selectable: boolean;
   readonly selected: boolean;
+  readonly errorFlash?: boolean;
 }
 
 export interface Drawing3DPreviewWall {
@@ -195,6 +196,7 @@ export interface Drawing3DSnapshot {
   readonly activeY: number;
   readonly viewers: readonly Drawing3DViewerInput[];
   readonly losMode: Drawing3DLosMode;
+  readonly showActiveYGrid?: boolean;
   readonly selectedTokenIds: readonly string[];
   readonly hoverPreview?: Drawing3DPreviewState | null;
   readonly dragPreview?: Drawing3DPreviewState | null;
@@ -208,6 +210,10 @@ type OverlaysCallback = (
 
 const DEFAULT_FLOOR_HEX = '#3b4252';
 const INVALID_PREVIEW_HEX = '#f43f5e';
+const SCENE_BG_DEFAULT_HEX = '#0c101a';
+const SCENE_BG_BLACK_HEX = '#000000';
+const ERROR_FLASH_DURATION_MS = 480;
+const ERROR_FLASH_HEX = 0xef4444;
 const DEFAULT_FLOOR_SLAB_HEIGHT = WALL_THICKNESS - 0.004;
 const DEFAULT_FLOOR_SLAB_Y_OFFSET = -0.002;
 const DEFAULT_FLOOR_TOP_Y = DEFAULT_FLOOR_SLAB_HEIGHT * 0.5 + DEFAULT_FLOOR_SLAB_Y_OFFSET;
@@ -431,6 +437,7 @@ function tokenOverlaysEqual(
       pa.visible !== pb.visible ||
       pa.selectable !== pb.selectable ||
       pa.selected !== pb.selected ||
+      (pa.errorFlash ?? false) !== (pb.errorFlash ?? false) ||
       Math.abs(pa.screenX - pb.screenX) > OVERLAY_EPSILON_PX ||
       Math.abs(pa.screenY - pb.screenY) > OVERLAY_EPSILON_PX ||
       Math.abs(pa.radiusPx - pb.radiusPx) > OVERLAY_EPSILON_PX
@@ -601,6 +608,13 @@ export class Drawing3D {
   private _selectionRingMat: THREE.MeshBasicMaterial | null = null;
   private _selectionRingMesh: THREE.InstancedMesh | null = null;
   private _selectionRingGridType: GridType3D | null = null;
+
+  private _errorFlashRingGeom: THREE.BufferGeometry | null = null;
+  private _errorFlashRingMat: THREE.MeshBasicMaterial | null = null;
+  private _errorFlashRingMesh: THREE.Mesh | null = null;
+  private _errorFlashRingGridType: GridType3D | null = null;
+  private _errorFlashTokenId: string | null = null;
+  private _errorFlashExpiresAt = 0;
 
   private _displaySettings: DisplaySettings3D | null = null;
   private _snapshot: Drawing3DSnapshot | null = null;
@@ -869,6 +883,30 @@ export class Drawing3D {
     this._maybeRecenterWindows();
   }
 
+  /**
+   * Pans the camera target to `target` (optionally updating `activeY`) while preserving
+   * the user's current zoom, yaw, and pitch.
+   */
+  focusTarget(target: WorldPoint3D, activeY?: number): void {
+    if (activeY !== undefined) {
+      this._activeY = Math.trunc(activeY);
+    }
+    this._cameraController.setTarget(target.x, target.y, target.z);
+    this._syncCameraUniforms();
+    this._updateActiveGridTransform();
+    this._maybeRecenterWindows();
+  }
+
+  /**
+   * Triggers a brief red highlight flash on the given token (both 3D base ring and
+   * projected portrait overlay) to indicate a rejected selection attempt.
+   */
+  flashTokenError(tokenId: string): void {
+    if (this._disposed) return;
+    this._errorFlashTokenId = tokenId;
+    this._errorFlashExpiresAt = performance.now() + ERROR_FLASH_DURATION_MS;
+  }
+
   onOverlaysUpdate(cb: OverlaysCallback): void {
     this._overlaysCallback = cb;
     if (this._hasEmittedOverlays) {
@@ -899,6 +937,7 @@ export class Drawing3D {
     this._disposeActiveGrid();
     this._disposePreviewResources();
     this._disposeSelectionRingResources();
+    this._disposeErrorFlashRingResources();
 
     if (this._templates) {
       disposeTokenTemplate(this._templates['pawn-glb']);
@@ -1019,7 +1058,7 @@ export class Drawing3D {
     this._syncViewerAndDisplayUniforms(snapshot);
     this._rebuildTokensAndNotes(snapshot);
     this._rebuildPreviews(snapshot);
-    this._syncActiveGrid(snapshot.gridType);
+    this._syncActiveGrid(snapshot.gridType, snapshot.showActiveYGrid ?? true);
     this._syncCameraUniforms();
   }
 
@@ -1513,6 +1552,16 @@ export class Drawing3D {
     if (viewersChanged) {
       this._octAtlasDirty = true;
     }
+
+    // A player with zero assigned tokens in strict LoS mode sees solid black (#000000),
+    // avoiding any dark-navy background contrast against black unlit geometry.
+    if (this._scene && this._scene.background instanceof THREE.Color) {
+      const targetBg =
+        snapshot.losMode === 'los' && activeViewerCount === 0
+          ? SCENE_BG_BLACK_HEX
+          : SCENE_BG_DEFAULT_HEX;
+      this._scene.background.set(targetBg);
+    }
   }
 
   private _rebuildTokensAndNotes(snapshot: Drawing3DSnapshot): void {
@@ -1850,9 +1899,16 @@ export class Drawing3D {
     }
   }
 
-  private _syncActiveGrid(gridType: GridType3D): void {
+  private _syncActiveGrid(gridType: GridType3D, visible: boolean): void {
     const scene = this._scene;
     if (!scene) return;
+
+    if (!visible) {
+      if (this._activeGridLines) {
+        this._activeGridLines.visible = false;
+      }
+      return;
+    }
 
     if (!this._activeGridLines || this._activeGridGridType !== gridType) {
       this._disposeActiveGrid();
@@ -1872,6 +1928,7 @@ export class Drawing3D {
       this._activeGridGridType = gridType;
     }
 
+    this._activeGridLines.visible = true;
     this._updateActiveGridTransform();
   }
 
@@ -1949,6 +2006,57 @@ export class Drawing3D {
     this._octAtlasDirty = false;
   }
 
+  private _updateErrorFlashRing(now: number): string | null {
+    const tokenId = this._errorFlashTokenId;
+    if (!tokenId || now >= this._errorFlashExpiresAt) {
+      this._errorFlashTokenId = null;
+      if (this._errorFlashRingMesh) {
+        this._errorFlashRingMesh.visible = false;
+      }
+      return null;
+    }
+
+    const scene = this._scene;
+    const snapshot = this._snapshot;
+    const rec = this._tokenRecords.find((r) => r.input.id === tokenId);
+    if (!scene || !snapshot || !rec) {
+      if (this._errorFlashRingMesh) {
+        this._errorFlashRingMesh.visible = false;
+      }
+      return null;
+    }
+
+    if (!this._errorFlashRingMesh || this._errorFlashRingGridType !== snapshot.gridType) {
+      this._disposeErrorFlashRingResources();
+      const geom = new THREE.RingGeometry(0.4, 0.54, snapshot.gridType === 'hex3d' ? 6 : 32);
+      geom.rotateX(-Math.PI / 2);
+      const mat = new THREE.MeshBasicMaterial({
+        color: ERROR_FLASH_HEX,
+        transparent: true,
+        opacity: 0.95,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const mesh = new THREE.Mesh(geom, mat);
+      mesh.renderOrder = 4;
+      scene.add(mesh);
+      this._errorFlashRingGeom = geom;
+      this._errorFlashRingMat = mat;
+      this._errorFlashRingMesh = mesh;
+      this._errorFlashRingGridType = snapshot.gridType;
+    }
+
+    const remaining = Math.max(0, (this._errorFlashExpiresAt - now) / ERROR_FLASH_DURATION_MS);
+    const base = tokenAnchor3DToWorldBase(snapshot.gridType, rec.input.anchor, rec.input.size);
+    this._errorFlashRingMesh.visible = true;
+    this._errorFlashRingMesh.position.set(base.x, base.y + HALF_THICKNESS + 0.015, base.z);
+    this._errorFlashRingMesh.scale.set(rec.input.size, 1, rec.input.size);
+    if (this._errorFlashRingMat) {
+      this._errorFlashRingMat.opacity = 0.95 * remaining;
+    }
+    return tokenId;
+  }
+
   private _renderSingleFrame(): void {
     const rendererCore = this._rendererCore;
     const scene = this._scene;
@@ -1956,16 +2064,18 @@ export class Drawing3D {
 
     this._maybeRecenterWindows();
     this._updateActiveGridTransform();
+    const activeErrorFlashId = this._updateErrorFlashRing(performance.now());
     this._syncCameraUniforms();
     this._bakeOctahedralAtlasIfNeeded();
 
     const cam = this._cameraController.activeCamera;
     rendererCore.render(scene, cam);
-    this._emitProjectedOverlaysIfChanged(cam);
+    this._emitProjectedOverlaysIfChanged(cam, activeErrorFlashId);
   }
 
   private _emitProjectedOverlaysIfChanged(
-    cam: THREE.PerspectiveCamera | THREE.OrthographicCamera
+    cam: THREE.PerspectiveCamera | THREE.OrthographicCamera,
+    activeErrorFlashId: string | null = null
   ): void {
     const cb = this._overlaysCallback;
     const snapshot = this._snapshot;
@@ -2017,6 +2127,7 @@ export class Drawing3D {
         visible: onScreen,
         selectable: rec.input.selectable ?? true,
         selected: rec.selected,
+        errorFlash: activeErrorFlashId !== null && rec.input.id === activeErrorFlashId,
       });
 
       if (!suppressNotes && onScreen && rec.input.note && rec.input.note.length > 0) {
@@ -2150,6 +2261,24 @@ export class Drawing3D {
     this._selectionRingGridType = null;
   }
 
+  private _disposeErrorFlashRingResources(): void {
+    if (this._errorFlashRingMesh) {
+      this._errorFlashRingMesh.removeFromParent();
+      this._errorFlashRingMesh = null;
+    }
+    if (this._errorFlashRingGeom) {
+      this._errorFlashRingGeom.dispose();
+      this._errorFlashRingGeom = null;
+    }
+    if (this._errorFlashRingMat) {
+      this._errorFlashRingMat.dispose();
+      this._errorFlashRingMat = null;
+    }
+    this._errorFlashRingGridType = null;
+    this._errorFlashTokenId = null;
+    this._errorFlashExpiresAt = 0;
+  }
+
   private _disposeActiveGrid(): void {
     if (this._activeGridLines) {
       this._activeGridLines.removeFromParent();
@@ -2205,6 +2334,7 @@ export class Drawing3D {
       this._tokenGroup.clear();
     }
     this._disposeSelectionRingResources();
+    this._disposeErrorFlashRingResources();
 
     // Token materials are owned and disposed by this._materials.dispose().
     this._tokenMaterialCache.clear();

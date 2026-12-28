@@ -29,8 +29,11 @@ import {
   pickActivePlanePoint,
   pickDirectFloorDestination,
   pickTokenAtScreenPoint,
+  pickTokenHitAtScreenPoint,
   pickTokensInScreenRect,
+  snapWallDragFaces,
   snapWorldPointToWallFace,
+  type TokenPickHit3D,
 } from './picking3d';
 
 export interface Map3DUiState {
@@ -109,6 +112,7 @@ const ROTATE_YAW_DEG_PER_PX = 0.35;
 const ROTATE_PITCH_DEG_PER_PX = 0.25;
 const ARROW_PAN_PX = 48;
 const WHEEL_ZOOM_SENSITIVITY = 0.001;
+const TOKEN_DRAG_THRESHOLD_PX = 5;
 
 export function createDefaultMap3DUiState(activeY = 0): Map3DUiState {
   return {
@@ -175,10 +179,14 @@ export class Map3DUi {
   private _dragTokenId: string | null = null;
   private _dragTokenAnchor: TokenAnchor3D | null = null;
   private _dragTokenSize: TokenSize3D = 1;
+  private _dragStartClientX = 0;
+  private _dragStartClientY = 0;
+  private _tokenDragActivated = false;
   private _lastTokenPreviewDest: TokenAnchor3D | null = null;
 
   private _wallDragFaces: GridFace3D[] = [];
   private _wallDragFaceKeys = new Set<string>();
+  private _lastWallDragFace: GridFace3D | null = null;
 
   private _floorDragRect = false;
   private _floorDragStartCell: GridCoord3D | null = null;
@@ -249,17 +257,25 @@ export class Map3DUi {
         }
 
         if (picked) {
-          const hitToken = this._pickToken(picked);
-          if (hitToken) {
-            if (!this._sm.selectedTokenIds.includes(hitToken.id)) {
-              this._sm.selectTokens([hitToken.id]);
+          const hit = this._pickTokenHit(picked);
+          if (hit) {
+            if (!hit.selectable) {
+              // Unselectable token: show brief red error highlight and do NOT pan camera.
+              this._sm.flashTokenError(hit.token.id);
+              this._changeState({ ...baseState, isDraggingView: false });
+              return;
+            }
+            if (!this._sm.selectedTokenIds.includes(hit.token.id)) {
+              this._sm.selectTokens([hit.token.id]);
             }
             this._dragKind = 'tokenMove';
-            this._dragTokenId = hitToken.id;
-            this._dragTokenAnchor = hitToken.anchor;
-            this._dragTokenSize = hitToken.size;
-            this._lastTokenPreviewDest = hitToken.anchor;
-            this._sm.setDragInProgress(true);
+            this._dragTokenId = hit.token.id;
+            this._dragTokenAnchor = hit.token.anchor;
+            this._dragTokenSize = hit.token.size;
+            this._dragStartClientX = e.clientX;
+            this._dragStartClientY = e.clientY;
+            this._tokenDragActivated = false;
+            this._lastTokenPreviewDest = null;
             this._changeState({ ...baseState, isDraggingView: false });
             return;
           }
@@ -286,6 +302,7 @@ export class Map3DUi {
         this._wallDragFaces = [];
         this._wallDragFaceKeys.clear();
         const face = snapWorldPointToWallFace(this._sm.gridType, planeHit, this._sm.activeY);
+        this._lastWallDragFace = face;
         this._accumulateWallBrush(face);
         this._sm.setPreviewState(null, this._buildWallPreview(this._wallDragFaces), null);
         this._changeState(baseState);
@@ -382,6 +399,18 @@ export class Map3DUi {
     }
 
     if (this._dragKind === 'tokenMove') {
+      if (!this._tokenDragActivated) {
+        const moveDist = Math.hypot(
+          e.clientX - this._dragStartClientX,
+          e.clientY - this._dragStartClientY
+        );
+        if (moveDist < TOKEN_DRAG_THRESHOLD_PX) {
+          return;
+        }
+        this._tokenDragActivated = true;
+        this._sm.setDragInProgress(true);
+      }
+
       const dest = this._pickDirectFloor(picked.ray, this._dragTokenSize);
       this._lastTokenPreviewDest = dest;
       if (!dest || !this._dragTokenAnchor) {
@@ -407,8 +436,22 @@ export class Map3DUi {
     if (this._dragKind === 'wall') {
       const planeHit = pickActivePlanePoint(picked.ray, this._sm.activeY);
       if (!planeHit) return;
-      const face = snapWorldPointToWallFace(this._sm.gridType, planeHit, this._sm.activeY);
-      this._accumulateWallBrush(face);
+      if (this._lastWallDragFace) {
+        const nextFaces = snapWallDragFaces(
+          this._sm.gridType,
+          planeHit,
+          this._sm.activeY,
+          this._lastWallDragFace
+        );
+        for (const face of nextFaces) {
+          this._accumulateWallBrush(face);
+          this._lastWallDragFace = face;
+        }
+      } else {
+        const face = snapWorldPointToWallFace(this._sm.gridType, planeHit, this._sm.activeY);
+        this._lastWallDragFace = face;
+        this._accumulateWallBrush(face);
+      }
       this._sm.setPreviewState(null, this._buildWallPreview(this._wallDragFaces), null);
       return;
     }
@@ -452,28 +495,55 @@ export class Map3DUi {
     }
 
     if (prevDrag === 'tokenMove') {
-      const picked = this._buildRay(e.clientX, e.clientY);
-      const dest = picked
-        ? this._pickDirectFloor(picked.ray, this._dragTokenSize)
-        : this._lastTokenPreviewDest;
-      const moves = dest ? this._buildMovesForDestination(dest) : [];
-      // Validate while dragInProgress is still true so group-vision ally-lit drops match preview.
-      const moveResult = moves.length > 0 ? this._sm.buildTokenMoveChanges(moves) : null;
+      const wasDragActivated = this._tokenDragActivated;
+      const movedPastThreshold =
+        wasDragActivated ||
+        Math.hypot(
+          e.clientX - this._dragStartClientX,
+          e.clientY - this._dragStartClientY
+        ) >= TOKEN_DRAG_THRESHOLD_PX;
+      const primaryTokenId = this._dragTokenId;
+      let moveResult: { changes: ReturnType<Map3DStateMachine['buildTokenMoveChanges']>['changes']; rejectedReason?: string } | null = null;
+      let primaryMove: { token: IToken3D; newAnchor: TokenAnchor3D } | undefined;
+
+      if (movedPastThreshold) {
+        const picked = this._buildRay(e.clientX, e.clientY);
+        const dest = picked
+          ? this._pickDirectFloor(picked.ray, this._dragTokenSize)
+          : this._lastTokenPreviewDest;
+        const moves = dest ? this._buildMovesForDestination(dest) : [];
+        // Validate while dragInProgress is still true so group-vision ally-lit drops match preview.
+        moveResult = moves.length > 0 ? this._sm.buildTokenMoveChanges(moves) : null;
+        primaryMove =
+          moves.find((m) => m.token.id === primaryTokenId) ?? moves[0];
+      }
 
       this._dragTokenId = null;
       this._dragTokenAnchor = null;
+      this._tokenDragActivated = false;
       this._lastTokenPreviewDest = null;
-      this._sm.setDragInProgress(false);
-      this._sm.setPreviewState(null, null, null);
+      if (wasDragActivated) {
+        this._sm.setDragInProgress(false);
+        this._sm.setPreviewState(null, null, null);
+      }
 
       if (moveResult !== null) {
         if (moveResult.changes.length > 0) {
           void this._sm.submitChanges(moveResult.changes);
+          // Always pan the view to center on the moved token and match its Y-plane so
+          // moving a token down a hole or onto a ledge never loses it behind a floor.
+          if (primaryMove) {
+            this._sm.focusTokenAnchor(primaryMove.newAnchor, primaryMove.token.size);
+          }
         } else if (moveResult.rejectedReason) {
           this._onError?.(moveResult.rejectedReason);
         }
       }
-      this._changeState({ ...this._state, isDraggingView: false });
+      this._changeState({
+        ...this._state,
+        activeY: this._sm.activeY,
+        isDraggingView: false,
+      });
       return;
     }
 
@@ -481,6 +551,7 @@ export class Map3DUi {
       const faces = [...this._wallDragFaces];
       this._wallDragFaces = [];
       this._wallDragFaceKeys.clear();
+      this._lastWallDragFace = null;
       this._sm.setPreviewState(null, null, null);
       const chs = this._sm.buildWallChanges(faces, this._state.selectedColour);
       if (chs.length > 0) {
@@ -854,18 +925,20 @@ export class Map3DUi {
   }
 
   private _cancelActiveDrag(): void {
-    const wasTokenMove = this._dragKind === 'tokenMove';
+    const wasTokenDragActive = this._dragKind === 'tokenMove' && this._tokenDragActivated;
     this._dragKind = 'none';
     this._dragTokenId = null;
     this._dragTokenAnchor = null;
+    this._tokenDragActivated = false;
     this._lastTokenPreviewDest = null;
     this._wallDragFaces = [];
     this._wallDragFaceKeys.clear();
+    this._lastWallDragFace = null;
     this._floorDragCells = [];
     this._floorDragCellKeys.clear();
     this._floorDragStartCell = null;
     this._floorDragRect = false;
-    if (wasTokenMove) {
+    if (wasTokenDragActive) {
       this._sm.setDragInProgress(false);
     }
     this._sm.setPreviewState(null, null, null);
@@ -901,6 +974,26 @@ export class Map3DUi {
   }): IToken3D | undefined {
     const settings = this._sm.displaySettings;
     return pickTokenAtScreenPoint({
+      ray: picked.ray,
+      screenX: picked.screenX,
+      screenY: picked.screenY,
+      cameraPos: this._sm.getCameraPosition(),
+      targetPos: this._sm.getCameraTarget(),
+      stippleMode: settings.stippleMode,
+      corridorWidth: settings.stippleCorridorWidth,
+      tokens: this._sm.snapshot.tokens,
+      gridType: this._sm.gridType,
+      overlays: this._sm.projectedTokens,
+    });
+  }
+
+  private _pickTokenHit(picked: {
+    ray: THREE.Ray;
+    screenX: number;
+    screenY: number;
+  }): TokenPickHit3D | undefined {
+    const settings = this._sm.displaySettings;
+    return pickTokenHitAtScreenPoint({
       ray: picked.ray,
       screenX: picked.screenX,
       screenY: picked.screenY,

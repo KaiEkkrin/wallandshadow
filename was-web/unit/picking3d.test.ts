@@ -31,9 +31,12 @@ import {
   pickActivePlanePoint,
   pickDirectFloorDestination,
   pickTokenAtScreenPoint,
+  pickTokenHitAtScreenPoint,
   pickTokensInScreenRect,
+  snapWallDragFaces,
   snapWorldPointToTokenAnchor,
   snapWorldPointToWallFace,
+  WALL_DRAG_ORTHO_HYSTERESIS,
 } from '../src/models/three3d/picking3d';
 
 function createFaceDict(entries: readonly IFace3D[] = []): FeatureDictionary3D<GridFace3D, IFace3D> {
@@ -640,7 +643,7 @@ describe('picking3d', () => {
       );
 
       const tallActive = makeToken('tall', { kind: 'cell', x: 0, y: 0, z: 0 }, 3);
-      const upperTok = makeToken('upper', { kind: 'cell', x: 1, y: 1, z: 0 }, 1);
+      const upperTok = makeToken('upper', { kind: 'cell', x: 4, y: 1, z: 0 }, 1);
       const overlays = [
         makeOverlay('tall', 100, 100, { radiusPx: 24 }),
         makeOverlay('upper', 200, 100, { radiusPx: 24 }),
@@ -661,9 +664,14 @@ describe('picking3d', () => {
         })?.id
       ).toBe('tall');
 
+      const upperRay = makeRayThrough(
+        new THREE.Vector3(cameraPos.x, cameraPos.y, cameraPos.z),
+        new THREE.Vector3(4.5, 1.5, 0.5)
+      );
+
       expect(
         pickTokenAtScreenPoint({
-          ray,
+          ray: upperRay,
           screenX: 200,
           screenY: 100,
           cameraPos,
@@ -694,6 +702,118 @@ describe('picking3d', () => {
         'a',
         'b',
       ]);
+    });
+
+    it('hits token 3D body cylinder even when clicking outside the AnchorSphere portrait circle', () => {
+      const cameraPos = { x: 5, y: 8, z: 5 };
+      const targetPos = { x: 0.5, y: 0.5, z: 0.5 };
+      // Ray aimed at the token's pedestal base (0.5, 0.2, 0.5) while screenX/Y misses the portrait circle
+      const ray = makeRayThrough(
+        new THREE.Vector3(cameraPos.x, cameraPos.y, cameraPos.z),
+        new THREE.Vector3(0.5, 0.2, 0.5)
+      );
+      const tok = makeToken('pawn', { kind: 'cell', x: 0, y: 0, z: 0 }, 1);
+      const overlays = [makeOverlay('pawn', 400, 200, { radiusPx: 16, selectable: true })];
+
+      const hit = pickTokenHitAtScreenPoint({
+        ray,
+        screenX: 400,
+        screenY: 260, // well outside the portrait circle
+        cameraPos,
+        targetPos,
+        stippleMode: 'off',
+        corridorWidth: 1.0,
+        tokens: [tok],
+        gridType: 'square3d',
+        overlays,
+      });
+      expect(hit).toEqual({ token: tok, selectable: true });
+    });
+
+    it('pickTokenHitAtScreenPoint returns unselectable tokens while prioritizing overlapping selectable tokens', () => {
+      const cameraPos = { x: 0, y: 10, z: 10 };
+      const targetPos = { x: 0.5, y: 0.5, z: 0.5 };
+      const missRay = makeRayThrough(
+        new THREE.Vector3(cameraPos.x, cameraPos.y, cameraPos.z),
+        new THREE.Vector3(20, 0, 20)
+      );
+      const enemy = makeToken('enemy', { kind: 'cell', x: 2, y: 0, z: 0 }, 1);
+      const ally = makeToken('ally', { kind: 'cell', x: 0, y: 0, z: 0 }, 1);
+      const overlays = [
+        makeOverlay('enemy', 100, 100, { radiusPx: 20, selectable: false }),
+        makeOverlay('ally', 300, 300, { radiusPx: 20, selectable: true }),
+      ];
+
+      expect(
+        pickTokenHitAtScreenPoint({
+          ray: missRay,
+          screenX: 100,
+          screenY: 100,
+          cameraPos,
+          targetPos,
+          stippleMode: 'off',
+          corridorWidth: 1.0,
+          tokens: [enemy, ally],
+          gridType: 'square3d',
+          overlays,
+        })
+      ).toEqual({ token: enemy, selectable: false });
+
+      // Overlapping selectable token takes priority over unselectable token
+      const overlappingOverlays = [
+        makeOverlay('enemy', 100, 100, { radiusPx: 20, selectable: false }),
+        makeOverlay('ally', 105, 100, { radiusPx: 20, selectable: true }),
+      ];
+      expect(
+        pickTokenHitAtScreenPoint({
+          ray: missRay,
+          screenX: 100,
+          screenY: 100,
+          cameraPos,
+          targetPos,
+          stippleMode: 'off',
+          corridorWidth: 1.0,
+          tokens: [enemy, ally],
+          gridType: 'square3d',
+          overlays: overlappingOverlays,
+        })
+      ).toEqual({ token: ally, selectable: true });
+    });
+  });
+
+  describe('snapWallDragFaces (shy orthogonal wall-drag hysteresis)', () => {
+    it('stays locked along a square3d straight wall despite lateral wiggle near orthogonal gridlines', () => {
+      const lastFace = { x: 2, y: 0, z: 0, face: 'f0' as const };
+      // Pointer crosses the Z = 1 orthogonal gridline with lateral wobble (0.20 < WALL_DRAG_ORTHO_HYSTERESIS)
+      expect(WALL_DRAG_ORTHO_HYSTERESIS).toBeGreaterThan(0.2);
+      const straight = snapWallDragFaces('square3d', { x: 2.2, y: 0, z: 1.02 }, 0, lastFace);
+      expect(straight).toEqual([{ x: 2, y: 0, z: 1, face: 'f0' }]);
+
+      // Fast drag skipping cells interpolates collinear segments along Z
+      const interpolated = snapWallDragFaces('square3d', { x: 1.85, y: 0, z: 3.4 }, 0, lastFace);
+      expect(interpolated).toEqual([
+        { x: 2, y: 0, z: 1, face: 'f0' },
+        { x: 2, y: 0, z: 2, face: 'f0' },
+        { x: 2, y: 0, z: 3, face: 'f0' },
+      ]);
+    });
+
+    it('turns a clean corner once the pointer swerves past WALL_DRAG_ORTHO_HYSTERESIS', () => {
+      const lastFace = { x: 2, y: 0, z: 1, face: 'f0' as const };
+      // Firm swerve right along Z = 2 (perpDist = 0.50 >= WALL_DRAG_ORTHO_HYSTERESIS)
+      const corner = snapWallDragFaces('square3d', { x: 2.5, y: 0, z: 2.02 }, 0, lastFace);
+      expect(corner).toEqual([{ x: 2, y: 0, z: 2, face: 'f1' }]);
+    });
+
+    it('suppresses tiny orthogonal jitter on hex3d while allowing deliberate corner turns', () => {
+      const lastFace = { x: 0, y: 0, z: 0, face: 'f0' as const };
+      // Right next to f0 at its corner (perpDist ~ 0.05) should not prematurely flick to f1
+      const jitter = snapWallDragFaces('hex3d', { x: 0.46, y: 0, z: 0.28 }, 0, lastFace);
+      expect(jitter).toEqual([]);
+
+      // Clearly moved onto f1 edge (near (0.25, 0.433)) turns cleanly
+      const turn = snapWallDragFaces('hex3d', { x: 0.24, y: 0, z: 0.44 }, 0, lastFace);
+      expect(turn).toEqual([{ x: 0, y: 0, z: 0, face: 'f1' }]);
     });
   });
 });

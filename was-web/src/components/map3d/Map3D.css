@@ -25,6 +25,11 @@
   box-shadow: 0 0 0 3px #0d6efd, 0 2px 8px rgba(0, 0, 0, 0.6);
 }
 
+.Map3D-token-overlay--error {
+  border-color: #fecaca;
+  box-shadow: 0 0 0 4px #ef4444, 0 0 14px rgba(239, 68, 68, 0.85);
+}
+
 .Map3D-token-overlay-img {
   width: 100%;
   height: 100%;

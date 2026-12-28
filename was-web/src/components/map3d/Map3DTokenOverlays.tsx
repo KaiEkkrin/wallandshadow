@@ -74,9 +74,11 @@ function Map3DTokenOverlays({ overlays }: IMap3DTokenOverlaysProps) {
           overlay.spriteUrl !== undefined &&
           overlay.spriteUrl.length > 0 &&
           !failedUrls.has(overlay.spriteUrl);
-        const className = overlay.selected
-          ? 'Map3D-token-overlay Map3D-token-overlay--selected'
-          : 'Map3D-token-overlay';
+        const className = overlay.errorFlash
+          ? 'Map3D-token-overlay Map3D-token-overlay--error'
+          : overlay.selected
+            ? 'Map3D-token-overlay Map3D-token-overlay--selected'
+            : 'Map3D-token-overlay';
 
         return (
           <div

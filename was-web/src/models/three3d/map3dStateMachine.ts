@@ -119,6 +119,8 @@ export interface IDrawing3DLike {
   ): void;
   setCameraMode(mode: CameraMode3D): void;
   resetView(target?: WorldPoint3D): void;
+  focusTarget?(target: WorldPoint3D, activeY?: number): void;
+  flashTokenError?(tokenId: string): void;
   setActiveY(y: number): void;
   onOverlaysUpdate(
     cb: (
@@ -703,7 +705,8 @@ export class Map3DStateMachine {
 
   targetCell(cell: GridCoord3D): void {
     const nextY = normalizeZero(Math.trunc(cell.y));
-    if (nextY !== this._activeY) {
+    const activeYChanged = nextY !== this._activeY;
+    if (activeYChanged) {
       this._activeY = nextY;
       this._drawing?.setActiveY(nextY);
     }
@@ -713,8 +716,43 @@ export class Map3DStateMachine {
       z: normalizeZero(Math.trunc(cell.z)),
     });
     this._drawing?.resetView(target);
-    this._syncViewersIfChanged();
+    if (activeYChanged) {
+      this._pushDrawingSnapshot();
+    } else {
+      this._syncViewersIfChanged();
+    }
     this._emitState();
+  }
+
+  /**
+   * Centers the camera on a token anchor and sets `activeY` to `anchor.y` without
+   * resetting the user's current zoom, yaw, or pitch.
+   */
+  focusTokenAnchor(anchor: TokenAnchor3D, size: TokenSize3D): void {
+    const nextY = normalizeZero(Math.trunc(anchor.y));
+    const activeYChanged = nextY !== this._activeY;
+    this._activeY = nextY;
+    const base = tokenAnchor3DToWorldBase(this._gridType, anchor, size);
+    const target: WorldPoint3D = { x: base.x, y: base.y + 0.5, z: base.z };
+    if (this._drawing?.focusTarget) {
+      this._drawing.focusTarget(target, nextY);
+    } else if (activeYChanged) {
+      this._drawing?.setActiveY(nextY);
+    }
+    if (activeYChanged) {
+      this._pushDrawingSnapshot();
+    } else {
+      this._syncViewersIfChanged();
+    }
+    this._emitState();
+  }
+
+  /**
+   * Flashes a brief red error highlight on a token (e.g. when a player clicks a token
+   * they do not have permission to select).
+   */
+  flashTokenError(tokenId: string): void {
+    this._drawing?.flashTokenError?.(tokenId);
   }
 
   selectTokens(ids: readonly string[]): void {
@@ -1391,6 +1429,7 @@ export class Map3DStateMachine {
       activeY: this._activeY,
       viewers,
       losMode: los.losMode,
+      showActiveYGrid: this.seeEverything,
       selectedTokenIds: [...this._selectedTokenIds],
       hoverPreview: this._hoverPreview,
       dragPreview: this._dragPreview,

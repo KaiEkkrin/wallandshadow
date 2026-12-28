@@ -133,6 +133,8 @@ interface FakeDrawingHandle {
     dragPreview: Drawing3DPreviewState | null;
     marqueeRect: Drawing3DMarqueeRect | null;
   }>;
+  focusTargetCalls: Array<{ target: { x: number; y: number; z: number }; activeY?: number }>;
+  errorFlashes: string[];
   setOccupancyGrid(grid: OccupancyGrid3D | null): void;
   emitOverlays(tokens: readonly ProjectedTokenOverlay3D[], notes?: readonly ProjectedNote3D[]): void;
   dispose(): void;
@@ -178,6 +180,8 @@ function createFakeDrawing(opts: {
     lastSnapshot: null,
     snapshots: [],
     previewCalls: [],
+    focusTargetCalls: [],
+    errorFlashes: [],
     setOccupancyGrid(grid) {
       if (ownsOccupancy && occupancy) occupancy.dispose();
       occupancy = grid;
@@ -243,6 +247,13 @@ function createFakeDrawing(opts: {
           zoom: 16,
           target: target ?? { x: 0.5, y: 0.5, z: 0.5 },
         });
+      },
+      focusTarget(target: WorldPoint3D, activeY?: number) {
+        handle.focusTargetCalls.push({ target, activeY });
+        cameraController.setTarget(target.x, target.y, target.z);
+      },
+      flashTokenError(tokenId: string) {
+        handle.errorFlashes.push(tokenId);
       },
       setActiveY(y: number) {
         const t = cameraController.target;
@@ -1664,6 +1675,191 @@ describe('Map3DUi — 2D-matched mouse & keyboard bindings', () => {
 
     playerSm.dispose();
     playerFake.dispose();
+    sm.dispose();
+    fake.dispose();
+  });
+
+  it('hides active-Y wireframe grid for non-owner/non-FFA players and enables it for owners & FFA', () => {
+    const ownerFake = createFakeDrawing();
+    const ownerSm = new Map3DStateMachine({
+      map: makeMap({ ffa: false }),
+      uid: 'owner-1',
+      sendChanges: vi.fn().mockResolvedValue(undefined),
+      drawing: ownerFake.drawing,
+    });
+    ownerSm.applyIncomingChanges(makeBaseChanges([]));
+    expect(ownerFake.lastSnapshot?.showActiveYGrid).toBe(true);
+
+    const playerFake = createFakeDrawing();
+    const playerSm = new Map3DStateMachine({
+      map: makeMap({ ffa: false }),
+      uid: 'player-1',
+      sendChanges: vi.fn().mockResolvedValue(undefined),
+      drawing: playerFake.drawing,
+    });
+    playerSm.applyIncomingChanges(makeBaseChanges([]));
+    expect(playerFake.lastSnapshot?.showActiveYGrid).toBe(false);
+
+    const ffaFake = createFakeDrawing();
+    const ffaSm = new Map3DStateMachine({
+      map: makeMap({ ffa: true }),
+      uid: 'player-1',
+      sendChanges: vi.fn().mockResolvedValue(undefined),
+      drawing: ffaFake.drawing,
+    });
+    ffaSm.applyIncomingChanges(makeBaseChanges([]));
+    expect(ffaFake.lastSnapshot?.showActiveYGrid).toBe(true);
+
+    ownerSm.dispose();
+    ownerFake.dispose();
+    playerSm.dispose();
+    playerFake.dispose();
+    ffaSm.dispose();
+    ffaFake.dispose();
+  });
+
+  it('flashes red error instead of panning when clicking an unselectable token, and selects without moving on a short click', () => {
+    const fake = createFakeDrawing();
+    const sendChanges = vi.fn().mockResolvedValue(undefined);
+    const sm = new Map3DStateMachine({
+      map: makeMap({ ffa: false }),
+      uid: 'player-1',
+      sendChanges,
+      drawing: fake.drawing,
+    });
+    const mine = makeToken('mine', { kind: 'cell', x: 0, y: 0, z: 0 }, { players: ['player-1'] });
+    const enemy = makeToken('enemy', { kind: 'cell', x: 2, y: 0, z: 0 }, { players: ['owner-1'] });
+    sm.applyIncomingChanges(makeBaseChanges([createToken3DAdd(mine), createToken3DAdd(enemy)]));
+
+    fake.emitOverlays([
+      {
+        id: 'mine',
+        name: 'mine',
+        text: 'M',
+        colour: 0,
+        screenX: 400,
+        screenY: 300,
+        radiusPx: 22,
+        visible: true,
+        selectable: true,
+        selected: false,
+      },
+      {
+        id: 'enemy',
+        name: 'enemy',
+        text: 'E',
+        colour: 1,
+        screenX: 520,
+        screenY: 300,
+        radiusPx: 22,
+        visible: true,
+        selectable: false,
+        selected: false,
+      },
+    ]);
+
+    let uiState!: Map3DUiState;
+    const ui = new Map3DUi({
+      stateMachine: sm,
+      setState: (s) => {
+        uiState = s;
+      },
+      onError: vi.fn(),
+    });
+    uiState = ui.getState();
+
+    // Clicking unselectable enemy flashes error and does NOT start camera pan
+    const startTarget = { ...fake.cameraController.target };
+    ui.mouseDown({ clientX: 520, clientY: 300, button: 0, shiftKey: false, ctrlKey: false });
+    expect(fake.errorFlashes).toEqual(['enemy']);
+    expect(uiState.isDraggingView).toBe(false);
+    ui.mouseMove({ clientX: 560, clientY: 320, button: 0, shiftKey: false, ctrlKey: false });
+    expect(fake.cameraController.target.x).toBeCloseTo(startTarget.x, 5);
+    expect(fake.cameraController.target.z).toBeCloseTo(startTarget.z, 5);
+    ui.mouseUp({ clientX: 560, clientY: 320, button: 0, shiftKey: false, ctrlKey: false });
+
+    // Short click (<5px tremor) on selectable token selects it WITHOUT moving or calling sendChanges
+    ui.mouseDown({ clientX: 400, clientY: 300, button: 0, shiftKey: false, ctrlKey: false });
+    ui.mouseMove({ clientX: 402, clientY: 301, button: 0, shiftKey: false, ctrlKey: false });
+    ui.mouseUp({ clientX: 402, clientY: 301, button: 0, shiftKey: false, ctrlKey: false });
+    expect(sm.selectedTokenIds).toEqual(['mine']);
+    expect(sendChanges).not.toHaveBeenCalled();
+
+    sm.dispose();
+    fake.dispose();
+  });
+
+  it('centers camera and updates activeY on token drop while preserving user zoom & yaw', () => {
+    const fake = createFakeDrawing();
+    const sendChanges = vi.fn().mockResolvedValue(undefined);
+    const sm = new Map3DStateMachine({
+      map: makeMap({ ffa: false }),
+      uid: 'owner-1',
+      sendChanges,
+      drawing: fake.drawing,
+    });
+    const tok = makeToken('hero', { kind: 'cell', x: 0, y: 0, z: 0 }, { players: ['owner-1'] });
+    // Place balcony at (-2, 1, 0) behind target so it is un-stippled from yaw = 75° (+X/+Z camera)
+    sm.applyIncomingChanges(
+      makeBaseChanges([
+        createFace3DAdd({ position: { x: -2, y: 1, z: 0, face: 'floor' }, colour: 0, kind: 'solid' }),
+        createToken3DAdd(tok),
+      ])
+    );
+
+    // Customize user zoom & yaw before moving token
+    fake.cameraController.applyConfig({
+      mode: 'diablo-persp',
+      fov: 32,
+      pitchDeg: 48,
+      yawDeg: 75,
+      zoom: 22,
+      target: { x: 0.5, y: 0.5, z: 0.5 },
+    });
+
+    const project = (x: number, y: number, z: number) => {
+      const v = new THREE.Vector3(x, y, z).project(fake.cameraController.activeCamera);
+      return { x: (v.x * 0.5 + 0.5) * 800, y: (-v.y * 0.5 + 0.5) * 600 };
+    };
+    const startPx = project(0.5, 0.65, 0.5);
+    const balconyPx = project(-1.5, 1.04, 0.5);
+
+    fake.emitOverlays([
+      {
+        id: 'hero',
+        name: 'hero',
+        text: 'H',
+        colour: 0,
+        screenX: startPx.x,
+        screenY: startPx.y,
+        radiusPx: 22,
+        visible: true,
+        selectable: true,
+        selected: false,
+      },
+    ]);
+
+    let uiState!: Map3DUiState;
+    const ui = new Map3DUi({
+      stateMachine: sm,
+      setState: (s) => {
+        uiState = s;
+      },
+      onError: vi.fn(),
+    });
+    uiState = ui.getState();
+
+    ui.mouseDown({ clientX: startPx.x, clientY: startPx.y, button: 0, shiftKey: false, ctrlKey: false });
+    ui.mouseMove({ clientX: balconyPx.x, clientY: balconyPx.y, button: 0, shiftKey: false, ctrlKey: false });
+    ui.mouseUp({ clientX: balconyPx.x, clientY: balconyPx.y, button: 0, shiftKey: false, ctrlKey: false });
+
+    expect(sendChanges).toHaveBeenCalledTimes(1);
+    expect(sm.activeY).toBe(1);
+    expect(uiState.activeY).toBe(1);
+    expect(fake.focusTargetCalls).toEqual([{ target: { x: -1.5, y: 1.5, z: 0.5 }, activeY: 1 }]);
+    expect(fake.cameraController.zoom).toBe(22);
+    expect(fake.cameraController.yawDeg).toBe(75);
+
     sm.dispose();
     fake.dispose();
   });
