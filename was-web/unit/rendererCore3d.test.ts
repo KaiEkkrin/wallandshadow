@@ -347,4 +347,112 @@ describe('RendererCore3D async init/dispose fencing', () => {
 
     core.dispose();
   });
+
+  test('failed re-init resets activeBackend to unknown and maxShadowCasters to default', async () => {
+    vi.stubGlobal('navigator', {
+      gpu: {
+        requestAdapter: async () => ({
+          limits: {
+            maxSampledTexturesPerShaderStage: 12,
+            maxSamplersPerShaderStage: 12,
+            maxTextureDimension2D: 4096,
+          },
+          info: {
+            vendor: 'test-vendor',
+            architecture: '',
+            device: '',
+            description: '',
+          },
+        }),
+      },
+    });
+
+    const firstFake = createFakeRenderer({ isWebGPUBackend: true });
+    const failingFake = createFakeRenderer({
+      initImpl: async () => {
+        throw new Error('Re-init failed');
+      },
+      isWebGLBackend: true,
+    });
+    const queue = [firstFake.renderer, failingFake.renderer];
+    const factory = vi.fn<RendererFactory>(() => queue.shift()!);
+    const core = new RendererCore3D({
+      container: createMockContainer(),
+      createRenderer: factory,
+    });
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera();
+
+    const firstDiag = await core.init({
+      backend: 'webgpu',
+      renderScale: '100',
+      upscaler: 'bilinear',
+      scene,
+      camera,
+    });
+    expect(firstDiag.activeBackend).toBe('webgpu');
+    expect(core.activeBackend).toBe('webgpu');
+    expect(core.maxShadowCasters).toBe(8);
+
+    await expect(
+      core.init({
+        backend: 'webgl2',
+        renderScale: '100',
+        upscaler: 'bilinear',
+        scene,
+        camera,
+      })
+    ).rejects.toThrow('Re-init failed');
+
+    expect(firstFake.disposeMock).toHaveBeenCalledTimes(1);
+    expect(failingFake.disposeMock).toHaveBeenCalledTimes(1);
+    expect(core.renderer).toBeNull();
+    expect(core.activeBackend).toBe('unknown');
+    expect(core.maxShadowCasters).toBe(12);
+  });
+
+  test('logs warning when diagnostics requestAdapter rejects without onError callback', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let callCount = 0;
+    vi.stubGlobal('navigator', {
+      gpu: {
+        requestAdapter: async () => {
+          callCount++;
+          if (callCount === 1) {
+            return {
+              limits: {
+                maxSampledTexturesPerShaderStage: 32,
+                maxSamplersPerShaderStage: 32,
+                maxTextureDimension2D: 8192,
+              },
+              info: { vendor: 'v', architecture: '', device: '', description: '' },
+            };
+          }
+          throw new Error('Diagnostics adapter error');
+        },
+      },
+    });
+
+    const fake = createFakeRenderer({ isWebGPUBackend: true });
+    const core = new RendererCore3D({
+      container: createMockContainer(),
+      createRenderer: () => fake.renderer,
+    });
+
+    const diag = await core.init({
+      backend: 'webgpu',
+      renderScale: '100',
+      upscaler: 'bilinear',
+      scene: new THREE.Scene(),
+      camera: new THREE.PerspectiveCamera(),
+    });
+
+    expect(diag.activeBackend).toBe('webgpu');
+    expect(warnSpy).toHaveBeenCalledWith(
+      'Failed to query WebGPU adapter info:',
+      expect.any(Error)
+    );
+    core.dispose();
+  });
 });

@@ -289,7 +289,7 @@ export class RendererCore3D {
     this._activeBackend = detectActiveBackend(renderer, usedForceWebGL);
     this._syncRenderResolutionAndPipeline(options.scene, options.camera);
 
-    const diagnostics = await this._collectDiagnostics(requestedMode, this._activeBackend);
+    const diagnostics = await this._collectDiagnostics(requestedMode, this._activeBackend, myGen);
     if (this._disposed || myGen !== this._rendererGen) {
       return this._diagnostics;
     }
@@ -367,7 +367,6 @@ export class RendererCore3D {
     this._rendererGen++;
     this._disposed = true;
     this._disposeRendererOnly();
-    this._activeBackend = 'unknown';
     this._container.innerHTML = '';
   }
 
@@ -482,7 +481,8 @@ export class RendererCore3D {
 
   private async _collectDiagnostics(
     requested: RendererBackendMode,
-    active: 'webgpu' | 'webgl2' | 'unknown'
+    active: 'webgpu' | 'webgl2' | 'unknown',
+    myGen: number
   ): Promise<AdapterDiagnostics> {
     let gpuVendor = 'unknown';
     let gpuArchitecture = '';
@@ -494,6 +494,9 @@ export class RendererCore3D {
     if (typeof navigator !== 'undefined' && 'gpu' in navigator && navigator.gpu) {
       try {
         const adapter = await navigator.gpu.requestAdapter();
+        if (this._disposed || myGen !== this._rendererGen) {
+          return this._diagnostics;
+        }
         if (adapter) {
           const info = adapter.info;
           gpuVendor = info.vendor || 'unknown';
@@ -503,6 +506,10 @@ export class RendererCore3D {
           maxTextureSize = adapter.limits.maxTextureDimension2D;
         }
       } catch (err) {
+        if (this._disposed || myGen !== this._rendererGen) {
+          return this._diagnostics;
+        }
+        console.warn('Failed to query WebGPU adapter info:', err);
         this._onError?.('Failed to query WebGPU adapter info', err);
       }
     }
@@ -544,5 +551,7 @@ export class RendererCore3D {
       safeDisposeRenderer(this._renderer);
       this._renderer = null;
     }
+    this._activeBackend = 'unknown';
+    this._maxShadowCasters = DEFAULT_MAX_SHADOW_CASTERS;
   }
 }

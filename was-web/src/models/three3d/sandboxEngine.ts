@@ -290,6 +290,8 @@ export class Sandbox3DEngine {
   }
 
   private async _initRenderer(backendMode: RendererBackendMode): Promise<void> {
+    this._parityGen++;
+    this._lastParityReport = null;
     if (this._pendingParityPromise) {
       try {
         await this._pendingParityPromise;
@@ -1027,7 +1029,7 @@ export class Sandbox3DEngine {
     }
 
     const myParityGen = this._parityGen;
-    const task = this._runParityReadbackImpl().then((report) => {
+    const task = this._runParityReadbackImpl(myParityGen).then((report) => {
       if (myParityGen === this._parityGen && report.checkedCells > 0) {
         this._lastParityGen = myParityGen;
         this._lastParityReport = report;
@@ -1046,7 +1048,7 @@ export class Sandbox3DEngine {
     }
   }
 
-  private async _runParityReadbackImpl(): Promise<ParityReport> {
+  private async _runParityReadbackImpl(myParityGen: number): Promise<ParityReport> {
     const empty: ParityReport = {
       checkedCells: 0,
       matchedCells: 0,
@@ -1110,7 +1112,14 @@ export class Sandbox3DEngine {
       renderer.setRenderTarget(prevRt);
 
       const pixels = await renderer.readRenderTargetPixelsAsync(rt, 0, 0, width, 1);
-      if (this._disposed || gen !== this._rendererCore.generation || !this._occupancyGrid) return empty;
+      if (
+        this._disposed ||
+        gen !== this._rendererCore.generation ||
+        myParityGen !== this._parityGen ||
+        !this._occupancyGrid
+      ) {
+        return empty;
+      }
 
       const cpuSamples = softLosModeToCpuSamples(this._config.softLosMode);
       let matched = 0;
@@ -1137,10 +1146,21 @@ export class Sandbox3DEngine {
         mismatchCoords,
         maxStepDelta: 0,
       };
+      if (
+        this._disposed ||
+        gen !== this._rendererCore.generation ||
+        myParityGen !== this._parityGen
+      ) {
+        return empty;
+      }
       this._callbacks.onParity?.(report);
       return report;
     } catch (err) {
-      if (this._disposed || gen !== this._rendererCore.generation) {
+      if (
+        this._disposed ||
+        gen !== this._rendererCore.generation ||
+        myParityGen !== this._parityGen
+      ) {
         return empty;
       }
       this._callbacks.onError?.('GPU parity readback failed', err);

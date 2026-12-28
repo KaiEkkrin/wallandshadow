@@ -50,9 +50,12 @@ export class OctahedralBaker3D {
       this._quadMesh.material = bakeMaterial;
     }
     const prevRt = renderer.getRenderTarget();
-    renderer.setRenderTarget(this._renderTarget);
-    renderer.render(this._bakeScene, this._bakeCamera);
-    renderer.setRenderTarget(prevRt);
+    try {
+      renderer.setRenderTarget(this._renderTarget);
+      renderer.render(this._bakeScene, this._bakeCamera);
+    } finally {
+      renderer.setRenderTarget(prevRt);
+    }
   }
 
   dispose(): void {
