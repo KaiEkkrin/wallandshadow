@@ -1,11 +1,19 @@
 import { describe, test, expect } from 'vitest';
-import { MapType, MapType3D } from './map';
+import { MapType, MapType3D, defaultMapOptions3D } from './map';
 import { GridFace3D, coord3DString, face3DString } from './coord3d';
-import { TokenAnchor3D, TokenSize3D, isValidTokenAnchorForSize3D } from './feature3d';
 import {
+  FeatureDictionary3D,
+  IFace3D,
+  TokenAnchor3D,
+  TokenSize3D,
+  isValidTokenAnchorForSize3D,
+} from './feature3d';
+import {
+  getTokenBaseFloorFaces3D,
   getTokenFootprintCellsAtY3D,
   getTokenOccupiedCells3D,
   getTokenInteriorFaces3D,
+  hasTokenFloorSupport3D,
   tokenFitsWithoutClipping3D,
   tokenHasFloorSupport3D,
 } from './tokenGeometry3d';
@@ -112,5 +120,70 @@ describe('3D token footprints and vertical occupancy (sizes 1–4)', () => {
     expect(() =>
       getTokenInteriorFaces3D(MapType.Square3D, { kind: 'vertex', x: 0, y: 0, z: 0, v: 0 }, 1),
     ).toThrow(/Invalid token anchor/);
+  });
+
+  test.each<{
+    ty: MapType3D;
+    size: TokenSize3D;
+    anchor: TokenAnchor3D;
+    expectedCount: number;
+  }>([
+    { ty: MapType.Square3D, size: 1, anchor: { kind: 'cell', x: 2, y: 0, z: 3 }, expectedCount: 1 },
+    { ty: MapType.Square3D, size: 2, anchor: { kind: 'vertex', x: 2, y: 1, z: 3, v: 0 }, expectedCount: 4 },
+    { ty: MapType.Square3D, size: 3, anchor: { kind: 'cell', x: 2, y: -1, z: 3 }, expectedCount: 9 },
+    { ty: MapType.Square3D, size: 4, anchor: { kind: 'vertex', x: 2, y: 2, z: 3, v: 0 }, expectedCount: 16 },
+    { ty: MapType.Hex3D, size: 1, anchor: { kind: 'cell', x: 1, y: 0, z: -2 }, expectedCount: 1 },
+    { ty: MapType.Hex3D, size: 2, anchor: { kind: 'vertex', x: 1, y: 1, z: -2, v: 0 }, expectedCount: 3 },
+    { ty: MapType.Hex3D, size: 2, anchor: { kind: 'vertex', x: 1, y: 1, z: -2, v: 1 }, expectedCount: 3 },
+    { ty: MapType.Hex3D, size: 3, anchor: { kind: 'cell', x: 1, y: 2, z: -2 }, expectedCount: 7 },
+    { ty: MapType.Hex3D, size: 4, anchor: { kind: 'vertex', x: 1, y: -2, z: -2, v: 0 }, expectedCount: 12 },
+    { ty: MapType.Hex3D, size: 4, anchor: { kind: 'vertex', x: 1, y: -2, z: -2, v: 1 }, expectedCount: 12 },
+  ])('getTokenBaseFloorFaces3D returns $expectedCount floor faces at anchor.y for $ty size $size', ({
+    ty, size, anchor, expectedCount,
+  }) => {
+    const floorFaces = getTokenBaseFloorFaces3D(ty, anchor, size);
+    const baseCells = getTokenFootprintCellsAtY3D(ty, anchor, size, anchor.y);
+
+    expect(floorFaces).toHaveLength(expectedCount);
+    expect(new Set(floorFaces.map(face3DString)).size).toBe(expectedCount);
+    expect(floorFaces).toEqual(baseCells.map(c => ({ x: c.x, y: anchor.y, z: c.z, face: 'floor' })));
+    for (const f of floorFaces) {
+      expect(f.y).toBe(anchor.y);
+      expect(f.face).toBe('floor');
+    }
+  });
+
+  test('hasTokenFloorSupport3D checks any-cell floor support against faces and options3d', () => {
+    const faces = new FeatureDictionary3D<GridFace3D, IFace3D>(face3DString);
+    const anchorY0: TokenAnchor3D = { kind: 'vertex', x: 0, y: 0, z: 0, v: 0 };
+    const anchorY1: TokenAnchor3D = { kind: 'vertex', x: 0, y: 1, z: 0, v: 0 };
+
+    // defaultFloor=true supports y=0 even with no explicit faces, but not y=1
+    expect(hasTokenFloorSupport3D(MapType.Square3D, faces, defaultMapOptions3D, anchorY0, 2)).toBe(true);
+    expect(hasTokenFloorSupport3D(MapType.Square3D, faces, defaultMapOptions3D, anchorY1, 2)).toBe(false);
+
+    // defaultFloor=false leaves y=0 unsupported until at least one base floor is solid
+    expect(hasTokenFloorSupport3D(MapType.Square3D, faces, { defaultFloor: false }, anchorY0, 2)).toBe(false);
+    faces.add({ position: { x: -1, y: 0, z: -1, face: 'floor' }, colour: 1, kind: 'solid' });
+    expect(hasTokenFloorSupport3D(MapType.Square3D, faces, { defaultFloor: false }, anchorY0, 2)).toBe(true);
+
+    // Invalid anchor returns false instead of throwing
+    expect(hasTokenFloorSupport3D(
+      MapType.Square3D,
+      faces,
+      defaultMapOptions3D,
+      { kind: 'cell', x: 0, y: 0, z: 0 },
+      2,
+    )).toBe(false);
+
+    // All base cells marked 'absent' on defaultFloor=true removes support
+    const holeFaces = new FeatureDictionary3D<GridFace3D, IFace3D>(face3DString);
+    const base = getTokenBaseFloorFaces3D(MapType.Square3D, anchorY0, 2);
+    for (const f of base.slice(0, -1)) {
+      holeFaces.add({ position: f, colour: 0, kind: 'absent' });
+    }
+    expect(hasTokenFloorSupport3D(MapType.Square3D, holeFaces, defaultMapOptions3D, anchorY0, 2)).toBe(true);
+    holeFaces.add({ position: base[base.length - 1], colour: 0, kind: 'absent' });
+    expect(hasTokenFloorSupport3D(MapType.Square3D, holeFaces, defaultMapOptions3D, anchorY0, 2)).toBe(false);
   });
 });

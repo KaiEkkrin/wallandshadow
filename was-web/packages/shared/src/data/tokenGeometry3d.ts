@@ -5,11 +5,14 @@ import {
   getSharedFace3D,
 } from './coord3d';
 import {
+  IFace3D,
+  IFeatureDictionary3D,
   TokenAnchor3D,
   TokenSize3D,
+  isFaceSolid3D,
   isValidTokenAnchorForSize3D,
 } from './feature3d';
-import { MapType, MapType3D } from './map';
+import { IMapOptions3D, MapType, MapType3D } from './map';
 
 // Exact integer axial (dq, dr) offsets for hex3d token footprints.
 // - Size 1: 1 hex (cell-anchored)
@@ -235,6 +238,24 @@ export function tokenFitsWithoutClipping3D(
 }
 
 /**
+ * Returns the canonical base floor faces (`face: 'floor'` at `y = anchor.y`)
+ * directly beneath a token's horizontal footprint.
+ * Throws if `anchor` does not match `ty` and `size`.
+ */
+export function getTokenBaseFloorFaces3D(
+  ty: MapType3D,
+  anchor: TokenAnchor3D,
+  size: TokenSize3D,
+): GridFace3D[] {
+  return getTokenFootprintCellsAtY3D(ty, anchor, size, anchor.y).map(cell => ({
+    x: cell.x,
+    y: anchor.y,
+    z: cell.z,
+    face: 'floor',
+  }));
+}
+
+/**
  * Returns true iff at least one base cell at `anchor.y` has a solid floor directly
  * beneath it (`{ x, y: anchor.y, z, face: 'floor' }`).
  */
@@ -247,11 +268,24 @@ export function tokenHasFloorSupport3D(
   if (!isValidTokenAnchorForSize3D(ty, size, anchor)) {
     return false;
   }
-  const baseCells = getTokenFootprintCellsAtY3D(ty, anchor, size, anchor.y);
-  for (const cell of baseCells) {
-    if (isSolid({ x: cell.x, y: cell.y, z: cell.z, face: 'floor' })) {
+  for (const face of getTokenBaseFloorFaces3D(ty, anchor, size)) {
+    if (isSolid(face)) {
       return true;
     }
   }
   return false;
+}
+
+/**
+ * Returns true iff at least one base cell at `anchor.y` has a solid floor directly
+ * beneath it (`{ x, y: anchor.y, z, face: 'floor' }`), evaluating `faces` with `options`.
+ */
+export function hasTokenFloorSupport3D(
+  ty: MapType3D,
+  faces: IFeatureDictionary3D<GridFace3D, IFace3D>,
+  options: IMapOptions3D,
+  anchor: TokenAnchor3D,
+  size: TokenSize3D,
+): boolean {
+  return tokenHasFloorSupport3D(ty, anchor, size, face => isFaceSolid3D(faces, face, options));
 }

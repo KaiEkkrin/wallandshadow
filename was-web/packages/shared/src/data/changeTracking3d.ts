@@ -17,6 +17,7 @@ import {
   GridFace3D,
   coord3DString,
   face3DString,
+  faces3DEqual,
   isValidFaceChannel3D,
 } from './coord3d';
 import {
@@ -26,12 +27,14 @@ import {
   IFeatureDictionary3D,
   IToken3D,
   TokenAnchor3D,
+  TokenSize3D,
   isFaceSolid3D,
   isImplicitDefaultFloor3D,
   isValidTokenAnchorForSize3D,
 } from './feature3d';
 import { IMap, IMapOptions3D, MapType3D, defaultMapOptions3D } from './map';
 import { IUserPolicy } from './policy';
+import { getTokenBaseFloorFaces3D, hasTokenFloorSupport3D } from './tokenGeometry3d';
 import { ITokenDictionary3D, Tokens3D } from './tokens3d';
 
 export interface IChangeTracker3D {
@@ -115,6 +118,29 @@ export class SimpleChangeTracker3D implements IChangeTracker3D {
     return isFaceSolid3D(this._faces, position, this._options);
   }
 
+  hasTokenFloorSupport(anchor: TokenAnchor3D, size: TokenSize3D): boolean {
+    return hasTokenFloorSupport3D(this._ty, this._faces, this._options, anchor, size);
+  }
+
+  private wouldRemovingFloorStrandAnyToken(position: GridFace3D): boolean {
+    if (position.face !== 'floor') {
+      return false;
+    }
+    const token = this._tokens.at({ x: position.x, y: position.y, z: position.z });
+    if (token === undefined || token.anchor.y !== position.y) {
+      return false;
+    }
+    for (const face of getTokenBaseFloorFaces3D(this._ty, token.anchor, token.size)) {
+      if (faces3DEqual(face, position)) {
+        continue;
+      }
+      if (this.isFaceSolid(face)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   private policyAdd<F>(doAdd: () => boolean, doRemove: () => F | undefined): boolean {
     const added = doAdd();
     if (added) {
@@ -148,8 +174,12 @@ export class SimpleChangeTracker3D implements IChangeTracker3D {
     }
 
     if (feature.kind === 'absent') {
-      // Explicit hole overrides are only meaningful on the implicit default Y=0 floor.
-      if (!isImplicitDefaultFloor3D(feature.position, this._options)) {
+      // Explicit hole overrides are only meaningful on the implicit default Y=0 floor
+      // and cannot strand a token standing on that cell as its last supported floor.
+      if (
+        !isImplicitDefaultFloor3D(feature.position, this._options) ||
+        this.wouldRemovingFloorStrandAnyToken(feature.position)
+      ) {
         return false;
       }
     } else {
@@ -185,6 +215,16 @@ export class SimpleChangeTracker3D implements IChangeTracker3D {
       return undefined;
     }
 
+    // Removing an explicit solid floor cannot strand a standing token unless
+    // the implicit default Y=0 floor still supports it beneath.
+    if (
+      existing.kind === 'solid' &&
+      !isImplicitDefaultFloor3D(position, this._options) &&
+      this.wouldRemovingFloorStrandAnyToken(position)
+    ) {
+      return undefined;
+    }
+
     return this.policyRemove(() => this._faces.remove(position));
   }
 
@@ -204,6 +244,11 @@ export class SimpleChangeTracker3D implements IChangeTracker3D {
       if (this.isFaceSolid(face)) {
         return false;
       }
+    }
+
+    // Require at least one solid floor face directly beneath the token's base footprint.
+    if (!this.hasTokenFloorSupport(feature.anchor, feature.size)) {
+      return false;
     }
 
     return this.policyAdd(

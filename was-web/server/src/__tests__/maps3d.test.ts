@@ -535,4 +535,113 @@ describe('3D Maps server integration (square3d & hex3d)', () => {
     const preservedBase = await getBaseChange3D(mapId);
     expect(preservedBase).toEqual(corruptBase);
   });
+
+  test('consolidation drops unfloored token placements and stranding floor removals with resync: true', async () => {
+    const owner = await registerUser(app, '3D Support Owner');
+    const advId = await createAdventure(app, owner.token, '3D Support Adv');
+
+    // Case 1: defaultFloor=true map — valid y=0 token, valid y=1 floored size-2 token,
+    // invalid mid-air y=1 token, invalid stranding y=0 hole, invalid stranding last y=1 floor removal
+    const mapRes = await apiPost(app, `/api/adventures/${advId}/maps`, {
+      name: 'Support Default Floor', ty: MapType.Square3D, options3d: { defaultFloor: true },
+    }, owner.token);
+    expect(mapRes.status).toBe(201);
+    const { id: mapId } = (await mapRes.json()) as { id: string };
+
+    // Valid setup: standing token at y=0, and size-2 token at y=1 supported by two floors
+    const fA = { x: 4, y: 1, z: 4, face: 'floor' as const };
+    const fB = { x: 5, y: 1, z: 5, face: 'floor' as const };
+    const validRes = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
+      chs: [
+        createToken3DAdd(makeToken3D('ground-tok', owner.uid, {
+          anchor: { kind: 'cell', x: 0, y: 0, z: 0 },
+        })),
+        createFace3DAdd({ position: fA, colour: 1, kind: 'solid' }),
+        createFace3DAdd({ position: fB, colour: 1, kind: 'solid' }),
+        createToken3DAdd(makeToken3D('balcony-tok', owner.uid, {
+          size: 2,
+          anchor: { kind: 'vertex', x: 5, y: 1, z: 5, v: 0 },
+        })),
+      ],
+    }, owner.token);
+    expect(validRes.status).toBe(201);
+
+    // Invalid unfloored y=1 token placement (accepted by stateless schema validation, dropped at consolidation)
+    const airTokRes = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
+      chs: [createToken3DAdd(makeToken3D('air-tok', owner.uid, {
+        anchor: { kind: 'cell', x: 2, y: 1, z: 2 },
+      }))],
+    }, owner.token);
+    expect(airTokRes.status).toBe(201);
+
+    // Invalid hole under ground-tok (would strand it at y=0)
+    const holeRes = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
+      chs: [createFace3DAdd({ position: { x: 0, y: 0, z: 0, face: 'floor' }, colour: 0, kind: 'absent' })],
+    }, owner.token);
+    expect(holeRes.status).toBe(201);
+
+    // Valid removal of one of two supporting floors under balcony-tok
+    const removeOneRes = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
+      chs: [createFace3DRemove(fA)],
+    }, owner.token);
+    expect(removeOneRes.status).toBe(201);
+
+    // Invalid removal of the LAST supporting floor under balcony-tok
+    const removeLastRes = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
+      chs: [createFace3DRemove(fB)],
+    }, owner.token);
+    expect(removeLastRes.status).toBe(201);
+
+    const consRes = await apiPost(
+      app,
+      `/api/adventures/${advId}/maps/${mapId}/consolidate`,
+      { resync: false },
+      owner.token,
+    );
+    expect(consRes.status).toBe(204);
+
+    const base = await getBaseChange3D(mapId);
+    expect(base).toBeDefined();
+    expect(base!.resync).toBe(true);
+
+    const tokenIds = base!.chs
+      .filter(c => c.kind === 'tokenAdd')
+      .map(c => c.feature.id)
+      .sort();
+    expect(tokenIds).toEqual(['balcony-tok', 'ground-tok']);
+
+    const faceAdds = base!.chs.filter(c => c.kind === 'faceAdd');
+    expect(faceAdds).toHaveLength(1);
+    if (faceAdds[0]?.kind === 'faceAdd') {
+      expect(faceAdds[0].feature.position).toEqual(fB);
+      expect(faceAdds[0].feature.kind).toBe('solid');
+    }
+
+    // Case 2: defaultFloor=false map — unfloored y=0 token dropped with resync: true
+    const openMapRes = await apiPost(app, `/api/adventures/${advId}/maps`, {
+      name: 'Support Open Floor', ty: MapType.Hex3D, options3d: { defaultFloor: false },
+    }, owner.token);
+    expect(openMapRes.status).toBe(201);
+    const { id: openMapId } = (await openMapRes.json()) as { id: string };
+
+    const openBadRes = await apiPost(app, `/api/adventures/${advId}/maps/${openMapId}/changes`, {
+      chs: [createToken3DAdd(makeToken3D('void-tok', owner.uid, {
+        anchor: { kind: 'cell', x: 0, y: 0, z: 0 },
+      }))],
+    }, owner.token);
+    expect(openBadRes.status).toBe(201);
+
+    const openConsRes = await apiPost(
+      app,
+      `/api/adventures/${advId}/maps/${openMapId}/consolidate`,
+      { resync: false },
+      owner.token,
+    );
+    expect(openConsRes.status).toBe(204);
+
+    const openBase = await getBaseChange3D(openMapId);
+    expect(openBase).toBeDefined();
+    expect(openBase!.resync).toBe(true);
+    expect(openBase!.chs).toEqual([]);
+  });
 });
