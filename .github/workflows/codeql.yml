@@ -1,0 +1,61 @@
+# =============================================================================
+# CodeQL — static code scanning (Advanced Setup)
+# =============================================================================
+# Maintained as an explicit workflow rather than GitHub's CodeQL Default Setup
+# because Default Setup skips pull requests from external forks, which leaves
+# the required `CodeQL` status check on `main` stuck waiting forever on
+# contributor PRs. With Advanced Setup, `on: pull_request` runs on fork PRs
+# (once approved for first-time contributors) and GitHub's code-scanning
+# exception allows uploading PR SARIF results even with a read-only fork token.
+#
+# GitHub disables scheduled workflows in public repositories after 60 days
+# without repository activity. If the weekly runs stop, re-enable this
+# workflow from the Actions tab.
+# =============================================================================
+name: CodeQL
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  schedule:
+    - cron: "17 6 * * 1"   # Mondays 06:17 UTC
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: actions
+            build-mode: none
+          - language: javascript-typescript
+            build-mode: none
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: "/language:${{ matrix.language }}"
