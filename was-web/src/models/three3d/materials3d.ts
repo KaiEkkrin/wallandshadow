@@ -55,6 +55,8 @@ import {
   DDA_ORIGIN_BIAS_X,
   DDA_ORIGIN_BIAS_Y,
   DDA_ORIGIN_BIAS_Z,
+  ENABLE_UPPER_LEDGE_FLOOR_VISIBILITY,
+  MAX_DDA_STEPS,
   MAX_SOFT_SAMPLES,
   SOFT_LOS_OFFSETS,
 } from './gridDda3d';
@@ -110,6 +112,10 @@ export interface SandboxShaderUniforms {
   uSoftOffsets: ReturnType<typeof uniformArray<'vec3'>>;
   uVogelDisk: ReturnType<typeof uniformArray<'vec2'>>;
   uStippleMode: UniformNode<'float', number>;
+  /** Scales fixed-world corridor stipple cone radii (default `1.0`). */
+  uStippleWidth: UniformNode<'float', number>;
+  /** Minimum brightness floor for out-of-LoS geometry (`0.0` pitch black, `0.25` owner preview). */
+  uLosDimFloor: UniformNode<'float', number>;
   uTargetPos: UniformNode<'vec3', THREE.Vector3>;
   uCameraForward: UniformNode<'vec3', THREE.Vector3>;
   uOccTex: THREE.DataTexture;
@@ -185,6 +191,8 @@ export function createSandboxUniforms(
     uSoftOffsets: uniformArray(softOffsetVecs, 'vec3'),
     uVogelDisk: uniformArray(vogelVecs, 'vec2'),
     uStippleMode: uniform(1),
+    uStippleWidth: uniform(1.0),
+    uLosDimFloor: uniform(0.0),
     uTargetPos: uniform(new THREE.Vector3(0.5, 0.5, 0.5)),
     uCameraForward: uniform(new THREE.Vector3(0, -0.7, -0.7).normalize()),
     uOccTex: grid.getTexture(),
@@ -232,6 +240,8 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
     uSoftOffsets,
     uVogelDisk,
     uStippleMode,
+    uStippleWidth,
+    uLosDimFloor,
     uTargetPos,
     uCameraForward,
     uOccTex,
@@ -290,13 +300,18 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
   });
 
   // Analytical 3D Grid-DDA hit-distance tracer along unit ray `dir` from `rawOrigin` up to `maxDist`.
-  // Returns the exact distance `t` to the first solid face hit (or `maxDist` if unobstructed).
-  // Used by BOTH direct ray checks (`traceDdaVisible`) AND the cached octahedral atlas baker!
-  const traceDdaHitDist = Fn(([rawOrigin, dirIn, maxDistIn]: [Vec3Node, Vec3Node, FloatNode]) => {
+  // Returns vec2(hitDist, completed):
+  // - Hit solid face at t < maxT: vec2(t, 0.0)
+  // - Reached maxT unobstructed within MAX_DDA_STEPS: vec2(maxT, 1.0)
+  // - Exhausted MAX_DDA_STEPS without hitting wall or reaching maxT: vec2(lastSafeT, 0.0)
+  //   (so the octahedral baker preserves clear distance along the walked prefix while
+  //   `traceDdaVisible` treats exhaustion strictly as dark, matching CPU `traceRayDda3D`).
+  const traceDdaHitDistEx = Fn(([rawOrigin, dirIn, maxDistIn]: [Vec3Node, Vec3Node, FloatNode]) => {
     const origin = rawOrigin.add(vec3(DDA_ORIGIN_BIAS_X, DDA_ORIGIN_BIAS_Y, DDA_ORIGIN_BIAS_Z)).toVar();
     const dir = dirIn.toVar();
     const maxT = maxDistIn.toVar();
-    const hitDist = maxT.toVar();
+    const hitDist = float(0.0).toVar();
+    const completed = float(0.0).toVar();
 
     const eps = float(1e-6);
     const largeT = float(1e9);
@@ -332,17 +347,19 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
         largeT
       ).toVar();
 
-      Loop(72, () => {
+      Loop(MAX_DDA_STEPS, () => {
         const tNext = min(tMaxX, min(tMaxY, tMaxZ));
         If(tNext.greaterThanEqual(maxT), () => {
+          hitDist.assign(maxT);
+          completed.assign(1.0);
           Break();
         });
+        hitDist.assign(tNext);
 
         If(tMaxX.lessThanEqual(tMaxY).and(tMaxX.lessThanEqual(tMaxZ)), () => {
           const fx = select(stepX.greaterThan(0.0), cx.add(1.0), cx);
           const hit = sampleBlocksSight(fx, cy, cz, float(0.0));
           If(hit.greaterThan(0.5), () => {
-            hitDist.assign(tNext);
             Break();
           });
           cx.assign(cx.add(stepX));
@@ -352,7 +369,6 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
             const fz = select(stepZ.greaterThan(0.0), cz.add(1.0), cz);
             const hit = sampleBlocksSight(cx, cy, fz, float(1.0));
             If(hit.greaterThan(0.5), () => {
-              hitDist.assign(tNext);
               Break();
             });
             cz.assign(cz.add(stepZ));
@@ -362,7 +378,6 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
             const fy = select(stepY.greaterThan(0.0), cy.add(1.0), cy);
             const hit = sampleBlocksSight(cx, fy, cz, float(3.0));
             If(hit.greaterThan(0.5), () => {
-              hitDist.assign(tNext);
               Break();
             });
             cy.assign(cy.add(stepY));
@@ -407,7 +422,7 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
         largeT
       ).toVar();
 
-      Loop(72, () => {
+      Loop(MAX_DDA_STEPS, () => {
         const c0 = cq.add(cr.mul(0.5));
         const c1 = cq.mul(0.5).add(cr);
         const c2 = cq.mul(-0.5).add(cr.mul(0.5));
@@ -434,14 +449,16 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
 
         const tNext = min(min(t0, t1), min(t2, tMaxY));
         If(tNext.greaterThanEqual(maxT), () => {
+          hitDist.assign(maxT);
+          completed.assign(1.0);
           Break();
         });
+        hitDist.assign(tNext);
 
         If(t0.lessThanEqual(t1).and(t0.lessThanEqual(t2)).and(t0.lessThanEqual(tMaxY)), () => {
           const fqHit = select(d0.greaterThan(0.0), cq, cq.sub(1.0));
           const hit = sampleBlocksSight(fqHit, cy, cr, float(0.0));
           If(hit.greaterThan(0.5), () => {
-            hitDist.assign(tNext);
             Break();
           });
           cq.assign(select(d0.greaterThan(0.0), cq.add(1.0), cq.sub(1.0)));
@@ -450,7 +467,6 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
             const frHit = select(d1.greaterThan(0.0), cr, cr.sub(1.0));
             const hit = sampleBlocksSight(cq, cy, frHit, float(1.0));
             If(hit.greaterThan(0.5), () => {
-              hitDist.assign(tNext);
               Break();
             });
             cr.assign(select(d1.greaterThan(0.0), cr.add(1.0), cr.sub(1.0)));
@@ -460,7 +476,6 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
             const frHit = select(d2.greaterThan(0.0), cr, cr.sub(1.0));
             const hit = sampleBlocksSight(fqHit, cy, frHit, float(2.0));
             If(hit.greaterThan(0.5), () => {
-              hitDist.assign(tNext);
               Break();
             });
             cq.assign(select(d2.greaterThan(0.0), cq.sub(1.0), cq.add(1.0)));
@@ -470,7 +485,6 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
             const fyHit = select(stepY.greaterThan(0.0), cy.add(1.0), cy);
             const hit = sampleBlocksSight(cq, fyHit, cr, float(3.0));
             If(hit.greaterThan(0.5), () => {
-              hitDist.assign(tNext);
               Break();
             });
             cy.assign(cy.add(stepY));
@@ -479,21 +493,24 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
       });
     });
 
-    return hitDist;
+    return vec2(hitDist, completed);
   });
 
-  // Direct point-to-point binary analytical Grid-DDA visibility matching CPU `traceRayDda3D`
+  // Direct point-to-point binary analytical Grid-DDA visibility matching CPU `traceRayDda3D`:
+  // returns 0.0 (dark) past `OCT_MAX_DIST` or on `MAX_DDA_STEPS` exhaustion.
   const traceDdaVisible = Fn(([rawOrigin, target]: [Vec3Node, Vec3Node]) => {
     const origin = rawOrigin.add(vec3(DDA_ORIGIN_BIAS_X, DDA_ORIGIN_BIAS_Y, DDA_ORIGIN_BIAS_Z));
     const delta = target.sub(origin);
     const dist = length(delta);
-    const visible = float(1.0).toVar();
+    const visible = float(0.0).toVar();
 
-    If(dist.greaterThan(0.001), () => {
+    If(dist.lessThanEqual(0.001), () => {
+      visible.assign(1.0);
+    }).ElseIf(dist.lessThan(float(OCT_MAX_DIST)), () => {
       const dir = delta.div(dist);
       const maxT = max(float(0.0), dist.sub(0.015));
-      const hitDist = traceDdaHitDist(rawOrigin, dir, maxT);
-      visible.assign(select(hitDist.lessThan(maxT.sub(1e-5)), float(0.0), float(1.0)));
+      const ddaRes = traceDdaHitDistEx(rawOrigin, dir, maxT);
+      visible.assign(select(ddaRes.y.greaterThan(0.5), float(1.0), float(0.0)));
     });
 
     return visible;
@@ -619,7 +636,7 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
 
       If(dist.lessThanEqual(0.05), () => {
         vis.assign(1.0);
-      }).Else(() => {
+      }).ElseIf(dist.lessThan(float(OCT_MAX_DIST)), () => {
         const dir = delta.div(dist).toVar();
         // Skip surfaces facing strictly away from the observer (e.g. top of a balcony viewed from below!)
         const ndv = dot(surfNormal, dir.negate());
@@ -756,13 +773,30 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
         const viewerEye = uViewerPos.element(i).toVar();
         const viewerIdxF = float(i).toVar();
         const viewerVis = float(0.0).toVar();
+        const evalPos = targetVar.toVar();
+        const evalUseNormal = checkVar.toVar();
+
+        // Signposted Option A vs Option B toggle (`ENABLE_UPPER_LEDGE_FLOOR_VISIBILITY` in gridDda3d.ts):
+        // when true, upward-facing floor surfaces viewed from below evaluate LoS at the open cell
+        // center directly above the floor without back-face early-out so open balconies light up
+        // while sealed / walled-off upper rooms remain dark.
+        if (ENABLE_UPPER_LEDGE_FLOOR_VISIBILITY) {
+          const isUpperLedge = checkVar
+            .greaterThan(0.5)
+            .and(normVar.y.greaterThan(0.5))
+            .and(viewerEye.y.lessThan(targetVar.y));
+          If(isUpperLedge, () => {
+            evalPos.assign(vec3(targetVar.x, floor(targetVar.y.add(0.1)).add(0.5), targetVar.z));
+            evalUseNormal.assign(0.0);
+          });
+        }
 
         If(uSoftMode.lessThan(0.5), () => {
           viewerVis.assign(
-            sampleOctahedralViewerSoftLos(viewerIdxF, viewerEye, targetVar, normVar, checkVar)
+            sampleOctahedralViewerSoftLos(viewerIdxF, viewerEye, evalPos, normVar, evalUseNormal)
           );
         }).Else(() => {
-          viewerVis.assign(computeSingleViewerSoftLos(viewerEye, targetVar));
+          viewerVis.assign(computeSingleViewerSoftLos(viewerEye, evalPos));
         });
 
         combined.assign(float(1.0).sub(float(1.0).sub(combined).mul(float(1.0).sub(viewerVis))));
@@ -816,7 +850,7 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
       const octUV = vec2(localU.mul(2.0).sub(1.0), localV.mul(2.0).sub(1.0));
       const dir = octDecodeDir(octUV);
       const eye = uViewerPos.element(viewerIdx).toVar();
-      const hitDist = traceDdaHitDist(eye, dir, float(OCT_MAX_DIST));
+      const hitDist = traceDdaHitDistEx(eye, dir, float(OCT_MAX_DIST)).x;
 
       const dNorm = clamp(hitDist.div(float(OCT_MAX_DIST)), 0.0, 1.0);
       const scaled = dNorm.mul(255.0);
@@ -856,7 +890,7 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
       const toFrag = worldP.sub(cameraPosition);
       const fragAlong = dot(toFrag, viewDir);
 
-      // Mode 1: Fixed-world Corridor Cone (+50% wider: inner 1.72, outer 3.98 world units)
+      // Mode 1: Fixed-world Corridor Cone (+50% wider: inner 1.72, outer 3.98 world units, scaled by uStippleWidth)
       If(uStippleMode.lessThan(1.5), () => {
         const isAboveBaseFloor = isFloorFlag.lessThan(0.5).or(worldP.y.greaterThan(uTargetPos.y.add(0.35)));
         If(isAboveBaseFloor, () => {
@@ -864,7 +898,10 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
           If(closerMargin.greaterThan(0.0), () => {
             const closestOnRay = cameraPosition.add(viewDir.mul(fragAlong));
             const radialDist = length(worldP.sub(closestOnRay));
-            const radialMask = float(1.0).sub(smoothstep(1.72, 3.98, radialDist));
+            const safeStippleWidth = max(uStippleWidth, float(0.001));
+            const radialMask = float(1.0).sub(
+              smoothstep(float(1.72).mul(safeStippleWidth), float(3.98).mul(safeStippleWidth), radialDist)
+            );
             const depthMask = smoothstep(0.0, 1.2, closerMargin);
             fadeAmount.assign(radialMask.mul(depthMask).mul(0.78));
           });
@@ -1169,9 +1206,11 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
         const samplePos = positionWorld.add(n.mul(0.03));
         const losVis = sharedLosVisNode;
 
-        // Mode 2: Line-of-Sight Only (soft penumbra transitioning cleanly to pitch-black semantic umbra)
+        // Mode 2: Line-of-Sight Only (soft penumbra transitioning cleanly to pitch-black semantic umbra,
+        // or dimmed preview floor when uLosDimFloor > 0 for owner token-selection preview)
         If(uLightingMode.lessThan(2.5), () => {
-          finalColor.assign(stylized.mul(losVis));
+          const effectiveVis = mix(uLosDimFloor, float(1.0), losVis);
+          finalColor.assign(stylized.mul(effectiveVis));
         })
           // Mode 3: LoS + Placed Colored Lights (semantic umbra vs dim cool penumbra vs lit colored light)
           .Else(() => {
