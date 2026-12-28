@@ -14,13 +14,15 @@ import {
   pow,
   vec3,
 } from 'three/tsl';
-import type {
-  GridCoord3D,
-  GridFace3D,
-  IFace3D,
-  IMapOptions3D,
-  TokenAnchor3D,
-  TokenSize3D,
+import {
+  type GridCoord3D,
+  type GridFace3D,
+  type IFace3D,
+  type IMapOptions3D,
+  MapType,
+  type TokenAnchor3D,
+  type TokenSize3D,
+  getTokenOccupiedCells3D,
 } from '@wallandshadow/shared';
 
 import { hexColours } from '../featureColour';
@@ -51,7 +53,10 @@ import {
   verticalFaceTransform,
   worldToCellCoord,
 } from './grid3d';
-import { isPointVisibleToAnyViewer } from './gridDda3d';
+import {
+  isCellVisibleToAnyViewer,
+  isPointVisibleToAnyViewer,
+} from './gridDda3d';
 import {
   MAX_VIEWERS,
   type SandboxShaderUniforms,
@@ -64,15 +69,22 @@ import { RendererCore3D } from './rendererCore3d';
 import {
   DEFAULT_FLOOR_HALF_SPAN_XZ,
   DEFAULT_FLOOR_RECENTER_MARGIN_XZ,
+  DEFAULT_FLOOR_SKIRT_HALF_SPAN_XZ,
   DEFAULT_OCCUPANCY_RECENTER_MARGIN_XZ,
+  HEX_DEFAULT_FLOOR_PAD_WORLD,
   type WindowBounds3D,
+  type WorldRectXZ,
   buildOccupancyFacePlacements,
+  computeDefaultFloorSkirtRects,
   computeDefaultFloorWindow,
+  computeDefaultFloorWorldRect,
+  computeHexFloorCellsInWorldRect,
   computeSlidingOccupancyBounds,
   isCoordInBounds,
+  isCoordInDefaultFloorRect,
   shouldExpandOccupancyY,
   shouldRecenterWindow,
-  shouldRecenterWindowXZ,
+  shouldRecenterWorldRectXZ,
 } from './slidingWindow3d';
 import {
   type LoadedTokenTemplate,
@@ -155,6 +167,7 @@ export interface Drawing3DTokenInput {
   readonly noteVisibleToPlayers?: boolean;
   readonly spriteUrl?: string;
   readonly selectable?: boolean;
+  readonly owned?: boolean;
   readonly isViewer?: boolean;
   readonly modelId?: string;
 }
@@ -197,6 +210,9 @@ const DEFAULT_FLOOR_HEX = '#3b4252';
 const INVALID_PREVIEW_HEX = '#f43f5e';
 const DEFAULT_FLOOR_SLAB_HEIGHT = WALL_THICKNESS - 0.004;
 const DEFAULT_FLOOR_SLAB_Y_OFFSET = -0.002;
+const DEFAULT_FLOOR_TOP_Y = DEFAULT_FLOOR_SLAB_HEIGHT * 0.5 + DEFAULT_FLOOR_SLAB_Y_OFFSET;
+const HEX_SKIRT_Y_DROP = 0.015;
+const DEFAULT_FLOOR_SKIRT_SHADE = 0.96;
 const DEFAULT_FLOOR_CAPACITY = (DEFAULT_FLOOR_HALF_SPAN_XZ * 2 + 1) ** 2;
 const ACTIVE_GRID_SQUARE_HALF_SPAN = 20;
 const ACTIVE_GRID_HEX_RADIUS = 14;
@@ -447,11 +463,72 @@ function noteOverlaysEqual(
   return true;
 }
 
+/**
+ * Determines whether a token should be mounted and projected under the active
+ * LoS mode. In strict `'los'` mode:
+ * - Active viewers and player-owned tokens stay visible.
+ * - Non-viewer tokens fail closed when no viewer eyes or occupancy grid exist.
+ * - Otherwise a non-viewer token is visible iff ANY of its occupied 3D cells
+ *   (from `getTokenOccupiedCells3D`) is visible to at least one viewer.
+ */
+export function isTokenVisibleInLos3D(params: {
+  readonly gridType: GridType3D;
+  readonly token: Drawing3DTokenInput;
+  readonly losMode: Drawing3DLosMode;
+  readonly occupancyGrid: OccupancyGrid3D | null;
+  readonly viewerEyes: readonly WorldPoint3D[];
+}): boolean {
+  if (params.losMode !== 'los') {
+    return true;
+  }
+  if (params.token.isViewer === true || params.token.owned === true) {
+    return true;
+  }
+  if (params.viewerEyes.length === 0 || params.occupancyGrid === null) {
+    return false;
+  }
+  const mapType = params.gridType === 'square3d' ? MapType.Square3D : MapType.Hex3D;
+  const occupiedCells = getTokenOccupiedCells3D(mapType, params.token.anchor, params.token.size);
+  return occupiedCells.some((cell) =>
+    isCellVisibleToAnyViewer(
+      params.occupancyGrid!,
+      params.viewerEyes,
+      cell,
+      MAX_VIEWER_LOS_DIST_SAMPLES
+    )
+  );
+}
+
+/**
+ * Filters tokens to only those visible under the active LoS mode so culled
+ * enemies are omitted from both 3D pawn meshes and projected React overlays.
+ */
+export function filterVisibleTokensForLos3D(params: {
+  readonly gridType: GridType3D;
+  readonly tokens: readonly Drawing3DTokenInput[];
+  readonly losMode: Drawing3DLosMode;
+  readonly occupancyGrid: OccupancyGrid3D | null;
+  readonly viewerEyes: readonly WorldPoint3D[];
+}): Drawing3DTokenInput[] {
+  if (params.losMode !== 'los') {
+    return [...params.tokens];
+  }
+  return params.tokens.filter((token) =>
+    isTokenVisibleInLos3D({
+      gridType: params.gridType,
+      token,
+      losMode: params.losMode,
+      occupancyGrid: params.occupancyGrid,
+      viewerEyes: params.viewerEyes,
+    })
+  );
+}
+
 interface ActiveTokenRecord {
-  readonly input: Drawing3DTokenInput;
+  input: Drawing3DTokenInput;
   readonly anchorWorldCenter: THREE.Vector3;
   readonly anchorWorldRadius: number;
-  readonly selected: boolean;
+  selected: boolean;
 }
 
 interface ActiveCellNoteRecord {
@@ -484,11 +561,14 @@ export class Drawing3D {
   private _occupancyGrid: OccupancyGrid3D | null = null;
   private _occupancyBounds: WindowBounds3D | null = null;
   private _defaultFloorWindow: WindowBounds3D | null = null;
+  private _defaultFloorRect: WorldRectXZ | null = null;
   private _lastOccupancyMap = new Map<string, FaceOccupancy>();
   private _explicitY0FloorKeys = new Set<string>();
   private _lastExplicitY0Signature = '';
   private _lastExplicitGeomSignature = '';
   private _lastDefaultFloorSignature = '';
+  private _lastTokenMeshSignature = '';
+  private _lastNoteSignature = '';
 
   private _octBaker: OctahedralBaker3D | null = null;
   private _octAtlasDirty = true;
@@ -501,6 +581,8 @@ export class Drawing3D {
   private _explicitMeshes: THREE.InstancedMesh[] = [];
   private _defaultFloorMesh: THREE.InstancedMesh | null = null;
   private _defaultFloorGeom: THREE.BufferGeometry | null = null;
+  private _defaultFloorSkirtMesh: THREE.InstancedMesh | null = null;
+  private _defaultFloorSkirtGeom: THREE.BufferGeometry | null = null;
   private _defaultFloorGridType: GridType3D | null = null;
 
   private _activeGridLines: THREE.LineSegments | null = null;
@@ -720,6 +802,32 @@ export class Drawing3D {
     this._syncAllFromSnapshot(snapshot, forceRebuild);
   }
 
+  /**
+   * Fast preview-only update used on `mousemove` hover/drag so preview meshes
+   * refresh without face sorting, occupancy diffing, or token-mesh rebuilds.
+   */
+  syncPreview(
+    hoverPreview: Drawing3DPreviewState | null,
+    dragPreview: Drawing3DPreviewState | null,
+    marqueeRect: Drawing3DMarqueeRect | null
+  ): void {
+    const prev = this._snapshot;
+    if (!prev) {
+      return;
+    }
+    const next: Drawing3DSnapshot = {
+      ...prev,
+      hoverPreview,
+      dragPreview,
+      marqueeRect,
+    };
+    this._snapshot = next;
+    if (this._disposed || !this._scene || !this._rendererCore?.renderer) {
+      return;
+    }
+    this._rebuildPreviews(next);
+  }
+
   setCameraMode(mode: 'diablo-persp' | 'top-down'): void {
     const nextPitch = mode === 'top-down' ? 89 : 50;
     this._cameraController.applyConfig({
@@ -819,8 +927,26 @@ export class Drawing3D {
     return { x: cell.x, y: this._activeY, z: cell.z };
   }
 
+  private _hasOutOfRangeY(snapshot: Drawing3DSnapshot, bounds: WindowBounds3D): boolean {
+    const { min, max } = bounds;
+    for (let i = 0; i < snapshot.viewers.length; i++) {
+      const a = snapshot.viewers[i].anchor;
+      if (a.x >= min.x && a.x <= max.x && a.z >= min.z && a.z <= max.z) {
+        if (a.y < min.y || a.y > max.y) return true;
+      }
+    }
+    for (let i = 0; i < snapshot.faces.length; i++) {
+      const p = snapshot.faces[i].position;
+      if (p.x >= min.x && p.x <= max.x && p.z >= min.z && p.z <= max.z) {
+        if (p.y < min.y || p.y > max.y) return true;
+      }
+    }
+    return false;
+  }
+
   private _syncAllFromSnapshot(snapshot: Drawing3DSnapshot, forceOccupancyRebuild: boolean): void {
     const camCell = this._getCameraCellCoord(snapshot.gridType);
+    const camWorld = cellCenterToWorld(snapshot.gridType, camCell);
     let nextOccBounds: WindowBounds3D | null = null;
     let needsOccRebuild =
       forceOccupancyRebuild ||
@@ -829,7 +955,11 @@ export class Drawing3D {
       this._materials === null ||
       shouldRecenterWindow(this._occupancyBounds, camCell, DEFAULT_OCCUPANCY_RECENTER_MARGIN_XZ);
 
-    if (!needsOccRebuild && this._occupancyBounds !== null) {
+    if (
+      !needsOccRebuild &&
+      this._occupancyBounds !== null &&
+      this._hasOutOfRangeY(snapshot, this._occupancyBounds)
+    ) {
       const desired = computeSlidingOccupancyBounds({
         cameraTarget: camCell,
         viewerCells: snapshot.viewers.map((v) => ({
@@ -853,10 +983,10 @@ export class Drawing3D {
     const needsFloorWindowRecenter =
       snapshot.options3d.defaultFloor &&
       (forceOccupancyRebuild ||
-        this._defaultFloorWindow === null ||
-        shouldRecenterWindowXZ(
-          this._defaultFloorWindow,
-          camCell,
+        this._defaultFloorRect === null ||
+        shouldRecenterWorldRectXZ(
+          this._defaultFloorRect,
+          camWorld,
           DEFAULT_FLOOR_RECENTER_MARGIN_XZ
         ));
 
@@ -869,10 +999,16 @@ export class Drawing3D {
     if (snapshot.options3d.defaultFloor) {
       if (needsFloorWindowRecenter || needsOccRebuild) {
         this._defaultFloorWindow = computeDefaultFloorWindow(camCell, DEFAULT_FLOOR_HALF_SPAN_XZ);
+        this._defaultFloorRect = computeDefaultFloorWorldRect(
+          snapshot.gridType,
+          camCell,
+          DEFAULT_FLOOR_HALF_SPAN_XZ
+        );
         this._lastDefaultFloorSignature = '';
       }
     } else {
       this._defaultFloorWindow = null;
+      this._defaultFloorRect = null;
       this._lastDefaultFloorSignature = '';
       this._disposeDefaultFloorMesh();
     }
@@ -1008,7 +1144,7 @@ export class Drawing3D {
     const group = this._explicitGeomGroup;
     const materials = this._materials;
     const occBounds = this._occupancyBounds;
-    const floorBounds = this._defaultFloorWindow;
+    const floorRect = this._defaultFloorRect;
     if (!group || !materials || !occBounds) return;
 
     const solidPlacements: FacePlacement3D[] = [];
@@ -1028,10 +1164,9 @@ export class Drawing3D {
       const inOcc = isCoordInBounds(coord, occBounds);
       const inFloor =
         snapshot.options3d.defaultFloor &&
-        floorBounds !== null &&
+        floorRect !== null &&
         channel === 'floor' &&
-        y === 0 &&
-        isCoordInBounds(coord, floorBounds);
+        isCoordInDefaultFloorRect(snapshot.gridType, coord, floorRect);
       if (!inOcc && !inFloor) continue;
 
       solidPlacements.push({
@@ -1191,19 +1326,29 @@ export class Drawing3D {
     }
 
     const floorWin = this._defaultFloorWindow;
-    if (!floorWin) return;
+    const floorRect = this._defaultFloorRect;
+    if (!floorWin || !floorRect) return;
 
-    const sig = `${snapshot.gridType}:${floorWin.min.x},${floorWin.min.z}..${floorWin.max.x},${floorWin.max.z}:${this._lastExplicitY0Signature}`;
+    const sig = `${snapshot.gridType}:${floorRect.minX.toFixed(2)},${floorRect.minZ.toFixed(2)}..${floorRect.maxX.toFixed(2)},${floorRect.maxZ.toFixed(2)}:${this._lastExplicitY0Signature}`;
     if (!forceRebuild && sig === this._lastDefaultFloorSignature) {
       if (this._defaultFloorMesh) {
         this._defaultFloorMesh.visible = true;
+      }
+      if (this._defaultFloorSkirtMesh) {
+        this._defaultFloorSkirtMesh.visible = true;
       }
       return;
     }
     this._lastDefaultFloorSignature = sig;
 
+    const hexCells =
+      snapshot.gridType === 'hex3d'
+        ? computeHexFloorCellsInWorldRect(floorRect, HEX_DEFAULT_FLOOR_PAD_WORLD)
+        : null;
     const totalCells =
-      (floorWin.max.x - floorWin.min.x + 1) * (floorWin.max.z - floorWin.min.z + 1);
+      hexCells !== null
+        ? hexCells.length
+        : (floorWin.max.x - floorWin.min.x + 1) * (floorWin.max.z - floorWin.min.z + 1);
     const neededCap = Math.max(DEFAULT_FLOOR_CAPACITY, totalCells);
 
     if (
@@ -1229,30 +1374,90 @@ export class Drawing3D {
     SCRATCH_SCALE.set(1, 1, 1);
 
     let count = 0;
-    for (let z = floorWin.min.z; z <= floorWin.max.z; z++) {
-      for (let x = floorWin.min.x; x <= floorWin.max.x; x++) {
-        if (this._explicitY0FloorKeys.has(`${x},${z}`)) continue;
-        const center = floorFaceCenter(snapshot.gridType, { x, y: 0, z });
+    if (hexCells !== null) {
+      for (let i = 0; i < hexCells.length; i++) {
+        const cell = hexCells[i];
+        if (this._explicitY0FloorKeys.has(`${cell.x},${cell.z}`)) continue;
+        const center = floorFaceCenter('hex3d', cell);
         SCRATCH_POS.set(center.x, center.y, center.z);
         SCRATCH_MATRIX.compose(SCRATCH_POS, SCRATCH_QUAT, SCRATCH_SCALE);
         mesh.setMatrixAt(count, SCRATCH_MATRIX);
-
-        let shade: number;
-        if (snapshot.gridType === 'square3d') {
-          shade = ((x + z) & 1) === 0 ? 1.0 : 0.92;
-        } else {
-          const tri = (((x - z) % 3) + 3) % 3;
-          shade = tri === 0 ? 0.92 : tri === 1 ? 0.99 : 1.06;
-        }
+        const tri = (((cell.x - cell.z) % 3) + 3) % 3;
+        const shade = tri === 0 ? 0.92 : tri === 1 ? 0.99 : 1.06;
         SCRATCH_COLOR.copy(SCRATCH_BASE_FLOOR_COLOR).multiplyScalar(shade);
         mesh.setColorAt(count, SCRATCH_COLOR);
         count++;
+      }
+    } else {
+      for (let z = floorWin.min.z; z <= floorWin.max.z; z++) {
+        for (let x = floorWin.min.x; x <= floorWin.max.x; x++) {
+          if (this._explicitY0FloorKeys.has(`${x},${z}`)) continue;
+          const center = floorFaceCenter('square3d', { x, y: 0, z });
+          SCRATCH_POS.set(center.x, center.y, center.z);
+          SCRATCH_MATRIX.compose(SCRATCH_POS, SCRATCH_QUAT, SCRATCH_SCALE);
+          mesh.setMatrixAt(count, SCRATCH_MATRIX);
+          const shade = ((x + z) & 1) === 0 ? 1.0 : 0.92;
+          SCRATCH_COLOR.copy(SCRATCH_BASE_FLOOR_COLOR).multiplyScalar(shade);
+          mesh.setColorAt(count, SCRATCH_COLOR);
+          count++;
+        }
       }
     }
 
     mesh.count = count;
     mesh.instanceMatrix.needsUpdate = true;
     if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+
+    this._rebuildDefaultFloorSkirt(snapshot.gridType, floorRect);
+  }
+
+  private _rebuildDefaultFloorSkirt(gridType: GridType3D, floorRect: WorldRectXZ): void {
+    const scene = this._scene;
+    const materials = this._materials;
+    if (!scene || !materials) return;
+
+    const strips = computeDefaultFloorSkirtRects(floorRect, DEFAULT_FLOOR_SKIRT_HALF_SPAN_XZ);
+    if (strips.length === 0) {
+      if (this._defaultFloorSkirtMesh) {
+        this._defaultFloorSkirtMesh.visible = false;
+      }
+      return;
+    }
+
+    if (!this._defaultFloorSkirtMesh) {
+      const geom = new THREE.PlaneGeometry(1, 1);
+      geom.rotateX(-Math.PI / 2);
+      // Use floorJointMaterial (same LoS/stipple/dimming shader, zero UV panel border).
+      const mesh = new THREE.InstancedMesh(geom, materials.floorJointMaterial, 4);
+      mesh.castShadow = false;
+      mesh.receiveShadow = true;
+      mesh.frustumCulled = false;
+      scene.add(mesh);
+      this._defaultFloorSkirtGeom = geom;
+      this._defaultFloorSkirtMesh = mesh;
+    }
+
+    const skirtMesh = this._defaultFloorSkirtMesh;
+    skirtMesh.visible = true;
+    // Square3D sits strictly outside integer tile edges with zero overlap; Hex3D drops
+    // slightly below the slab top so the jagged outer hex rim never z-fights at far range
+    // while keeping the entire inner window unobstructed for Y=0 holes.
+    const skirtY = gridType === 'hex3d' ? DEFAULT_FLOOR_TOP_Y - HEX_SKIRT_Y_DROP : DEFAULT_FLOOR_TOP_Y;
+    SCRATCH_QUAT.identity();
+    SCRATCH_COLOR.copy(SCRATCH_BASE_FLOOR_COLOR).multiplyScalar(DEFAULT_FLOOR_SKIRT_SHADE);
+
+    for (let i = 0; i < strips.length; i++) {
+      const s = strips[i];
+      SCRATCH_POS.set((s.minX + s.maxX) * 0.5, skirtY, (s.minZ + s.maxZ) * 0.5);
+      SCRATCH_SCALE.set(s.maxX - s.minX, 1, s.maxZ - s.minZ);
+      SCRATCH_MATRIX.compose(SCRATCH_POS, SCRATCH_QUAT, SCRATCH_SCALE);
+      skirtMesh.setMatrixAt(i, SCRATCH_MATRIX);
+      skirtMesh.setColorAt(i, SCRATCH_COLOR);
+    }
+
+    skirtMesh.count = strips.length;
+    skirtMesh.instanceMatrix.needsUpdate = true;
+    if (skirtMesh.instanceColor) skirtMesh.instanceColor.needsUpdate = true;
   }
 
   private _syncViewerAndDisplayUniforms(snapshot: Drawing3DSnapshot): void {
@@ -1315,72 +1520,111 @@ export class Drawing3D {
     const materials = this._materials;
     if (!tokenGroup || !materials) return;
 
-    tokenGroup.clear();
-    this._tokenRecords = [];
-    this._noteRecords = [];
-
     const selectedSet = new Set(snapshot.selectedTokenIds);
-    const selectedRingBases: { x: number; y: number; z: number; size: TokenSize3D }[] = [];
+    const visibleTokens = filterVisibleTokensForLos3D({
+      gridType: snapshot.gridType,
+      tokens: snapshot.tokens,
+      losMode: snapshot.losMode,
+      occupancyGrid: this._occupancyGrid,
+      viewerEyes: this._viewerEyes,
+    });
 
-    if (this._templates) {
-      for (const tok of snapshot.tokens) {
-        const modelKind = resolveTokenModelKind(tok.modelId);
-        const tpl = this._templates[modelKind];
-        const base = tokenAnchor3DToWorldBase(snapshot.gridType, tok.anchor, tok.size);
-        const tokenBaseY = base.y + HALF_THICKNESS;
-        const scaleFactor = tok.size * 0.92;
+    const sigParts: string[] = [snapshot.gridType];
+    for (let i = 0; i < visibleTokens.length; i++) {
+      const tok = visibleTokens[i];
+      const v = tok.anchor.kind === 'vertex' ? tok.anchor.v : -1;
+      const isSelected = selectedSet.has(tok.id) ? 1 : 0;
+      sigParts.push(
+        `${tok.id},${tok.anchor.kind},${tok.anchor.x},${tok.anchor.y},${tok.anchor.z},${v},${tok.size},${tok.colour},${tok.modelId ?? ''},${isSelected}`
+      );
+    }
+    const tokenMeshSig = sigParts.join(';');
 
-        const group = new THREE.Group();
-        group.position.set(base.x, tokenBaseY, base.z);
-        group.scale.setScalar(scaleFactor);
+    if (tokenMeshSig !== this._lastTokenMeshSignature) {
+      this._lastTokenMeshSignature = tokenMeshSig;
+      tokenGroup.clear();
+      this._tokenRecords = [];
+      const selectedRingBases: { x: number; y: number; z: number; size: TokenSize3D }[] = [];
 
-        const hex = getPaletteHex(tok.colour);
-        let tokenMat = this._tokenMaterialCache.get(hex);
-        if (!tokenMat) {
-          tokenMat = materials.createTokenMaterial(hex);
-          this._tokenMaterialCache.set(hex, tokenMat);
-        }
+      if (this._templates) {
+        for (const tok of visibleTokens) {
+          const modelKind = resolveTokenModelKind(tok.modelId);
+          const tpl = this._templates[modelKind];
+          const base = tokenAnchor3DToWorldBase(snapshot.gridType, tok.anchor, tok.size);
+          const tokenBaseY = base.y + HALF_THICKNESS;
+          const scaleFactor = tok.size * 0.92;
 
-        for (const geom of tpl.bodyGeometries) {
-          const mesh = new THREE.Mesh(geom, tokenMat);
-          mesh.castShadow = false;
-          mesh.receiveShadow = true;
-          group.add(mesh);
-        }
-        tokenGroup.add(group);
+          const group = new THREE.Group();
+          group.position.set(base.x, tokenBaseY, base.z);
+          group.scale.setScalar(scaleFactor);
 
-        const anchorWorldCenter = new THREE.Vector3(
-          base.x + tpl.anchorCenter.x * scaleFactor,
-          tokenBaseY + tpl.anchorCenter.y * scaleFactor,
-          base.z + tpl.anchorCenter.z * scaleFactor
-        );
-        const isSelected = selectedSet.has(tok.id);
-        this._tokenRecords.push({
-          input: tok,
-          anchorWorldCenter,
-          anchorWorldRadius: tpl.anchorRadius * scaleFactor,
-          selected: isSelected,
-        });
+          const hex = getPaletteHex(tok.colour);
+          let tokenMat = this._tokenMaterialCache.get(hex);
+          if (!tokenMat) {
+            tokenMat = materials.createTokenMaterial(hex);
+            this._tokenMaterialCache.set(hex, tokenMat);
+          }
 
-        if (isSelected) {
-          selectedRingBases.push({
-            x: base.x,
-            y: tokenBaseY + 0.012,
-            z: base.z,
-            size: tok.size,
+          for (const geom of tpl.bodyGeometries) {
+            const mesh = new THREE.Mesh(geom, tokenMat);
+            mesh.castShadow = false;
+            mesh.receiveShadow = true;
+            group.add(mesh);
+          }
+          tokenGroup.add(group);
+
+          const anchorWorldCenter = new THREE.Vector3(
+            base.x + tpl.anchorCenter.x * scaleFactor,
+            tokenBaseY + tpl.anchorCenter.y * scaleFactor,
+            base.z + tpl.anchorCenter.z * scaleFactor
+          );
+          const isSelected = selectedSet.has(tok.id);
+          this._tokenRecords.push({
+            input: tok,
+            anchorWorldCenter,
+            anchorWorldRadius: tpl.anchorRadius * scaleFactor,
+            selected: isSelected,
           });
+
+          if (isSelected) {
+            selectedRingBases.push({
+              x: base.x,
+              y: tokenBaseY + 0.012,
+              z: base.z,
+              size: tok.size,
+            });
+          }
         }
+      }
+
+      this._updateSelectionRings(snapshot.gridType, selectedRingBases);
+    } else if (this._tokenRecords.length === visibleTokens.length) {
+      // Refresh non-mesh overlay metadata (e.g. spriteUrl, note, text) without rebuilding meshes.
+      for (let i = 0; i < visibleTokens.length; i++) {
+        const tok = visibleTokens[i];
+        this._tokenRecords[i].input = tok;
+        this._tokenRecords[i].selected = selectedSet.has(tok.id);
       }
     }
 
-    this._updateSelectionRings(snapshot.gridType, selectedRingBases);
-
-    for (const note of snapshot.notes) {
-      const center = cellCenterToWorld(snapshot.gridType, note.position);
-      this._noteRecords.push({
-        input: note,
-        worldPos: new THREE.Vector3(center.x, center.y, center.z),
-      });
+    const noteSigParts: string[] = [snapshot.gridType];
+    for (let i = 0; i < snapshot.notes.length; i++) {
+      const note = snapshot.notes[i];
+      noteSigParts.push(
+        `${note.id},${note.position.x},${note.position.y},${note.position.z},${note.colour},${note.visibleToPlayers ? 1 : 0},${note.text}`
+      );
+    }
+    const noteSig = noteSigParts.join(';');
+    if (noteSig !== this._lastNoteSignature) {
+      this._lastNoteSignature = noteSig;
+      this._noteRecords = [];
+      for (const note of snapshot.notes) {
+        const center = cellCenterToWorld(snapshot.gridType, note.position);
+        this._noteRecords.push({
+          input: note,
+          worldPos: new THREE.Vector3(center.x, center.y, center.z),
+        });
+      }
     }
   }
 
@@ -1661,20 +1905,26 @@ export class Drawing3D {
     if (!snapshot || !this._occupancyBounds) return;
 
     const camCell = this._getCameraCellCoord(snapshot.gridType);
+    const camWorld = cellCenterToWorld(snapshot.gridType, camCell);
     if (shouldRecenterWindow(this._occupancyBounds, camCell, DEFAULT_OCCUPANCY_RECENTER_MARGIN_XZ)) {
       this._syncAllFromSnapshot(snapshot, true);
       return;
     }
     if (
       snapshot.options3d.defaultFloor &&
-      (this._defaultFloorWindow === null ||
-        shouldRecenterWindowXZ(
-          this._defaultFloorWindow,
-          camCell,
+      (this._defaultFloorRect === null ||
+        shouldRecenterWorldRectXZ(
+          this._defaultFloorRect,
+          camWorld,
           DEFAULT_FLOOR_RECENTER_MARGIN_XZ
         ))
     ) {
       this._defaultFloorWindow = computeDefaultFloorWindow(camCell, DEFAULT_FLOOR_HALF_SPAN_XZ);
+      this._defaultFloorRect = computeDefaultFloorWorldRect(
+        snapshot.gridType,
+        camCell,
+        DEFAULT_FLOOR_HALF_SPAN_XZ
+      );
       this._rebuildDefaultFloorMeshIfNeeded(snapshot, true);
       this._rebuildExplicitGeometryIfNeeded(snapshot, false);
     }
@@ -1741,21 +1991,10 @@ export class Drawing3D {
     const projectedNotes: ProjectedNote3D[] = [];
 
     for (const rec of this._tokenRecords) {
-      let inLos = true;
-      if (cullByLos) {
-        inLos =
-          hasLosContext && this._occupancyGrid !== null
-            ? isPointVisibleToAnyViewer(
-                this._occupancyGrid,
-                this._viewerEyes,
-                rec.anchorWorldCenter,
-                MAX_VIEWER_LOS_DIST_SAMPLES
-              )
-            : false;
-      }
-
+      // _tokenRecords is already filtered by isTokenVisibleInLos3D so culled enemies
+      // and their notes are never emitted into React state.
       SCRATCH_NDC.copy(rec.anchorWorldCenter).project(cam);
-      const onScreen = inLos && SCRATCH_NDC.z >= -1 && SCRATCH_NDC.z <= 1;
+      const onScreen = SCRATCH_NDC.z >= -1 && SCRATCH_NDC.z <= 1;
       const sx = (SCRATCH_NDC.x * 0.5 + 0.5) * w;
       const sy = (-SCRATCH_NDC.y * 0.5 + 0.5) * h;
 
@@ -1882,6 +2121,15 @@ export class Drawing3D {
       this._defaultFloorGeom.dispose();
       this._defaultFloorGeom = null;
     }
+    if (this._defaultFloorSkirtMesh) {
+      this._defaultFloorSkirtMesh.removeFromParent();
+      this._defaultFloorSkirtMesh.dispose();
+      this._defaultFloorSkirtMesh = null;
+    }
+    if (this._defaultFloorSkirtGeom) {
+      this._defaultFloorSkirtGeom.dispose();
+      this._defaultFloorSkirtGeom = null;
+    }
     this._defaultFloorGridType = null;
   }
 
@@ -1978,7 +2226,10 @@ export class Drawing3D {
     }
     this._occupancyBounds = null;
     this._defaultFloorWindow = null;
+    this._defaultFloorRect = null;
     this._lastDefaultFloorSignature = '';
+    this._lastTokenMeshSignature = '';
+    this._lastNoteSignature = '';
     this._lastOccupancyMap.clear();
     this._uniforms = null;
   }

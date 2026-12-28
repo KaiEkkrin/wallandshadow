@@ -112,6 +112,11 @@ export interface IDrawing3DLike {
   readonly cameraController: ICameraController3DLike;
   readonly occupancyGrid: OccupancyGrid3D | null;
   syncScene(snapshot: Drawing3DSnapshot): void;
+  syncPreview?(
+    hoverPreview: Drawing3DPreviewState | null,
+    dragPreview: Drawing3DPreviewState | null,
+    marqueeRect: Drawing3DMarqueeRect | null
+  ): void;
   setCameraMode(mode: CameraMode3D): void;
   resetView(target?: WorldPoint3D): void;
   setActiveY(y: number): void;
@@ -657,8 +662,10 @@ export class Map3DStateMachine {
 
   resetView(tokenId?: string): void {
     let target: WorldPoint3D;
+    let nextActiveY: number;
     const explicitTok = tokenId ? this._tracker.tokens.ofId(tokenId) : undefined;
     if (explicitTok) {
+      nextActiveY = normalizeZero(Math.trunc(explicitTok.anchor.y));
       const base = tokenAnchor3DToWorldBase(
         this._gridType,
         explicitTok.anchor,
@@ -668,6 +675,7 @@ export class Map3DStateMachine {
     } else {
       const viewers = this._selectActiveViewerTokens();
       if (viewers.length > 0 && (!this.seeEverything || this._visionMode === 'groupVision')) {
+        nextActiveY = normalizeZero(Math.trunc(viewers[0].anchor.y));
         const base = tokenAnchor3DToWorldBase(
           this._gridType,
           viewers[0].anchor,
@@ -675,11 +683,21 @@ export class Map3DStateMachine {
         );
         target = { x: base.x, y: base.y + 0.5, z: base.z };
       } else {
-        target = cellCenterToWorld(this._gridType, { x: 0, y: this._activeY, z: 0 });
+        nextActiveY = 0;
+        target = cellCenterToWorld(this._gridType, { x: 0, y: 0, z: 0 });
       }
     }
+    const activeYChanged = nextActiveY !== this._activeY;
+    if (activeYChanged) {
+      this._activeY = nextActiveY;
+      this._drawing?.setActiveY(nextActiveY);
+    }
     this._drawing?.resetView(target);
-    this._syncViewersIfChanged();
+    if (activeYChanged) {
+      this._pushDrawingSnapshot();
+    } else {
+      this._syncViewersIfChanged();
+    }
     this._emitState();
   }
 
@@ -743,7 +761,14 @@ export class Map3DStateMachine {
     this._hoverPreview = hoverPreview;
     this._dragPreview = dragPreview;
     this._marqueeRect = marqueeRect;
-    this._pushDrawingSnapshot();
+    if (!this._drawing || this._isDisposed) {
+      return;
+    }
+    if (this._drawing.syncPreview) {
+      this._drawing.syncPreview(hoverPreview, dragPreview, marqueeRect);
+    } else {
+      this._pushDrawingSnapshot();
+    }
   }
 
   async submitChanges(chs: Change3D[]): Promise<void> {
@@ -787,7 +812,7 @@ export class Map3DStateMachine {
         z: normalizeZero(Math.trunc(rawFace.z)),
         face: rawFace.face,
       };
-      if (!isValidFaceChannel3D(this._gridType, face.face)) continue;
+      if (face.face === 'floor' || !isValidFaceChannel3D(this._gridType, face.face)) continue;
       const key = face3DString(face);
       if (seen.has(key)) continue;
       seen.add(key);
@@ -1339,6 +1364,7 @@ export class Map3DStateMachine {
         noteVisibleToPlayers: tok.noteVisibleToPlayers,
         spriteUrl,
         selectable: selectable.has(tok.id),
+        owned: !this.seeEverything && tok.players.includes(this._uid),
         isViewer: viewerSet.has(tok.id),
         modelId: tok.modelId || undefined,
       };

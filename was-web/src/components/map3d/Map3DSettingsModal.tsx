@@ -8,7 +8,6 @@ import Tabs from 'react-bootstrap/Tabs';
 
 import { IAdventureIdentified, IMap, MapType } from '@wallandshadow/shared';
 import BusyElement from '../BusyElement';
-import { logError } from '../../services/consoleLogger';
 import {
   clampStippleCorridorWidth,
   type DisplaySettings3D,
@@ -115,8 +114,8 @@ function Map3DSettingsModal({
       .then(() => {
         setIsSaving(false);
       })
-      .catch((err: unknown) => {
-        logError('Failed to save 3D map settings', err);
+      .catch(() => {
+        // Error is already logged and surfaced via toast by Map3D.handleSaveMap.
         setIsSaving(false);
       });
   }, [map, isOwner, handleSaveMap, name, description, ffa, enableGroupVision]);

@@ -611,6 +611,7 @@ export class Map3DUi {
     }
 
     if (e.key === 'PageUp') {
+      if (this._dragKind !== 'none') return;
       e.preventDefault?.();
       this._sm.stepActiveY(1);
       this._changeState({ ...this._state, activeY: this._sm.activeY });
@@ -618,6 +619,7 @@ export class Map3DUi {
     }
 
     if (e.key === 'PageDown') {
+      if (this._dragKind !== 'none') return;
       e.preventDefault?.();
       this._sm.stepActiveY(-1);
       this._changeState({ ...this._state, activeY: this._sm.activeY });
@@ -786,7 +788,7 @@ export class Map3DUi {
 
   deleteToken(): void {
     const tok = this._state.tokenToEdit;
-    if (tok) {
+    if (tok && this._sm.seeEverything) {
       void this._sm.submitChanges([createToken3DRemove(tok.anchor, tok.id)]);
       this._sm.clearSelection();
     }
@@ -795,12 +797,14 @@ export class Map3DUi {
 
   confirmTokenDeletion(): void {
     if (!this._state.showTokenDeletion) return;
-    const chs = this._state.tokensToDelete.map((t) =>
-      createToken3DRemove(t.anchor, t.id)
-    );
-    if (chs.length > 0) {
-      void this._sm.submitChanges(chs);
-      this._sm.clearSelection();
+    if (this._sm.seeEverything) {
+      const chs = this._state.tokensToDelete.map((t) =>
+        createToken3DRemove(t.anchor, t.id)
+      );
+      if (chs.length > 0) {
+        void this._sm.submitChanges(chs);
+        this._sm.clearSelection();
+      }
     }
     this.modalClose();
   }

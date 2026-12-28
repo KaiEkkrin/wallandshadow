@@ -1,10 +1,18 @@
 import type { IFace3D, IMapOptions3D } from '@wallandshadow/shared';
 
-import type { FacePlacement3D, GridCoord3D } from './types';
+import { HALF_SQRT3, cellCenterToWorld } from './grid3d';
+import type { FacePlacement3D, GridCoord3D, GridType3D } from './types';
 
 export interface WindowBounds3D {
   readonly min: GridCoord3D;
   readonly max: GridCoord3D;
+}
+
+export interface WorldRectXZ {
+  readonly minX: number;
+  readonly maxX: number;
+  readonly minZ: number;
+  readonly maxZ: number;
 }
 
 export const DEFAULT_OCCUPANCY_HALF_SPAN_XZ = 64;
@@ -15,6 +23,8 @@ export const DEFAULT_OCCUPANCY_RECENTER_MARGIN_XZ = 24;
 
 export const DEFAULT_FLOOR_HALF_SPAN_XZ = 36;
 export const DEFAULT_FLOOR_RECENTER_MARGIN_XZ = 30;
+export const DEFAULT_FLOOR_SKIRT_HALF_SPAN_XZ = 240;
+export const HEX_DEFAULT_FLOOR_PAD_WORLD = 1.2;
 
 function isInsideXZ(coord: GridCoord3D, minX: number, maxX: number, minZ: number, maxZ: number): boolean {
   return coord.x >= minX && coord.x <= maxX && coord.z >= minZ && coord.z <= maxZ;
@@ -121,8 +131,8 @@ export function computeSlidingOccupancyBounds(params: {
 
 /**
  * Computes the generous `Y = 0` visual window for implicit default-floor tiles
- * centered around `cameraTarget` so zooming out and panning down never exposes
- * hard floor edges.
+ * centered around `cameraTarget` so holes and joints stay richly detailed near
+ * the camera while the surrounding horizon skirt eliminates hard edges.
  */
 export function computeDefaultFloorWindow(
   cameraTarget: GridCoord3D,
@@ -135,6 +145,146 @@ export function computeDefaultFloorWindow(
     min: { x: cx - span, y: 0, z: cz - span },
     max: { x: cx + span, y: 0, z: cz + span },
   };
+}
+
+/**
+ * Computes the exact axis-aligned world-space XZ rectangle covered by the
+ * instanced `Y = 0` default-floor tile window for both `square3d` and `hex3d`.
+ * - `square3d`: matches integer cell edges `[cx - span, cx + span + 1] × [cz - span, cz + span + 1]`.
+ * - `hex3d`: centered on the camera cell's world position with `±span` world units.
+ */
+export function computeDefaultFloorWorldRect(
+  gridType: GridType3D,
+  cameraTarget: GridCoord3D,
+  halfSpanXZ: number = DEFAULT_FLOOR_HALF_SPAN_XZ
+): WorldRectXZ {
+  const span = Math.max(0, Math.floor(halfSpanXZ));
+  if (gridType === 'square3d') {
+    const cx = Math.floor(cameraTarget.x);
+    const cz = Math.floor(cameraTarget.z);
+    return {
+      minX: cx - span,
+      maxX: cx + span + 1,
+      minZ: cz - span,
+      maxZ: cz + span + 1,
+    };
+  }
+  const center = cellCenterToWorld('hex3d', {
+    x: Math.floor(cameraTarget.x),
+    y: 0,
+    z: Math.floor(cameraTarget.z),
+  });
+  return {
+    minX: center.x - span,
+    maxX: center.x + span,
+    minZ: center.z - span,
+    maxZ: center.z + span,
+  };
+}
+
+/**
+ * Returns true when `worldCenter` is within `marginXZ` world units of any edge
+ * of `rect`, allowing identical XZ recenter checks across `square3d` and `hex3d`.
+ */
+export function shouldRecenterWorldRectXZ(
+  rect: WorldRectXZ,
+  worldCenter: { readonly x: number; readonly z: number },
+  marginXZ: number = DEFAULT_FLOOR_RECENTER_MARGIN_XZ
+): boolean {
+  return (
+    worldCenter.x < rect.minX + marginXZ ||
+    worldCenter.x > rect.maxX - marginXZ ||
+    worldCenter.z < rect.minZ + marginXZ ||
+    worldCenter.z > rect.maxZ - marginXZ
+  );
+}
+
+/**
+ * Returns true when `coord` lies at `Y = 0` inside the active default-floor
+ * world rectangle (including the seam pad for `hex3d` crowns).
+ */
+export function isCoordInDefaultFloorRect(
+  gridType: GridType3D,
+  coord: GridCoord3D,
+  rect: WorldRectXZ
+): boolean {
+  if (coord.y !== 0) {
+    return false;
+  }
+  if (gridType === 'square3d') {
+    return (
+      coord.x >= rect.minX &&
+      coord.x < rect.maxX &&
+      coord.z >= rect.minZ &&
+      coord.z < rect.maxZ
+    );
+  }
+  const center = cellCenterToWorld('hex3d', coord);
+  return (
+    center.x >= rect.minX - HEX_DEFAULT_FLOOR_PAD_WORLD &&
+    center.x <= rect.maxX + HEX_DEFAULT_FLOOR_PAD_WORLD &&
+    center.z >= rect.minZ - HEX_DEFAULT_FLOOR_PAD_WORLD &&
+    center.z <= rect.maxZ + HEX_DEFAULT_FLOOR_PAD_WORLD
+  );
+}
+
+/**
+ * Enumerates all pointy-top axial `(q, 0, r)` hex cells whose centers fall
+ * inside `rect` expanded by `padWorld` so the perimeter seamlessly meets the
+ * outer horizon skirt without exposing triangular edge gaps.
+ */
+export function computeHexFloorCellsInWorldRect(
+  rect: WorldRectXZ,
+  padWorld: number = HEX_DEFAULT_FLOOR_PAD_WORLD
+): GridCoord3D[] {
+  const minZ = rect.minZ - padWorld;
+  const maxZ = rect.maxZ + padWorld;
+  const minX = rect.minX - padWorld;
+  const maxX = rect.maxX + padWorld;
+  const rMin = Math.floor(minZ / HALF_SQRT3);
+  const rMax = Math.ceil(maxZ / HALF_SQRT3);
+  const out: GridCoord3D[] = [];
+  for (let r = rMin; r <= rMax; r++) {
+    const wz = HALF_SQRT3 * r;
+    if (wz < minZ || wz > maxZ) continue;
+    const qMin = Math.floor(minX - 0.5 * r);
+    const qMax = Math.ceil(maxX - 0.5 * r);
+    for (let q = qMin; q <= qMax; q++) {
+      const wx = q + 0.5 * r;
+      if (wx < minX || wx > maxX) continue;
+      out.push({ x: q, y: 0, z: r });
+    }
+  }
+  return out;
+}
+
+/**
+ * Builds 4 non-overlapping axis-aligned horizon skirt strips strictly outside
+ * `innerRect`, extending out to `±skirtHalfSpanXZ` around `innerRect`'s center.
+ * Keeps explicit `Y = 0` holes inside `innerRect` completely unobstructed while
+ * eliminating hard floor edges at max zoom-out and minimum pitch.
+ */
+export function computeDefaultFloorSkirtRects(
+  innerRect: WorldRectXZ,
+  skirtHalfSpanXZ: number = DEFAULT_FLOOR_SKIRT_HALF_SPAN_XZ
+): WorldRectXZ[] {
+  const cx = (innerRect.minX + innerRect.maxX) * 0.5;
+  const cz = (innerRect.minZ + innerRect.maxZ) * 0.5;
+  const span = Math.max(0, skirtHalfSpanXZ);
+  const outerMinX = Math.min(innerRect.minX, cx - span);
+  const outerMaxX = Math.max(innerRect.maxX, cx + span);
+  const outerMinZ = Math.min(innerRect.minZ, cz - span);
+  const outerMaxZ = Math.max(innerRect.maxZ, cz + span);
+
+  const strips: WorldRectXZ[] = [
+    // North & South full-width bands
+    { minX: outerMinX, maxX: outerMaxX, minZ: outerMinZ, maxZ: innerRect.minZ },
+    { minX: outerMinX, maxX: outerMaxX, minZ: innerRect.maxZ, maxZ: outerMaxZ },
+    // West & East inner-height bands
+    { minX: outerMinX, maxX: innerRect.minX, minZ: innerRect.minZ, maxZ: innerRect.maxZ },
+    { minX: innerRect.maxX, maxX: outerMaxX, minZ: innerRect.minZ, maxZ: innerRect.maxZ },
+  ];
+  return strips.filter((s) => s.maxX > s.minX && s.maxZ > s.minZ);
 }
 
 /**

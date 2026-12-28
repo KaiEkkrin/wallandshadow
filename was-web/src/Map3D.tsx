@@ -882,7 +882,7 @@ function Map3D({ map }: IMap3DProps) {
             setFloorBrushSize={size => ui?.setFloorBrushSize(size)}
             selectedColour={uiState.selectedColour}
             setSelectedColour={colour => ui?.setSelectedColour(colour)}
-            activeY={uiState.activeY}
+            activeY={mapState?.activeY ?? uiState.activeY}
             stepActiveY={delta => ui?.stepActiveY(delta)}
             resetActiveY={() => ui?.setActiveY(0)}
             cameraMode={cameraMode}

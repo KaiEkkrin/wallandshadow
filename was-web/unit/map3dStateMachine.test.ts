@@ -23,10 +23,14 @@ import {
 
 import { CameraController3D } from '../src/models/three3d/camera3d';
 import { DEFAULT_DISPLAY_SETTINGS_3D, type DisplaySettings3D } from '../src/models/three3d/displaySettings3d';
-import type {
-  Drawing3DSnapshot,
-  ProjectedNote3D,
-  ProjectedTokenOverlay3D,
+import {
+  filterVisibleTokensForLos3D,
+  type Drawing3DMarqueeRect,
+  type Drawing3DPreviewState,
+  type Drawing3DSnapshot,
+  type Drawing3DTokenInput,
+  type ProjectedNote3D,
+  type ProjectedTokenOverlay3D,
 } from '../src/models/three3d/drawing3d';
 import { cellCenterToWorld, getToken3DEyeWorldPosition, type WorldPoint3D } from '../src/models/three3d/grid3d';
 import { ENABLE_UPPER_LEDGE_FLOOR_VISIBILITY } from '../src/models/three3d/gridDda3d';
@@ -124,6 +128,11 @@ interface FakeDrawingHandle {
   readonly cameraController: CameraController3D;
   lastSnapshot: Drawing3DSnapshot | null;
   snapshots: Drawing3DSnapshot[];
+  previewCalls: Array<{
+    hoverPreview: Drawing3DPreviewState | null;
+    dragPreview: Drawing3DPreviewState | null;
+    marqueeRect: Drawing3DMarqueeRect | null;
+  }>;
   setOccupancyGrid(grid: OccupancyGrid3D | null): void;
   emitOverlays(tokens: readonly ProjectedTokenOverlay3D[], notes?: readonly ProjectedNote3D[]): void;
   dispose(): void;
@@ -168,6 +177,7 @@ function createFakeDrawing(opts: {
     cameraController,
     lastSnapshot: null,
     snapshots: [],
+    previewCalls: [],
     setOccupancyGrid(grid) {
       if (ownsOccupancy && occupancy) occupancy.dispose();
       occupancy = grid;
@@ -202,6 +212,17 @@ function createFakeDrawing(opts: {
             facesToPlacements(snapshot.faces)
           );
           ownsOccupancy = true;
+        }
+      },
+      syncPreview(hoverPreview, dragPreview, marqueeRect) {
+        handle.previewCalls.push({ hoverPreview, dragPreview, marqueeRect });
+        if (handle.lastSnapshot) {
+          handle.lastSnapshot = {
+            ...handle.lastSnapshot,
+            hoverPreview,
+            dragPreview,
+            marqueeRect,
+          };
         }
       },
       setCameraMode(mode: CameraMode3D) {
@@ -1408,6 +1429,241 @@ describe('Map3DUi — 2D-matched mouse & keyboard bindings', () => {
     expect(fake.cameraController.target.y).toBeCloseTo(2.5, 5);
     expect(fake.cameraController.target.z).toBeCloseTo(-0.5, 5);
 
+    sm.dispose();
+    fake.dispose();
+  });
+
+  it('filterVisibleTokensForLos3D checks all occupied cells for multi-cell enemies, omits culled enemies, and fails closed', () => {
+    // Wall sits at x = 3.0 (cell 3's f0 face), spanning z in [-2, 2) and y in [0, 3)
+    const placements: FacePlacement3D[] = [];
+    for (let z = -2; z <= 1; z++) {
+      for (let y = 0; y <= 2; y++) {
+        placements.push({ coord: { x: 3, y, z }, channel: 'f0', occupancy: 1, colourIndex: 1 });
+      }
+    }
+    const grid = new OccupancyGrid3D(
+      'square3d',
+      true,
+      { x: -4, y: -1, z: -4 },
+      { x: 8, y: 4, z: 8 },
+      placements
+    );
+    try {
+      const viewerEye = getToken3DEyeWorldPosition(
+        'square3d',
+        { kind: 'cell', x: 0, y: 0, z: 0 },
+        1
+      );
+      const viewer: Drawing3DTokenInput = {
+        id: 'hero',
+        anchor: { kind: 'cell', x: 0, y: 0, z: 0 },
+        size: 1,
+        colour: 0,
+        text: 'H',
+        isViewer: true,
+      };
+      const ownedHidden: Drawing3DTokenInput = {
+        id: 'pet',
+        anchor: { kind: 'cell', x: 5, y: 0, z: 0 },
+        size: 1,
+        colour: 0,
+        text: 'P',
+        owned: true,
+      };
+      // Size-2 enemy anchored at vertex (5,0,1) occupies x in [4,5], y in [0,1], z in [0,1] -> completely behind wall
+      const hiddenBig: Drawing3DTokenInput = {
+        id: 'hidden-ogre',
+        anchor: { kind: 'vertex', x: 5, y: 0, z: 1, v: 0 },
+        size: 2,
+        colour: 2,
+        text: 'HO',
+      };
+      // Size-2 enemy anchored at vertex (4,0,2) occupies x in [3,4], y in [0,1], z in [1,2]:
+      // anchor world center (4, y, 2) is occluded by the wall at x=3, z<2, while cell (3,0,2) peeks around z=2!
+      const peekingBig: Drawing3DTokenInput = {
+        id: 'peeking-ogre',
+        anchor: { kind: 'vertex', x: 4, y: 0, z: 2, v: 0 },
+        size: 2,
+        colour: 2,
+        text: 'PO',
+      };
+      const tokens = [viewer, ownedHidden, hiddenBig, peekingBig];
+
+      const strictResult = filterVisibleTokensForLos3D({
+        gridType: 'square3d',
+        tokens,
+        losMode: 'los',
+        occupancyGrid: grid,
+        viewerEyes: [viewerEye],
+      });
+      expect(strictResult.map((t) => t.id)).toEqual(['hero', 'pet', 'peeking-ogre']);
+
+      // Fails closed when zero viewer eyes or null occupancy grid exist, keeping only viewer/owned tokens
+      expect(
+        filterVisibleTokensForLos3D({
+          gridType: 'square3d',
+          tokens,
+          losMode: 'los',
+          occupancyGrid: grid,
+          viewerEyes: [],
+        }).map((t) => t.id)
+      ).toEqual(['hero', 'pet']);
+      expect(
+        filterVisibleTokensForLos3D({
+          gridType: 'square3d',
+          tokens,
+          losMode: 'los',
+          occupancyGrid: null,
+          viewerEyes: [viewerEye],
+        }).map((t) => t.id)
+      ).toEqual(['hero', 'pet']);
+
+      // Non-strict modes ('dim' and 'all') keep all tokens
+      expect(
+        filterVisibleTokensForLos3D({
+          gridType: 'square3d',
+          tokens,
+          losMode: 'dim',
+          occupancyGrid: grid,
+          viewerEyes: [],
+        }).map((t) => t.id)
+      ).toEqual(['hero', 'pet', 'hidden-ogre', 'peeking-ogre']);
+      expect(
+        filterVisibleTokensForLos3D({
+          gridType: 'square3d',
+          tokens,
+          losMode: 'all',
+          occupancyGrid: null,
+          viewerEyes: [],
+        }).map((t) => t.id)
+      ).toEqual(['hero', 'pet', 'hidden-ogre', 'peeking-ogre']);
+    } finally {
+      grid.dispose();
+    }
+  });
+
+  it('setPreviewState uses fast syncPreview path without invoking full syncScene', () => {
+    const fake = createFakeDrawing();
+    const sm = new Map3DStateMachine({
+      map: makeMap(),
+      uid: 'owner-1',
+      sendChanges: vi.fn().mockResolvedValue(undefined),
+      drawing: fake.drawing,
+    });
+    const syncCountBefore = fake.snapshots.length;
+    const hover: Drawing3DPreviewState = {
+      floors: [{ x: 1, y: 0, z: 2 }],
+      colour: 3,
+    };
+    const marquee: Drawing3DMarqueeRect = { left: 10, top: 20, width: 100, height: 80 };
+
+    sm.setPreviewState(hover, null, marquee);
+    expect(fake.snapshots.length).toBe(syncCountBefore);
+    expect(fake.previewCalls).toEqual([{ hoverPreview: hover, dragPreview: null, marqueeRect: marquee }]);
+
+    sm.setPreviewState(null, null, null);
+    expect(fake.snapshots.length).toBe(syncCountBefore);
+    expect(fake.previewCalls).toHaveLength(2);
+
+    sm.dispose();
+    fake.dispose();
+  });
+
+  it('resetView updates activeY to token.anchor.y (or 0 when resetting to origin), rejects floor in buildWallChanges, and guards delete/PageUp', () => {
+    const sendChanges = vi.fn().mockResolvedValue(undefined);
+    const fake = createFakeDrawing();
+    const sm = new Map3DStateMachine({
+      map: makeMap({ ffa: true }),
+      uid: 'owner-1',
+      sendChanges,
+      drawing: fake.drawing,
+    });
+    const upperTok = makeToken('upper', { kind: 'cell', x: 2, y: 2, z: -1 }, { players: ['owner-1'] });
+    sm.applyIncomingChanges(
+      makeBaseChanges([
+        createFace3DAdd({ position: { x: 2, y: 2, z: -1, face: 'floor' }, colour: 0, kind: 'solid' }),
+        createToken3DAdd(upperTok),
+      ])
+    );
+
+    sm.setActiveY(0);
+    expect(sm.activeY).toBe(0);
+    sm.resetView('upper');
+    expect(sm.activeY).toBe(2);
+    expect(sm.snapshot.activeY).toBe(2);
+    expect(fake.lastSnapshot?.activeY).toBe(2);
+    expect(fake.cameraController.target.y).toBeCloseTo(2.5, 5);
+
+    // Resetting with no token as owner (non-viewer lock) restores activeY = 0
+    sm.resetView();
+    expect(sm.activeY).toBe(0);
+    expect(sm.snapshot.activeY).toBe(0);
+    expect(fake.lastSnapshot?.activeY).toBe(0);
+
+    // buildWallChanges rejects 'floor' faces
+    const floorWallChanges = sm.buildWallChanges(
+      [
+        { x: 0, y: 0, z: 0, face: 'floor' },
+        { x: 0, y: 0, z: 0, face: 'f0' },
+      ],
+      1
+    );
+    expect(floorWallChanges).toHaveLength(1);
+    expect(floorWallChanges[0]).toMatchObject({
+      kind: 'faceAdd',
+      feature: { position: { face: 'f0' } },
+    });
+
+    // PageUp/PageDown ignored while dragging, and non-owner cannot delete tokens
+    const playerFake = createFakeDrawing();
+    const playerSend = vi.fn().mockResolvedValue(undefined);
+    const playerSm = new Map3DStateMachine({
+      map: makeMap({ ffa: false }),
+      uid: 'player-1',
+      sendChanges: playerSend,
+      drawing: playerFake.drawing,
+    });
+    const enemy = makeToken('enemy', { kind: 'cell', x: 4, y: 0, z: 0 }, { players: ['other'] });
+    const mine = makeToken('mine', { kind: 'cell', x: 0, y: 0, z: 0 }, { players: ['player-1'] });
+    playerSm.applyIncomingChanges(makeBaseChanges([createToken3DAdd(enemy), createToken3DAdd(mine)]));
+    const snapTokens = playerFake.lastSnapshot?.tokens ?? [];
+    expect(snapTokens.find((t) => t.id === 'mine')?.owned).toBe(true);
+    expect(snapTokens.find((t) => t.id === 'enemy')?.owned).toBe(false);
+    expect(snapTokens.find((t) => t.id === 'enemy')?.selectable).toBe(false);
+
+    let uiState!: Map3DUiState;
+    const ui = new Map3DUi({
+      stateMachine: playerSm,
+      setState: (s) => {
+        uiState = s;
+      },
+      onError: vi.fn(),
+    });
+    uiState = ui.getState();
+
+    // Start view pan drag -> PageUp / PageDown should be ignored
+    ui.mouseDown({ clientX: 400, clientY: 300, button: 0, shiftKey: false, ctrlKey: false });
+    expect(uiState.isDraggingView).toBe(true);
+    ui.keyDown({ key: 'PageUp' }, false);
+    ui.keyDown({ key: 'PageDown' }, false);
+    expect(playerSm.activeY).toBe(0);
+    expect(uiState.activeY).toBe(0);
+    ui.cancelDrag();
+
+    // deleteToken & confirmTokenDeletion are no-ops for non-owners
+    playerSm.selectTokens(['mine']);
+    ui.editToken(mine);
+    ui.deleteToken();
+    expect(playerSend).not.toHaveBeenCalled();
+
+    ui.keyUp({ key: 'Delete' }, true);
+    expect(uiState.showTokenDeletion).toBe(true);
+    ui.confirmTokenDeletion();
+    expect(playerSend).not.toHaveBeenCalled();
+    expect(uiState.showTokenDeletion).toBe(false);
+
+    playerSm.dispose();
+    playerFake.dispose();
     sm.dispose();
     fake.dispose();
   });

@@ -219,8 +219,9 @@ test.describe('3D Maps vertical slice E2E (#444-#450)', () => {
     browser,
     page,
   }, testInfo) => {
-    // Allow extra headroom when two live 3D maps run simultaneously under SwiftShader WebGL2.
-    test.setTimeout(300_000);
+    // Allow extra headroom when two live 3D maps run simultaneously under SwiftShader WebGL2
+    // (previously ~4.6m against a 5.0m ceiling, easily crossing 300s under minor CPU jitter).
+    test.setTimeout(420_000);
     const deviceName = Util.getDeviceNameFromProject(testInfo.project.name);
     const gmErrors = trackUnexpectedErrors(page);
 

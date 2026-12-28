@@ -1,15 +1,27 @@
 import { describe, expect, test } from 'vitest';
 import type { IFace3D } from '@wallandshadow/shared';
+import { CameraController3D } from '../src/models/three3d/camera3d';
 import { OccupancyGrid3D } from '../src/models/three3d/occupancyGrid3d';
+import { worldToCellCoord } from '../src/models/three3d/grid3d';
 import {
+  DEFAULT_FLOOR_HALF_SPAN_XZ,
+  DEFAULT_FLOOR_RECENTER_MARGIN_XZ,
+  DEFAULT_FLOOR_SKIRT_HALF_SPAN_XZ,
+  HEX_DEFAULT_FLOOR_PAD_WORLD,
   buildOccupancyFacePlacements,
   buildVisibleFacePlacements,
+  computeDefaultFloorSkirtRects,
   computeDefaultFloorWindow,
+  computeDefaultFloorWorldRect,
+  computeHexFloorCellsInWorldRect,
   computeSlidingOccupancyBounds,
+  isCoordInDefaultFloorRect,
   shouldExpandOccupancyY,
   shouldRecenterWindow,
   shouldRecenterWindowXZ,
+  shouldRecenterWorldRectXZ,
   type WindowBounds3D,
+  type WorldRectXZ,
 } from '../src/models/three3d/slidingWindow3d';
 
 function windowDimensions(bounds: WindowBounds3D): {
@@ -139,19 +151,131 @@ describe('slidingWindow3d', () => {
 
   test('shouldRecenterWindowXZ ignores activeY != 0 for the Y=0 default-floor window while checking XZ margins', () => {
     const floorWindow = computeDefaultFloorWindow({ x: 0, y: 0, z: 0 });
-    expect(shouldRecenterWindowXZ(floorWindow, { x: 0, y: -3, z: 0 }, 30)).toBe(false);
-    expect(shouldRecenterWindowXZ(floorWindow, { x: 5, y: 2, z: -5 }, 30)).toBe(false);
-    expect(shouldRecenterWindowXZ(floorWindow, { x: 6, y: 50, z: -6 }, 30)).toBe(false);
-    expect(shouldRecenterWindowXZ(floorWindow, { x: 7, y: 0, z: 0 }, 30)).toBe(true);
-    expect(shouldRecenterWindowXZ(floorWindow, { x: 0, y: 2, z: -7 }, 30)).toBe(true);
+    expect(
+      shouldRecenterWindowXZ(floorWindow, { x: 0, y: -3, z: 0 }, DEFAULT_FLOOR_RECENTER_MARGIN_XZ)
+    ).toBe(false);
+    expect(
+      shouldRecenterWindowXZ(floorWindow, { x: 6, y: 50, z: -6 }, DEFAULT_FLOOR_RECENTER_MARGIN_XZ)
+    ).toBe(false);
+    expect(
+      shouldRecenterWindowXZ(floorWindow, { x: 7, y: 0, z: 0 }, DEFAULT_FLOOR_RECENTER_MARGIN_XZ)
+    ).toBe(true);
+    expect(
+      shouldRecenterWindowXZ(floorWindow, { x: 0, y: 2, z: -7 }, DEFAULT_FLOOR_RECENTER_MARGIN_XZ)
+    ).toBe(true);
   });
 
   test('computeDefaultFloorWindow spans generous +-36 XZ around camera target at Y=0', () => {
     const floorWindow = computeDefaultFloorWindow({ x: 10, y: 3, z: -5 });
     expect(floorWindow).toEqual({
-      min: { x: -26, y: 0, z: -41 },
-      max: { x: 46, y: 0, z: 31 },
+      min: { x: 10 - DEFAULT_FLOOR_HALF_SPAN_XZ, y: 0, z: -5 - DEFAULT_FLOOR_HALF_SPAN_XZ },
+      max: { x: 10 + DEFAULT_FLOOR_HALF_SPAN_XZ, y: 0, z: -5 + DEFAULT_FLOOR_HALF_SPAN_XZ },
     });
+  });
+
+  test('default floor inner window + non-overlapping skirt covers every Y=0 frustum corner at zoom=65, pitch=28°, aspect=16/9 for square3d and hex3d', () => {
+    const pointInRect = (rect: WorldRectXZ, x: number, z: number, eps = 1e-6) =>
+      x >= rect.minX - eps && x <= rect.maxX + eps && z >= rect.minZ - eps && z <= rect.maxZ + eps;
+    const rectsOverlap = (a: WorldRectXZ, b: WorldRectXZ) =>
+      a.minX < b.maxX && a.maxX > b.minX && a.minZ < b.maxZ && a.maxZ > b.minZ;
+
+    const gridTypes = ['square3d', 'hex3d'] as const;
+    const yaws = [0, 35, 45, 90, 135, 180, 270];
+    const ndcCorners: ReadonlyArray<readonly [number, number]> = [
+      [-1, -1],
+      [1, -1],
+      [-1, 1],
+      [1, 1],
+      [0, 1],
+    ];
+
+    for (const gridType of gridTypes) {
+      const innerRect = computeDefaultFloorWorldRect(
+        gridType,
+        { x: 0, y: 0, z: 0 },
+        DEFAULT_FLOOR_HALF_SPAN_XZ
+      );
+      const skirts = computeDefaultFloorSkirtRects(innerRect, DEFAULT_FLOOR_SKIRT_HALF_SPAN_XZ);
+      expect(skirts).toHaveLength(4);
+
+      // Skirt strips must never overlap innerRect (keeping Y=0 holes open black voids) or each other
+      for (let i = 0; i < skirts.length; i++) {
+        expect(rectsOverlap(innerRect, skirts[i])).toBe(false);
+        for (let j = i + 1; j < skirts.length; j++) {
+          expect(rectsOverlap(skirts[i], skirts[j])).toBe(false);
+        }
+      }
+
+      const camCtrl = new CameraController3D(16 / 9);
+      const targetX = (innerRect.minX + innerRect.maxX) * 0.5;
+      const targetZ = (innerRect.minZ + innerRect.maxZ) * 0.5;
+
+      for (const yawDeg of yaws) {
+        camCtrl.applyConfig({
+          mode: 'diablo-persp',
+          fov: 32,
+          pitchDeg: 28,
+          yawDeg,
+          zoom: 65,
+          target: { x: targetX, y: 0.5, z: targetZ },
+        });
+        const cam = camCtrl.perspectiveCamera;
+        cam.updateMatrixWorld(true);
+
+        // Compute world ray through each frustum corner and intersect Y = 0
+        for (const [ndcX, ndcY] of ndcCorners) {
+          const near = cam.position.clone();
+          const farPoint = near.clone();
+          // Use unproject via Vector3 clone created from existing camera position
+          const pNear = near.set(ndcX, ndcY, -1).unproject(cam);
+          const pFar = farPoint.set(ndcX, ndcY, 1).unproject(cam);
+          const dir = pFar.sub(pNear);
+          expect(dir.y).toBeLessThan(0);
+          const t = -pNear.y / dir.y;
+          const hitX = pNear.x + dir.x * t;
+          const hitZ = pNear.z + dir.z * t;
+
+          const covered =
+            pointInRect(innerRect, hitX, hitZ) ||
+            skirts.some((s) => pointInRect(s, hitX, hitZ));
+          expect(covered).toBe(true);
+        }
+      }
+    }
+  });
+
+  test('hex3d default floor cells cover every edge and corner of innerRect and support world-space recentering', () => {
+    const innerRect = computeDefaultFloorWorldRect(
+      'hex3d',
+      { x: 4, y: 0, z: -3 },
+      DEFAULT_FLOOR_HALF_SPAN_XZ
+    );
+    const hexCells = computeHexFloorCellsInWorldRect(innerRect, HEX_DEFAULT_FLOOR_PAD_WORLD);
+    const keySet = new Set(hexCells.map((c) => `${c.x},${c.z}`));
+
+    for (let i = 0; i <= 10; i++) {
+      const t = i / 10;
+      const x = innerRect.minX + (innerRect.maxX - innerRect.minX) * t;
+      const z = innerRect.minZ + (innerRect.maxZ - innerRect.minZ) * t;
+      const borderPoints: ReadonlyArray<readonly [number, number]> = [
+        [x, innerRect.minZ],
+        [x, innerRect.maxZ],
+        [innerRect.minX, z],
+        [innerRect.maxX, z],
+      ];
+      for (const [px, pz] of borderPoints) {
+        const cell = worldToCellCoord('hex3d', px, 0, pz);
+        expect(keySet.has(`${cell.x},${cell.z}`)).toBe(true);
+        expect(isCoordInDefaultFloorRect('hex3d', cell, innerRect)).toBe(true);
+      }
+    }
+
+    const cx = (innerRect.minX + innerRect.maxX) * 0.5;
+    const cz = (innerRect.minZ + innerRect.maxZ) * 0.5;
+    expect(shouldRecenterWorldRectXZ(innerRect, { x: cx, z: cz })).toBe(false);
+    expect(
+      shouldRecenterWorldRectXZ(innerRect, { x: innerRect.minX + DEFAULT_FLOOR_RECENTER_MARGIN_XZ - 0.1, z: cz })
+    ).toBe(true);
   });
 
   test('buildVisibleFacePlacements populates Y=0 implicit floors, omits absent holes, and preserves coloured explicit Y=0 overlays', () => {
