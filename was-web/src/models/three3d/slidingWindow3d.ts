@@ -139,6 +139,27 @@ export function computeDefaultFloorWindow(
 
 /**
  * Returns true when `cameraTarget` is within `marginXZ` cells of any XZ edge
+ * of `current`, ignoring `cameraTarget.y`. Use for horizontal-only windows such
+ * as the `Y = 0` implicit default-floor window so moving `activeY` never triggers
+ * redundant floor rebuilds.
+ */
+export function shouldRecenterWindowXZ(
+  current: WindowBounds3D,
+  cameraTarget: GridCoord3D,
+  marginXZ: number = DEFAULT_OCCUPANCY_RECENTER_MARGIN_XZ
+): boolean {
+  const cx = Math.floor(cameraTarget.x);
+  const cz = Math.floor(cameraTarget.z);
+  return (
+    cx < current.min.x + marginXZ ||
+    cx > current.max.x - marginXZ ||
+    cz < current.min.z + marginXZ ||
+    cz > current.max.z - marginXZ
+  );
+}
+
+/**
+ * Returns true when `cameraTarget` is within `marginXZ` cells of any XZ edge
  * of `current` or steps outside `[current.min.y, current.max.y]`.
  */
 export function shouldRecenterWindow(
@@ -146,14 +167,9 @@ export function shouldRecenterWindow(
   cameraTarget: GridCoord3D,
   marginXZ: number = DEFAULT_OCCUPANCY_RECENTER_MARGIN_XZ
 ): boolean {
-  const cx = Math.floor(cameraTarget.x);
   const cy = Math.floor(cameraTarget.y);
-  const cz = Math.floor(cameraTarget.z);
   return (
-    cx < current.min.x + marginXZ ||
-    cx > current.max.x - marginXZ ||
-    cz < current.min.z + marginXZ ||
-    cz > current.max.z - marginXZ ||
+    shouldRecenterWindowXZ(current, cameraTarget, marginXZ) ||
     cy < current.min.y ||
     cy > current.max.y
   );

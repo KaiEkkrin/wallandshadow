@@ -71,6 +71,7 @@ import {
   computeSlidingOccupancyBounds,
   isCoordInBounds,
   shouldRecenterWindow,
+  shouldRecenterWindowXZ,
 } from './slidingWindow3d';
 import {
   type LoadedTokenTemplate,
@@ -532,6 +533,8 @@ export class Drawing3D {
 
   private _rafId: number | null = null;
   private _initGen = 0;
+  private _initializing = false;
+  private _initialized = false;
   private _disposed = false;
   private _hasInitialCameraTarget = false;
 
@@ -554,108 +557,118 @@ export class Drawing3D {
     if (this._disposed) {
       throw new Error('Cannot initialize a disposed Drawing3D instance');
     }
+    if (this._initializing || this._initialized) {
+      throw new Error('Drawing3D.init() cannot be called twice without dispose()');
+    }
 
     const myGen = ++this._initGen;
-    this._container = container;
-    this._displaySettings = { ...displaySettings };
-
-    const rect = container.getBoundingClientRect();
-    const aspect = rect.width > 0 && rect.height > 0 ? rect.width / rect.height : 16 / 9;
-    this._cameraController.setAspect(aspect);
-
-    const scene = new THREE.Scene();
-    scene.background = new THREE.Color('#0c101a');
-    this._scene = scene;
-
-    const explicitGeomGroup = new THREE.Group();
-    const tokenGroup = new THREE.Group();
-    const previewGroup = new THREE.Group();
-    scene.add(explicitGeomGroup);
-    scene.add(tokenGroup);
-    scene.add(previewGroup);
-    this._explicitGeomGroup = explicitGeomGroup;
-    this._tokenGroup = tokenGroup;
-    this._previewGroup = previewGroup;
-
-    // 1. Load GLB pawn template (with procedural fallback if GLB fails) + procedural archetypes
-    const procedural = buildProceduralTokenTemplates();
-    let glbPawn: LoadedTokenTemplate;
+    this._initializing = true;
     try {
-      glbPawn = await loadGlbPawnTemplate();
-    } catch (err) {
-      console.warn('Drawing3D failed to load token-pawn.glb; using procedural fallback:', err);
-      glbPawn = {
-        kind: 'pawn-glb',
-        bodyGeometries: procedural.sentinel.bodyGeometries.map((g) => g.clone()),
-        anchorCenter: procedural.sentinel.anchorCenter.clone(),
-        anchorRadius: procedural.sentinel.anchorRadius,
-        source: 'procedural',
+      this._container = container;
+      this._displaySettings = { ...displaySettings };
+
+      const rect = container.getBoundingClientRect();
+      const aspect = rect.width > 0 && rect.height > 0 ? rect.width / rect.height : 16 / 9;
+      this._cameraController.setAspect(aspect);
+
+      const scene = new THREE.Scene();
+      scene.background = new THREE.Color('#0c101a');
+      this._scene = scene;
+
+      const explicitGeomGroup = new THREE.Group();
+      const tokenGroup = new THREE.Group();
+      const previewGroup = new THREE.Group();
+      scene.add(explicitGeomGroup);
+      scene.add(tokenGroup);
+      scene.add(previewGroup);
+      this._explicitGeomGroup = explicitGeomGroup;
+      this._tokenGroup = tokenGroup;
+      this._previewGroup = previewGroup;
+
+      // 1. Load GLB pawn template (with procedural fallback if GLB fails) + procedural archetypes
+      const procedural = buildProceduralTokenTemplates();
+      let glbPawn: LoadedTokenTemplate;
+      try {
+        glbPawn = await loadGlbPawnTemplate();
+      } catch (err) {
+        console.warn('Drawing3D failed to load token-pawn.glb; using procedural fallback:', err);
+        glbPawn = {
+          kind: 'pawn-glb',
+          bodyGeometries: procedural.sentinel.bodyGeometries.map((g) => g.clone()),
+          anchorCenter: procedural.sentinel.anchorCenter.clone(),
+          anchorRadius: procedural.sentinel.anchorRadius,
+          source: 'procedural',
+        };
+      }
+
+      if (this._disposed || myGen !== this._initGen) {
+        disposeTokenTemplate(glbPawn);
+        disposeTokenTemplate(procedural.sentinel);
+        disposeTokenTemplate(procedural.tower);
+        disposeTokenTemplate(procedural.behemoth);
+        return {
+          requestedBackend: 'webgpu',
+          activeBackend: 'unknown',
+          gpuVendor: 'disposed',
+          gpuArchitecture: '',
+          gpuDevice: '',
+          gpuDescription: '',
+          webglRenderer: '',
+          maxTextureSize: 0,
+        };
+      }
+
+      this._templates = {
+        'pawn-glb': glbPawn,
+        sentinel: procedural.sentinel,
+        tower: procedural.tower,
+        behemoth: procedural.behemoth,
       };
-    }
 
-    if (this._disposed || myGen !== this._initGen) {
-      disposeTokenTemplate(glbPawn);
-      disposeTokenTemplate(procedural.sentinel);
-      disposeTokenTemplate(procedural.tower);
-      disposeTokenTemplate(procedural.behemoth);
-      return {
-        requestedBackend: 'webgpu',
-        activeBackend: 'unknown',
-        gpuVendor: 'disposed',
-        gpuArchitecture: '',
-        gpuDevice: '',
-        gpuDescription: '',
-        webglRenderer: '',
-        maxTextureSize: 0,
-      };
-    }
-
-    this._templates = {
-      'pawn-glb': glbPawn,
-      sentinel: procedural.sentinel,
-      tower: procedural.tower,
-      behemoth: procedural.behemoth,
-    };
-
-    // 2. Initialize WebGPU/WebGL2 renderer via shared RendererCore3D
-    const rendererCore = new RendererCore3D({
-      container,
-      onError: (message, err) => {
-        console.error(message, err);
-      },
-    });
-    this._rendererCore = rendererCore;
-
-    const diag = await rendererCore.init({
-      backend: 'auto',
-      renderScale: displaySettings.renderScale,
-      upscaler: displaySettings.upscaler,
-      scene,
-      camera: this._cameraController.activeCamera,
-    });
-
-    if (this._disposed || myGen !== this._initGen) {
-      rendererCore.dispose();
-      return diag;
-    }
-
-    // 3. Observe container resizes
-    if (typeof ResizeObserver !== 'undefined') {
-      const ro = new ResizeObserver(() => {
-        this._handleResize();
+      // 2. Initialize WebGPU/WebGL2 renderer via shared RendererCore3D
+      const rendererCore = new RendererCore3D({
+        container,
+        onError: (message, err) => {
+          console.error(message, err);
+        },
       });
-      ro.observe(container);
-      this._resizeObserver = ro;
-    }
+      this._rendererCore = rendererCore;
 
-    // 4. If a snapshot arrived before init() resolved, materialize it now
-    if (this._snapshot) {
-      this._syncAllFromSnapshot(this._snapshot, true);
-    }
+      const diag = await rendererCore.init({
+        backend: 'auto',
+        renderScale: displaySettings.renderScale,
+        upscaler: displaySettings.upscaler,
+        scene,
+        camera: this._cameraController.activeCamera,
+      });
 
-    this._renderSingleFrame();
-    this._startLoop();
-    return diag;
+      if (this._disposed || myGen !== this._initGen) {
+        rendererCore.dispose();
+        return diag;
+      }
+
+      // 3. Observe container resizes
+      if (typeof ResizeObserver !== 'undefined') {
+        const ro = new ResizeObserver(() => {
+          this._handleResize();
+        });
+        ro.observe(container);
+        this._resizeObserver = ro;
+      }
+
+      this._initialized = true;
+
+      // 4. If a snapshot arrived before init() resolved, materialize it now
+      if (this._snapshot) {
+        this._syncAllFromSnapshot(this._snapshot, true);
+      }
+
+      this._renderSingleFrame();
+      this._startLoop();
+      return diag;
+    } finally {
+      this._initializing = false;
+    }
   }
 
   applyDisplaySettings(settings: DisplaySettings3D): void {
@@ -815,13 +828,14 @@ export class Drawing3D {
       shouldRecenterWindow(this._occupancyBounds, camCell, DEFAULT_OCCUPANCY_RECENTER_MARGIN_XZ);
 
     const needsFloorWindowRecenter =
-      forceOccupancyRebuild ||
-      this._defaultFloorWindow === null ||
-      shouldRecenterWindow(
-        this._defaultFloorWindow,
-        camCell,
-        DEFAULT_FLOOR_RECENTER_MARGIN_XZ
-      );
+      snapshot.options3d.defaultFloor &&
+      (forceOccupancyRebuild ||
+        this._defaultFloorWindow === null ||
+        shouldRecenterWindowXZ(
+          this._defaultFloorWindow,
+          camCell,
+          DEFAULT_FLOOR_RECENTER_MARGIN_XZ
+        ));
 
     if (needsOccRebuild) {
       this._rebuildOccupancyAndMaterials(snapshot, camCell);
@@ -829,7 +843,7 @@ export class Drawing3D {
       this._diffUpdateOccupancyFaces(snapshot);
     }
 
-    if (needsFloorWindowRecenter || needsOccRebuild) {
+    if (snapshot.options3d.defaultFloor && (needsFloorWindowRecenter || needsOccRebuild)) {
       this._defaultFloorWindow = computeDefaultFloorWindow(camCell, DEFAULT_FLOOR_HALF_SPAN_XZ);
       this._lastDefaultFloorSignature = '';
     }
@@ -1013,8 +1027,9 @@ export class Drawing3D {
     this._clearExplicitGeometries();
     if (solidPlacements.length === 0) return;
 
-    // Compact visual-only OccupancyGrid3D (defaultFloor=false) ensures disjoint joints
-    // without iterating across empty ±64 space.
+    // Visual-only OccupancyGrid3D (defaultFloor=false) spanning the bounding box of placed
+    // solid faces within occBounds (can still cover interior empty cells when walls sit at
+    // opposite edges of occBounds).
     const visualGrid = new OccupancyGrid3D(
       snapshot.gridType,
       false,
@@ -1231,21 +1246,24 @@ export class Drawing3D {
     }
 
     const activeViewerCount = Math.min(MAX_VIEWERS, snapshot.viewers.length);
-    const viewerArr = uniforms.uViewerPos.array as THREE.Vector3[];
+    const viewerArr = uniforms.uViewerPos.array;
     let viewersChanged = uniforms.uViewerCount.value !== activeViewerCount;
     const nextEyes: WorldPoint3D[] = [];
 
     for (let i = 0; i < activeViewerCount; i++) {
       const v = snapshot.viewers[i];
       const eye = getToken3DEyeWorldPosition(snapshot.gridType, v.anchor, v.size);
-      if (
-        Math.abs(viewerArr[i].x - eye.x) > 1e-5 ||
-        Math.abs(viewerArr[i].y - eye.y) > 1e-5 ||
-        Math.abs(viewerArr[i].z - eye.z) > 1e-5
-      ) {
-        viewersChanged = true;
+      const slot = viewerArr?.[i];
+      if (slot instanceof THREE.Vector3) {
+        if (
+          Math.abs(slot.x - eye.x) > 1e-5 ||
+          Math.abs(slot.y - eye.y) > 1e-5 ||
+          Math.abs(slot.z - eye.z) > 1e-5
+        ) {
+          viewersChanged = true;
+        }
+        slot.set(eye.x, eye.y, eye.z);
       }
-      viewerArr[i].set(eye.x, eye.y, eye.z);
       nextEyes.push(eye);
     }
 
@@ -1611,7 +1629,14 @@ export class Drawing3D {
       this._syncAllFromSnapshot(snapshot, true);
       return;
     }
-    if (shouldRecenterWindow(this._defaultFloorWindow, camCell, DEFAULT_FLOOR_RECENTER_MARGIN_XZ)) {
+    if (
+      snapshot.options3d.defaultFloor &&
+      shouldRecenterWindowXZ(
+        this._defaultFloorWindow,
+        camCell,
+        DEFAULT_FLOOR_RECENTER_MARGIN_XZ
+      )
+    ) {
       this._defaultFloorWindow = computeDefaultFloorWindow(camCell, DEFAULT_FLOOR_HALF_SPAN_XZ);
       this._rebuildDefaultFloorMeshIfNeeded(snapshot, true);
       this._rebuildExplicitGeometryIfNeeded(snapshot, false);
@@ -1666,7 +1691,11 @@ export class Drawing3D {
     if (w <= 0 || h <= 0) return;
 
     SCRATCH_CAM_RIGHT.setFromMatrixColumn(cam.matrixWorld, 0).normalize();
-    const isLosActive = snapshot.losMode !== 'all';
+    // Strict 'los' mode hides out-of-LoS token overlays and notes (and hides all of them
+    // when zero viewers exist, matching the pitch-black GPU shader). Owner 'dim' mode keeps
+    // all tokens and notes visible over the dimmed map (spec §5.8).
+    const cullByLos = snapshot.losMode === 'los';
+    const hasLosContext = this._viewerEyes.length > 0 && this._occupancyGrid !== null;
     const suppressNotes =
       hasActivePreview(snapshot.dragPreview) ||
       (snapshot.marqueeRect !== null && snapshot.marqueeRect !== undefined);
@@ -1676,13 +1705,16 @@ export class Drawing3D {
 
     for (const rec of this._tokenRecords) {
       let inLos = true;
-      if (isLosActive && this._occupancyGrid) {
-        inLos = isPointVisibleToAnyViewer(
-          this._occupancyGrid,
-          this._viewerEyes,
-          rec.anchorWorldCenter,
-          MAX_VIEWER_LOS_DIST_SAMPLES
-        );
+      if (cullByLos) {
+        inLos =
+          hasLosContext && this._occupancyGrid !== null
+            ? isPointVisibleToAnyViewer(
+                this._occupancyGrid,
+                this._viewerEyes,
+                rec.anchorWorldCenter,
+                MAX_VIEWER_LOS_DIST_SAMPLES
+              )
+            : false;
       }
 
       SCRATCH_NDC.copy(rec.anchorWorldCenter).project(cam);
@@ -1730,13 +1762,16 @@ export class Drawing3D {
 
     if (!suppressNotes) {
       for (const noteRec of this._noteRecords) {
-        if (isLosActive && this._occupancyGrid) {
-          const visible = isPointVisibleToAnyViewer(
-            this._occupancyGrid,
-            this._viewerEyes,
-            noteRec.worldPos,
-            MAX_VIEWER_LOS_DIST_SAMPLES
-          );
+        if (cullByLos) {
+          const visible =
+            hasLosContext && this._occupancyGrid !== null
+              ? isPointVisibleToAnyViewer(
+                  this._occupancyGrid,
+                  this._viewerEyes,
+                  noteRec.worldPos,
+                  MAX_VIEWER_LOS_DIST_SAMPLES
+                )
+              : false;
           if (!visible) continue;
         }
         SCRATCH_NDC.copy(noteRec.worldPos).project(cam);
@@ -1886,9 +1921,7 @@ export class Drawing3D {
     }
     this._disposeSelectionRingResources();
 
-    for (const mat of this._tokenMaterialCache.values()) {
-      mat.dispose();
-    }
+    // Token materials are owned and disposed by this._materials.dispose().
     this._tokenMaterialCache.clear();
 
     if (this._materials) {

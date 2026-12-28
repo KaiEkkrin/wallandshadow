@@ -7,6 +7,7 @@ import {
   computeDefaultFloorWindow,
   computeSlidingOccupancyBounds,
   shouldRecenterWindow,
+  shouldRecenterWindowXZ,
   type WindowBounds3D,
 } from '../src/models/three3d/slidingWindow3d';
 
@@ -133,6 +134,15 @@ describe('slidingWindow3d', () => {
     expect(shouldRecenterWindow(bounds, { x: 0, y: 2, z: -41 }, 24)).toBe(true);
     expect(shouldRecenterWindow(bounds, { x: 0, y: -1, z: 0 }, 24)).toBe(true);
     expect(shouldRecenterWindow(bounds, { x: 0, y: 5, z: 0 }, 24)).toBe(true);
+  });
+
+  test('shouldRecenterWindowXZ ignores activeY != 0 for the Y=0 default-floor window while checking XZ margins', () => {
+    const floorWindow = computeDefaultFloorWindow({ x: 0, y: 0, z: 0 });
+    expect(shouldRecenterWindowXZ(floorWindow, { x: 0, y: -3, z: 0 }, 30)).toBe(false);
+    expect(shouldRecenterWindowXZ(floorWindow, { x: 5, y: 2, z: -5 }, 30)).toBe(false);
+    expect(shouldRecenterWindowXZ(floorWindow, { x: 6, y: 50, z: -6 }, 30)).toBe(false);
+    expect(shouldRecenterWindowXZ(floorWindow, { x: 7, y: 0, z: 0 }, 30)).toBe(true);
+    expect(shouldRecenterWindowXZ(floorWindow, { x: 0, y: 2, z: -7 }, 30)).toBe(true);
   });
 
   test('computeDefaultFloorWindow spans generous +-36 XZ around camera target at Y=0', () => {
