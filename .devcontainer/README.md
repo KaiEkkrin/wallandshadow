@@ -1,6 +1,6 @@
 # Wall & Shadow Dev Container
 
-Complete development environment for Wall & Shadow with Node.js, PostgreSQL, RustFS, and optional GPU support for Playwright/WebGL tests. Also includes a full terminal toolchain: Helix (`hx`) with bundled tree-sitter parsers and repo-matched LSPs, `tmux`, `glow`, `ripgrep`, `fd`, `fzf`, `lazygit`, and `shellcheck`. Default `hx` and `tmux` configs are seeded into `~/.config` on first launch and persist across rebuilds.
+Complete development environment for Wall & Shadow with Node.js, PostgreSQL, RustFS, and optional GPU support for Playwright/WebGL tests. Also includes a full terminal toolchain: Helix (`hx`) with bundled tree-sitter parsers and repo-matched LSPs, `tmux`, `glow`, `ripgrep`, `fd`, `fzf`, `lazygit`, and `shellcheck`. Editor and tmux configs are synced from [KaiEkkrin/dot-config](https://github.com/KaiEkkrin/dot-config) on first launch.
 
 PostgreSQL and RustFS start automatically when the container starts — no external Compose setup needed.
 
@@ -46,7 +46,7 @@ devcontainer build --workspace-folder .
 devcontainer up --workspace-folder .
 ```
 
-On first launch this runs the post-create script: installs npm dependencies (`npm ci`), initialises PostgreSQL, seeds default Helix and tmux configs into `~/.config`, etc. PostgreSQL and RustFS start automatically on every subsequent launch.
+On first launch this runs the post-create script: installs npm dependencies (`npm ci`), initialises PostgreSQL, clones dot-config into `~/.config`, etc. PostgreSQL and RustFS start automatically on every subsequent launch.
 
 ### Connect a terminal
 
@@ -78,7 +78,7 @@ Database port 5432 is intentionally not published to avoid conflicts with host s
 devcontainer up --workspace-folder . --remove-existing-container
 ```
 
-This recreates the container from the updated image. PostgreSQL data, RustFS data, `~/.config`, and all other content in `.devcontainer/` persist because they live in the bind-mounted workspace.
+This recreates the container from the updated image. PostgreSQL data, RustFS data, dot-config, and all other content in `.devcontainer/` persist because they live in the bind-mounted workspace.
 
 If the container looks wrong after a rebuild (e.g. a tool is missing that the Dockerfile installs), the CLI may have reused a cached image layer. Force a full image rebuild with:
 
@@ -89,15 +89,14 @@ devcontainer up --workspace-folder . --remove-existing-container
 
 VS Code equivalent: **F1 → "Dev Containers: Rebuild Container Without Cache"**.
 
-### Default Helix and tmux configs
+### dot-config sync
 
-On first launch, `post-create.sh` copies the starter files from `.devcontainer/config/` into `~/.config/` (`.devcontainer/.config/`) if they do not already exist:
+`~/.config` inside the container is a clone of [KaiEkkrin/dot-config](https://github.com/KaiEkkrin/dot-config) (providing `helix/`, `tmux/`, etc.). It is:
 
-- `helix/config.toml` — enables `true-color` and `soft-wrap` by default
-- `helix/languages.toml` — enables `vscode-eslint-language-server` (with ESLint flat config) alongside `typescript-language-server`
-- `tmux/tmux.conf` — enables 24-bit colour (including `xterm-kitty`), mouse support, low `escape-time` for Helix, OSC 52 clipboard passthrough, and 50k scrollback
+- **Cloned** (HTTPS) the first time `devcontainer up` runs.
+- **Pulled** (`--ff-only`) on every subsequent container start. If the pull can't fast-forward, `post-start.sh` prints git's own error and leaves the clone untouched; it never blocks container start. The usual cause is editing a file here that was also committed from the host, which leaves the two diverged and makes `--ff-only` refuse on every start until you commit, stash or discard the local edit.
 
-Existing files in `.devcontainer/.config/` are never overwritten, so your edits persist across container rebuilds.
+You can push changes back to the repo from the **host** (the workspace is bind-mounted so `git push` works there without needing SSH keys inside the container) or from inside the container once authenticated with `gh auth login` (`post-start.sh` wires git up via `gh auth setup-git`).
 
 ### Available tools
 

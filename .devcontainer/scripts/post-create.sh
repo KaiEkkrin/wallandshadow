@@ -57,21 +57,23 @@ echo "   ✅ \$HOME/.gemini -> .devcontainer/.gemini"
 echo "   ✅ \$HOME/.cache/ms-playwright -> .devcontainer/.cache/ms-playwright"
 echo ""
 
-# Seed default Helix and tmux configs if not already present (never overwrites
-# user customisations persisted in .devcontainer/.config/).
-echo "📝 Seeding default editor and tmux configs..."
-SEED_DIR="$DEVCONTAINER_DIR/config"
+# Clone dot-config into ~/.config so Helix, tmux, etc. pick up the shared config.
+# Uses HTTPS (no SSH key setup needed in the container; push from the host or via
+# gh auth setup-git). Existing untracked dirs (e.g. Code/ from VS Code) are
+# preserved; tracked files are force-checked-out so the dot-config content is
+# always authoritative.
+echo "📝 Setting up dot-config..."
 CONFIG_DIR="$DEVCONTAINER_DIR/.config"
-for rel in helix/config.toml helix/languages.toml tmux/tmux.conf; do
-    dest="$CONFIG_DIR/$rel"
-    if [ ! -f "$dest" ]; then
-        mkdir -p "$(dirname "$dest")"
-        cp "$SEED_DIR/$rel" "$dest"
-        echo "   ✅ Seeded ~/.config/$rel"
-    else
-        echo "   ✅ ~/.config/$rel already present (kept existing)"
-    fi
-done
+if [ ! -d "$CONFIG_DIR/.git" ]; then
+    echo "   Cloning dot-config from GitHub..."
+    git init "$CONFIG_DIR"
+    git -C "$CONFIG_DIR" remote add origin https://github.com/KaiEkkrin/dot-config.git
+    git -C "$CONFIG_DIR" fetch origin main
+    git -C "$CONFIG_DIR" checkout -f main
+    echo "   ✅ dot-config checked out"
+else
+    echo "   ✅ dot-config already present (skipping clone)"
+fi
 echo ""
 
 # Install workspace dependencies (was-web and its server/shared workspaces)
