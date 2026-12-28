@@ -83,6 +83,15 @@ function isMapChangesUpdate(data: unknown): data is MapChangesUpdate {
   return isRawMapChangesUpdate(data);
 }
 
+// `isChanges3D` only checks `v` and `chs`; verify the envelope metadata the
+// consolidator branches on so malformed records never slip through.
+function isValidChanges3DEnvelope(raw: unknown): raw is Changes3D {
+  return isChanges3D(raw)
+    && typeof raw.incremental === 'boolean'
+    && typeof raw.resync === 'boolean'
+    && typeof raw.user === 'string';
+}
+
 // HonoLiveData owns the multiplexed WebSocket and presents the typed
 // `ILiveData` interface to consumers.
 export class HonoLiveData implements ILiveData {
@@ -267,7 +276,7 @@ export class HonoLiveData implements ILiveData {
             return;
           }
           for (const c of data.changes) {
-            if (!isChanges3D(c)) {
+            if (!isValidChanges3DEnvelope(c)) {
               logError('watchMapChanges3D: malformed Changes3D in snapshot frame', c);
               continue;
             }
@@ -279,7 +288,7 @@ export class HonoLiveData implements ILiveData {
             logError('watchMapChanges3D: malformed update frame', data);
             return;
           }
-          if (!isChanges3D(data.changes)) {
+          if (!isValidChanges3DEnvelope(data.changes)) {
             logError('watchMapChanges3D: malformed Changes3D in update frame', data.changes);
             return;
           }
