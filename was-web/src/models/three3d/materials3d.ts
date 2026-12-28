@@ -759,10 +759,16 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
   // - `uSoftMode < 0.5`: Cached Per-Observer Octahedral Grid-DDA Atlas + PCSS (fast!)
   // - `uSoftMode >= 0.5`: Direct per-pixel Grid-DDA (`1x`, `5x`, `9x`)
   const computeMultiViewerSoftLos = Fn(
-    ([samplePos, surfNormal, useNormalCheck]: [Vec3Node, Vec3Node, FloatNode]) => {
+    ([samplePos, surfNormal, useNormalCheck, isFloorNode]: [
+      Vec3Node,
+      Vec3Node,
+      FloatNode,
+      FloatNode,
+    ]) => {
       const targetVar = samplePos.toVar();
       const normVar = surfNormal.toVar();
       const checkVar = useNormalCheck.toVar();
+      const isFloorVar = isFloorNode.toVar();
       const combined = float(0.0).toVar();
       const vCount = int(uViewerCount);
 
@@ -777,12 +783,13 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
         const evalUseNormal = checkVar.toVar();
 
         // Signposted Option A vs Option B toggle (`ENABLE_UPPER_LEDGE_FLOOR_VISIBILITY` in gridDda3d.ts):
-        // when true, upward-facing floor surfaces viewed from below evaluate LoS at the open cell
-        // center directly above the floor without back-face early-out so open balconies light up
-        // while sealed / walled-off upper rooms remain dark.
+        // when true, upward-facing floor surfaces (never wall top caps or token tops) viewed from
+        // below evaluate LoS at the open cell center directly above the floor without back-face
+        // early-out so open balconies light up while sealed / walled-off upper rooms remain dark.
         if (ENABLE_UPPER_LEDGE_FLOOR_VISIBILITY) {
           const isUpperLedge = checkVar
             .greaterThan(0.5)
+            .and(isFloorVar.greaterThan(0.5))
             .and(normVar.y.greaterThan(0.5))
             .and(viewerEye.y.lessThan(targetVar.y));
           If(isUpperLedge, () => {
@@ -1289,7 +1296,7 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
       If(useObserverDda, () => {
         const n = normalize(normalWorld);
         const samplePos = positionWorld.add(n.mul(0.03));
-        vis.assign(computeMultiViewerSoftLos(samplePos, n, float(1.0)));
+        vis.assign(computeMultiViewerSoftLos(samplePos, n, float(1.0), float(isFloor ? 1.0 : 0.0)));
       });
       return vis;
     })();
@@ -1350,7 +1357,7 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
     const outCol = instanceColor.toVar();
     const useDdaGate = uLightingMode.greaterThan(1.5).and(abs(uLosMethod.sub(1.0)).greaterThan(0.25));
     If(useDdaGate, () => {
-      const vis = computeMultiViewerSoftLos(positionWorld, vec3(0.0, 1.0, 0.0), float(0.0));
+      const vis = computeMultiViewerSoftLos(positionWorld, vec3(0.0, 1.0, 0.0), float(0.0), float(0.0));
       Discard(vis.lessThan(0.001));
       outCol.assign(instanceColor.mul(vis));
     });
@@ -1408,7 +1415,7 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
           });
       });
     }).Else(() => {
-      const softVis = computeMultiViewerSoftLos(targetVar, vec3(0.0, 1.0, 0.0), float(0.0));
+      const softVis = computeMultiViewerSoftLos(targetVar, vec3(0.0, 1.0, 0.0), float(0.0), float(0.0));
       result.assign(select(softVis.greaterThan(0.001), float(1.0), float(0.0)));
     });
 

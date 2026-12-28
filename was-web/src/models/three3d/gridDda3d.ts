@@ -109,7 +109,7 @@ export function traceRayDda3D(
   if (dist < 1e-4) {
     return { visible: true, steps: 0 };
   }
-  if (dist > MAX_LOS_SIGHT_DIST) {
+  if (dist >= MAX_LOS_SIGHT_DIST) {
     return { visible: false, steps: 0 };
   }
 

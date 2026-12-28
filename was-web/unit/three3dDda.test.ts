@@ -21,6 +21,9 @@ import {
   encodeOccupancyByte,
 } from '../src/models/three3d/occupancyGrid3d';
 import {
+  DDA_ORIGIN_BIAS_X,
+  DDA_ORIGIN_BIAS_Y,
+  DDA_ORIGIN_BIAS_Z,
   ENABLE_UPPER_LEDGE_FLOOR_VISIBILITY,
   MAX_DDA_STEPS,
   MAX_LOS_SIGHT_DIST,
@@ -576,6 +579,24 @@ describe('64-cell LoS range parity, step exhaustion & upper-ledge floor visibili
         { x: 65.5, y: 5.5, z: 0.5 }
       );
       expect(overRange).toEqual({ visible: false, steps: 0 });
+
+      // Exact boundary dist === MAX_LOS_SIGHT_DIST (64.0) must also return dark (matches GPU dist < OCT_MAX_DIST)
+      const exactBoundary = traceRayDda3D(
+        openGrid,
+        { x: 0.5 - DDA_ORIGIN_BIAS_X, y: 5.5 - DDA_ORIGIN_BIAS_Y, z: 0.5 - DDA_ORIGIN_BIAS_Z },
+        { x: 0.5 + MAX_LOS_SIGHT_DIST, y: 5.5, z: 0.5 },
+        160
+      );
+      expect(exactBoundary).toEqual({ visible: false, steps: 0 });
+
+      // Just inside boundary (dist = 63.999 < 64.0) stays reachable when maxSteps allows (hex3d takes >72 steps off-center)
+      const justInside = traceRayDda3D(
+        openGrid,
+        { x: 0.5 - DDA_ORIGIN_BIAS_X, y: 5.5 - DDA_ORIGIN_BIAS_Y, z: 0.5 - DDA_ORIGIN_BIAS_Z },
+        { x: 0.5 + MAX_LOS_SIGHT_DIST - 0.001, y: 5.5, z: 0.5 },
+        160
+      );
+      expect(justInside.visible).toBe(true);
 
       // Explicit step exhaustion (must return false, never seeing through unreached walls)
       const shortCap = traceRayDda3D(
