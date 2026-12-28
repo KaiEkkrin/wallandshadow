@@ -78,6 +78,8 @@
 }
 
 .Map-content {
+  /* Let the map handle single-finger drags without triggering browser history navigation. */
+  touch-action: pinch-zoom;
   display: block;
   position: absolute;
   left: 0;

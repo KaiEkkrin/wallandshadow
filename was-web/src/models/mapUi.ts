@@ -761,8 +761,6 @@ export class MapUi {
   }
 
   touchMove(e: React.TouchEvent) {
-    e.preventDefault();
-
     // This only takes effect if the touch we're tracking has changed
     const t = this.isTrackingTouch(e);
     if (t === undefined) {
@@ -778,7 +776,6 @@ export class MapUi {
   }
 
   touchStart(e: React.TouchEvent) {
-    e.preventDefault();
     if (this._state.touch !== undefined || e.changedTouches.length === 0) {
       return;
     }
