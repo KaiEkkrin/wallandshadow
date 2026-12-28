@@ -1,0 +1,627 @@
+import * as THREE from 'three';
+import { describe, expect, it } from 'vitest';
+import {
+  FeatureDictionary3D,
+  canonicalizeHexFace3D,
+  canonicalizeHexVertex3D,
+  face3DString,
+  type GridFace3D,
+  type IFace3D,
+  type IMapOptions3D,
+  type IToken3D,
+  type TokenAnchor3D,
+} from '@wallandshadow/shared';
+
+import type { ProjectedTokenOverlay3D } from '../src/models/three3d/drawing3d';
+import {
+  HEX_APOTHEM,
+  HEX_CANONICAL_NORMALS,
+  cellCenterToWorld,
+  getToken3DEyeWorldPosition,
+  tokenAnchor3DToWorldBase,
+  vertex3DToWorld,
+} from '../src/models/three3d/grid3d';
+import { OccupancyGrid3D } from '../src/models/three3d/occupancyGrid3d';
+import type { FacePlacement3D } from '../src/models/three3d/types';
+import {
+  enumerateFloorBrushCells,
+  enumerateFloorRectCells,
+  enumerateWallBrushFaces,
+  isPointStippledOut,
+  pickActivePlanePoint,
+  pickDirectFloorDestination,
+  pickTokenAtScreenPoint,
+  pickTokensInScreenRect,
+  snapWorldPointToTokenAnchor,
+  snapWorldPointToWallFace,
+} from '../src/models/three3d/picking3d';
+
+function createFaceDict(entries: readonly IFace3D[] = []): FeatureDictionary3D<GridFace3D, IFace3D> {
+  const dict = new FeatureDictionary3D<GridFace3D, IFace3D>(face3DString);
+  for (const entry of entries) {
+    dict.add(entry);
+  }
+  return dict;
+}
+
+function makeRayThrough(origin: THREE.Vector3, target: THREE.Vector3): THREE.Ray {
+  return new THREE.Ray(origin.clone(), target.clone().sub(origin).normalize());
+}
+
+function makeToken(
+  id: string,
+  anchor: TokenAnchor3D,
+  size: 1 | 2 | 3 | 4 = 1
+): IToken3D {
+  return {
+    id,
+    anchor,
+    colour: 0,
+    players: [],
+    size,
+    text: id.toUpperCase(),
+    note: '',
+    noteVisibleToPlayers: false,
+    characterId: '',
+    sprites: [],
+    modelId: 'pawn-glb',
+    flags: [],
+  };
+}
+
+function makeOverlay(
+  id: string,
+  screenX: number,
+  screenY: number,
+  overrides: Partial<ProjectedTokenOverlay3D> = {}
+): ProjectedTokenOverlay3D {
+  return {
+    id,
+    name: id,
+    text: id,
+    colour: 0,
+    screenX,
+    screenY,
+    radiusPx: 20,
+    visible: true,
+    selectable: true,
+    selected: false,
+    ...overrides,
+  };
+}
+
+function toPlacements(entries: readonly IFace3D[]): FacePlacement3D[] {
+  return entries.map((f) => ({
+    coord: { x: f.position.x, y: f.position.y, z: f.position.z },
+    channel: f.position.face,
+    occupancy: f.kind === 'solid' ? 1 : 0,
+    colourIndex: f.colour,
+  }));
+}
+
+describe('picking3d', () => {
+  describe('pickActivePlanePoint', () => {
+    it('intersects an angled ray with the active horizontal Y plane', () => {
+      const origin = new THREE.Vector3(2, 10, 8);
+      const target = new THREE.Vector3(2, 2, 0);
+      const hit = pickActivePlanePoint(makeRayThrough(origin, target), 2);
+      expect(hit).not.toBeNull();
+      expect(hit!.x).toBeCloseTo(2, 6);
+      expect(hit!.y).toBe(2);
+      expect(hit!.z).toBeCloseTo(0, 6);
+    });
+
+    it('returns null for horizontal rays or planes behind the ray origin', () => {
+      const horizontal = new THREE.Ray(new THREE.Vector3(0, 5, 0), new THREE.Vector3(1, 0, 0));
+      expect(pickActivePlanePoint(horizontal, 0)).toBeNull();
+
+      const pointingUp = new THREE.Ray(new THREE.Vector3(0, 5, 0), new THREE.Vector3(0, 1, 0));
+      expect(pickActivePlanePoint(pointingUp, 0)).toBeNull();
+    });
+  });
+
+  describe('snapWorldPointToWallFace', () => {
+    it('snaps square3d points to the closest canonical f0/f1 edge', () => {
+      expect(snapWorldPointToWallFace('square3d', { x: 0.08, y: 0, z: 0.5 }, 0)).toEqual({
+        x: 0, y: 0, z: 0, face: 'f0',
+      });
+      expect(snapWorldPointToWallFace('square3d', { x: 0.92, y: 0, z: 0.5 }, 0)).toEqual({
+        x: 1, y: 0, z: 0, face: 'f0',
+      });
+      expect(snapWorldPointToWallFace('square3d', { x: 0.5, y: 0, z: 0.06 }, 0)).toEqual({
+        x: 0, y: 0, z: 0, face: 'f1',
+      });
+      expect(snapWorldPointToWallFace('square3d', { x: 0.5, y: 0, z: 0.94 }, 2)).toEqual({
+        x: 0, y: 2, z: 1, face: 'f1',
+      });
+      expect(snapWorldPointToWallFace('square3d', { x: -0.95, y: 0, z: -0.5 }, 0)).toEqual({
+        x: -1, y: 0, z: -1, face: 'f0',
+      });
+    });
+
+    it('canonicalizes all 6 hex3d edges to f0/f1/f2 matching canonicalizeHexFace3D', () => {
+      const cells = [
+        { x: 0, y: 0, z: 0 },
+        { x: 2, y: 1, z: -1 },
+      ];
+      for (const cell of cells) {
+        const center = cellCenterToWorld('hex3d', cell);
+        for (const dir of [0, 1, 2, 3, 4, 5] as const) {
+          const baseIdx = dir % 3;
+          const sign = dir < 3 ? 1 : -1;
+          const [nx, nz] = HEX_CANONICAL_NORMALS[baseIdx];
+          const probe = {
+            x: center.x + sign * nx * (HEX_APOTHEM * 0.85),
+            y: cell.y,
+            z: center.z + sign * nz * (HEX_APOTHEM * 0.85),
+          };
+          const snapped = snapWorldPointToWallFace('hex3d', probe, cell.y);
+          expect(snapped).toEqual(canonicalizeHexFace3D(cell, dir));
+          expect(['f0', 'f1', 'f2']).toContain(snapped.face);
+        }
+      }
+    });
+  });
+
+  describe('snapWorldPointToTokenAnchor', () => {
+    it('anchors sizes 1 and 3 to cells on both square3d and hex3d', () => {
+      for (const size of [1, 3] as const) {
+        expect(snapWorldPointToTokenAnchor('square3d', { x: 2.3, y: 9, z: -1.2 }, 1, size)).toEqual({
+          kind: 'cell', x: 2, y: 1, z: -2,
+        });
+        const hexCell = { x: 1, y: 2, z: -1 };
+        const center = cellCenterToWorld('hex3d', hexCell);
+        expect(
+          snapWorldPointToTokenAnchor('hex3d', { x: center.x + 0.1, y: 0, z: center.z - 0.05 }, 2, size)
+        ).toEqual({
+          kind: 'cell', x: 1, y: 2, z: -1,
+        });
+      }
+    });
+
+    it('anchors sizes 2 and 4 on square3d to nearest integer corner with v: 0', () => {
+      for (const size of [2, 4] as const) {
+        expect(snapWorldPointToTokenAnchor('square3d', { x: 1.4, y: 0, z: 2.6 }, 0, size)).toEqual({
+          kind: 'vertex', x: 1, y: 0, z: 3, v: 0,
+        });
+        expect(snapWorldPointToTokenAnchor('square3d', { x: -0.6, y: 0, z: -1.4 }, 3, size)).toEqual({
+          kind: 'vertex', x: -1, y: 3, z: -1, v: 0,
+        });
+      }
+    });
+
+    it('anchors sizes 2 and 4 on hex3d to nearest canonical v: 0 or v: 1 vertex', () => {
+      const cell = { x: 1, y: 2, z: -1 };
+      const center = cellCenterToWorld('hex3d', cell);
+      for (const size of [2, 4] as const) {
+        for (const corner of [0, 1, 2, 3, 4, 5] as const) {
+          const expected = canonicalizeHexVertex3D(cell, corner);
+          const wp = vertex3DToWorld('hex3d', expected.x, expected.y, expected.z, expected.v);
+          const probe = {
+            x: center.x + (wp.x - center.x) * 0.9,
+            y: 0,
+            z: center.z + (wp.z - center.z) * 0.9,
+          };
+          expect(snapWorldPointToTokenAnchor('hex3d', probe, cell.y, size)).toEqual({
+            kind: 'vertex',
+            x: expected.x,
+            y: expected.y,
+            z: expected.z,
+            v: expected.v,
+          });
+        }
+      }
+    });
+  });
+
+  describe('brush and rect enumerators', () => {
+    it('enumerateWallBrushFaces emits vertical stacks of requested height', () => {
+      expect(enumerateWallBrushFaces({ x: 3, y: 0, z: -2, face: 'f1' }, 3)).toEqual([
+        { x: 3, y: 0, z: -2, face: 'f1' },
+        { x: 3, y: 1, z: -2, face: 'f1' },
+        { x: 3, y: 2, z: -2, face: 'f1' },
+      ]);
+      expect(enumerateWallBrushFaces({ x: 0, y: 1, z: 0, face: 'f0' }, 0)).toEqual([
+        { x: 0, y: 1, z: 0, face: 'f0' },
+      ]);
+    });
+
+    it('enumerateFloorBrushCells emits 1, 4, 9, 16, 25 square3d cells and 1, 7, 19 hex3d cells', () => {
+      const center = { x: 2, y: 1, z: -3 };
+      const expectedSquare = [1, 4, 9, 16, 25];
+      for (let size = 1; size <= 5; size++) {
+        const cells = enumerateFloorBrushCells('square3d', center, size);
+        const keys = new Set(cells.map((c) => `${c.x},${c.y},${c.z}`));
+        expect(cells.length).toBe(expectedSquare[size - 1]);
+        expect(keys.size).toBe(cells.length);
+        expect(keys.has('2,1,-3')).toBe(true);
+        expect(cells.every((c) => c.y === 1)).toBe(true);
+      }
+
+      const expectedHex = [1, 7, 19];
+      for (let size = 1; size <= 3; size++) {
+        const cells = enumerateFloorBrushCells('hex3d', center, size);
+        const keys = new Set(cells.map((c) => `${c.x},${c.y},${c.z}`));
+        expect(cells.length).toBe(expectedHex[size - 1]);
+        expect(keys.size).toBe(cells.length);
+        expect(keys.has('2,1,-3')).toBe(true);
+        expect(cells.every((c) => c.y === 1)).toBe(true);
+      }
+    });
+
+    it('enumerateFloorRectCells produces inclusive order-independent rectangles', () => {
+      const sqFwd = enumerateFloorRectCells('square3d', { x: -1, y: 2, z: 0 }, { x: 1, y: 2, z: 2 });
+      const sqRev = enumerateFloorRectCells('square3d', { x: 1, y: 2, z: 2 }, { x: -1, y: 2, z: 0 });
+      expect(sqFwd.length).toBe(9);
+      expect(new Set(sqFwd.map((c) => `${c.x},${c.y},${c.z}`))).toEqual(
+        new Set(sqRev.map((c) => `${c.x},${c.y},${c.z}`))
+      );
+
+      const hexFwd = enumerateFloorRectCells('hex3d', { x: 0, y: 1, z: -1 }, { x: 2, y: 1, z: 1 });
+      const hexRev = enumerateFloorRectCells('hex3d', { x: 2, y: 1, z: 1 }, { x: 0, y: 1, z: -1 });
+      const hexKeys = new Set(hexFwd.map((c) => `${c.x},${c.y},${c.z}`));
+      expect(hexKeys).toEqual(new Set(hexRev.map((c) => `${c.x},${c.y},${c.z}`)));
+      expect(hexKeys.has('0,1,-1')).toBe(true);
+      expect(hexKeys.has('2,1,1')).toBe(true);
+      expect(hexFwd.every((c) => c.y === 1)).toBe(true);
+    });
+  });
+
+  describe('isPointStippledOut', () => {
+    const cameraPos = { x: 0, y: 10, z: 10 };
+    const targetPos = { x: 0, y: 0.5, z: 0 };
+
+    it('never stipples when mode is off', () => {
+      expect(isPointStippledOut({ x: 0, y: 5, z: 5 }, cameraPos, targetPos, 'off', 1.0)).toBe(false);
+      expect(isPointStippledOut({ x: 0, y: 20, z: 0 }, cameraPos, targetPos, 'off', 1.0)).toBe(false);
+    });
+
+    it('corridor mode skips foreground points inside the scaled radius while keeping base floor solid', () => {
+      // Point directly between camera and target on Y=2 roof is stippled out
+      expect(isPointStippledOut({ x: 0, y: 2.5, z: 2 }, cameraPos, targetPos, 'corridor', 1.0)).toBe(true);
+      // Base floor Y <= targetY stays solid even right along the camera-to-target ray
+      expect(isPointStippledOut({ x: 0, y: 0, z: 3 }, cameraPos, targetPos, 'corridor', 1.0)).toBe(false);
+      expect(isPointStippledOut({ x: 0, y: 0.5, z: 3 }, cameraPos, targetPos, 'corridor', 1.0)).toBe(false);
+      // Points behind target stay solid
+      expect(isPointStippledOut({ x: 0, y: 2.5, z: -2 }, cameraPos, targetPos, 'corridor', 1.0)).toBe(false);
+      // Points at lateral distance 2.5: solid with width 0.5 (outer 1.99), stippled with width 1.0 (outer 3.98)
+      expect(isPointStippledOut({ x: 2.5, y: 2.5, z: 2 }, cameraPos, targetPos, 'corridor', 0.5)).toBe(false);
+      expect(isPointStippledOut({ x: 2.5, y: 2.5, z: 2 }, cameraPos, targetPos, 'corridor', 1.0)).toBe(true);
+      // Points outside width 1.0 outer radius (3.98) stay solid until corridorWidth scales up
+      expect(isPointStippledOut({ x: 4.5, y: 2.5, z: 2 }, cameraPos, targetPos, 'corridor', 1.0)).toBe(false);
+      expect(isPointStippledOut({ x: 4.5, y: 2.5, z: 2 }, cameraPos, targetPos, 'corridor', 2.0)).toBe(true);
+      // Zero corridorWidth clamps safely to 0.001 instead of dividing by zero / NaN
+      expect(isPointStippledOut({ x: 0.1, y: 2.5, z: 2 }, cameraPos, targetPos, 'corridor', 0)).toBe(false);
+      // Non-floor foreground objects (walls/tokens) at Y <= targetY are stippled inside corridor
+      expect(isPointStippledOut({ x: 0, y: 0.5, z: 3 }, cameraPos, targetPos, 'corridor', 1.0, false)).toBe(true);
+    });
+
+    it('y-slice mode skips points strictly above targetY + 0.95', () => {
+      const target = { x: 0, y: 0, z: 0 };
+      expect(isPointStippledOut({ x: 0, y: 0.95, z: 0 }, cameraPos, target, 'y-slice', 1.0)).toBe(false);
+      expect(isPointStippledOut({ x: 0, y: 0.96, z: 0 }, cameraPos, target, 'y-slice', 1.0)).toBe(true);
+      expect(isPointStippledOut({ x: 10, y: 2.0, z: -10 }, cameraPos, target, 'y-slice', 1.0)).toBe(true);
+    });
+  });
+
+  describe('pickDirectFloorDestination', () => {
+    it('passes through a stippled-out Y=2 roof to hit the Y=0 floor beneath it', () => {
+      const roofFace: IFace3D = {
+        position: { x: 0, y: 2, z: 2, face: 'floor' },
+        colour: 0,
+        kind: 'solid',
+      };
+      const faces = createFaceDict([roofFace]);
+      const options: IMapOptions3D = { defaultFloor: true };
+      const cameraPos = { x: 0, y: 10, z: 10 };
+      const targetPos = { x: 0, y: 0.5, z: 0 };
+      const roofTop = { x: 0.5, y: 2.04, z: 2.5 };
+      const ray = makeRayThrough(
+        new THREE.Vector3(cameraPos.x, cameraPos.y, cameraPos.z),
+        new THREE.Vector3(roofTop.x, roofTop.y, roofTop.z)
+      );
+
+      const dest = pickDirectFloorDestination({
+        ray,
+        cameraPos,
+        targetPos,
+        activeY: 0,
+        gridType: 'square3d',
+        size: 1,
+        faces,
+        options,
+        occupancy: null,
+        viewerEyes: null,
+        stippleMode: 'corridor',
+        corridorWidth: 1.0,
+      });
+
+      expect(dest).not.toBeNull();
+      expect(dest!.y).toBe(0);
+    });
+
+    it('hits an un-stippled visible Y=1 balcony directly even when activeY is 0', () => {
+      const balcony: IFace3D = {
+        position: { x: 0, y: 1, z: 0, face: 'floor' },
+        colour: 0,
+        kind: 'solid',
+      };
+      const faces = createFaceDict([balcony]);
+      const options: IMapOptions3D = { defaultFloor: true };
+      const occupancy = new OccupancyGrid3D(
+        'square3d',
+        true,
+        { x: -4, y: 0, z: -4 },
+        { x: 4, y: 3, z: 4 },
+        toPlacements([balcony])
+      );
+      const viewerEye = getToken3DEyeWorldPosition('square3d', { kind: 'cell', x: 2, y: 0, z: 0 }, 1);
+      const cameraPos = { x: 0, y: 10, z: 10 };
+      const targetPos = { x: 0, y: 0.5, z: 0 };
+      const ray = makeRayThrough(
+        new THREE.Vector3(cameraPos.x, cameraPos.y, cameraPos.z),
+        new THREE.Vector3(0.5, 1.04, 0.5)
+      );
+
+      try {
+        const dest = pickDirectFloorDestination({
+          ray,
+          cameraPos,
+          targetPos,
+          activeY: 0,
+          gridType: 'square3d',
+          size: 1,
+          faces,
+          options,
+          occupancy,
+          viewerEyes: [viewerEye],
+          stippleMode: 'off',
+          corridorWidth: 1.0,
+        });
+
+        expect(dest).toEqual({ kind: 'cell', x: 0, y: 1, z: 0 });
+      } finally {
+        occupancy.dispose();
+      }
+    });
+
+    it('ignores occluded upper floors when viewerEyes is non-null', () => {
+      // Seal cell (0, 2, 0) on all 4 sides + floor so a viewer at (0, 0, 2) cannot see into (0, 2, 0)
+      const entries: IFace3D[] = [
+        { position: { x: 0, y: 2, z: 0, face: 'floor' }, colour: 0, kind: 'solid' },
+        { position: { x: 0, y: 2, z: 0, face: 'f0' }, colour: 0, kind: 'solid' },
+        { position: { x: 1, y: 2, z: 0, face: 'f0' }, colour: 0, kind: 'solid' },
+        { position: { x: 0, y: 2, z: 0, face: 'f1' }, colour: 0, kind: 'solid' },
+        { position: { x: 0, y: 2, z: 1, face: 'f1' }, colour: 0, kind: 'solid' },
+      ];
+      const faces = createFaceDict(entries);
+      const occupancy = new OccupancyGrid3D(
+        'square3d',
+        true,
+        { x: -4, y: 0, z: -4 },
+        { x: 4, y: 4, z: 4 },
+        toPlacements(entries)
+      );
+      const viewerEye = getToken3DEyeWorldPosition('square3d', { kind: 'cell', x: 0, y: 0, z: 2 }, 1);
+      const cameraPos = { x: 0, y: 10, z: 10 };
+      const targetPos = { x: 0, y: 0.5, z: 0 };
+      const ray = makeRayThrough(
+        new THREE.Vector3(cameraPos.x, cameraPos.y, cameraPos.z),
+        new THREE.Vector3(0.5, 2.04, 0.5)
+      );
+
+      try {
+        // With defaultFloor: true, skips occluded Y=2 and lands on visible Y=0 floor beneath
+        const landedBelow = pickDirectFloorDestination({
+          ray,
+          cameraPos,
+          targetPos,
+          activeY: 0,
+          gridType: 'square3d',
+          size: 1,
+          faces,
+          options: { defaultFloor: true },
+          occupancy,
+          viewerEyes: [viewerEye],
+          stippleMode: 'off',
+          corridorWidth: 1.0,
+        });
+        expect(landedBelow).not.toBeNull();
+        expect(landedBelow!.y).toBe(0);
+
+        // Even when activeY === 2 on a defaultFloor: false map, occluded solid Y=2 floor returns null
+        const blockedActive = pickDirectFloorDestination({
+          ray,
+          cameraPos,
+          targetPos,
+          activeY: 2,
+          gridType: 'square3d',
+          size: 1,
+          faces,
+          options: { defaultFloor: false },
+          occupancy,
+          viewerEyes: [viewerEye],
+          stippleMode: 'off',
+          corridorWidth: 1.0,
+        });
+        expect(blockedActive).toBeNull();
+      } finally {
+        occupancy.dispose();
+      }
+    });
+
+    it('returns null when viewerEyes is an empty array (zero-viewer dark-screen parity)', () => {
+      const faces = createFaceDict();
+      const occupancy = new OccupancyGrid3D(
+        'square3d',
+        true,
+        { x: -2, y: 0, z: -2 },
+        { x: 2, y: 2, z: 2 },
+        []
+      );
+      const cameraPos = { x: 0, y: 10, z: 10 };
+      const ray = makeRayThrough(
+        new THREE.Vector3(cameraPos.x, cameraPos.y, cameraPos.z),
+        new THREE.Vector3(0.5, 0.04, 0.5)
+      );
+
+      try {
+        expect(
+          pickDirectFloorDestination({
+            ray,
+            cameraPos,
+            targetPos: { x: 0, y: 0.5, z: 0 },
+            activeY: 0,
+            gridType: 'square3d',
+            size: 1,
+            faces,
+            options: { defaultFloor: true },
+            occupancy,
+            viewerEyes: [],
+            stippleMode: 'off',
+            corridorWidth: 1.0,
+          })
+        ).toBeNull();
+      } finally {
+        occupancy.dispose();
+      }
+    });
+
+    it('falls back cleanly to activeY plane when clicking open void on a defaultFloor: false map', () => {
+      const cameraPos = { x: 0, y: 10, z: 10 };
+      const ray = makeRayThrough(
+        new THREE.Vector3(cameraPos.x, cameraPos.y, cameraPos.z),
+        new THREE.Vector3(3.5, 2, -1.5)
+      );
+
+      const dest = pickDirectFloorDestination({
+        ray,
+        cameraPos,
+        targetPos: { x: 0, y: 2.5, z: 0 },
+        activeY: 2,
+        gridType: 'square3d',
+        size: 1,
+        faces: createFaceDict(),
+        options: { defaultFloor: false },
+        occupancy: null,
+        viewerEyes: null,
+        stippleMode: 'corridor',
+        corridorWidth: 1.0,
+      });
+
+      expect(dest).toEqual({ kind: 'cell', x: 3, y: 2, z: -2 });
+    });
+
+    it('snaps size-2 hex3d tokens to canonical vertices on upper floors', () => {
+      const upperHex: IFace3D = {
+        position: { x: 0, y: 1, z: 0, face: 'floor' },
+        colour: 0,
+        kind: 'solid',
+      };
+      const v0 = vertex3DToWorld('hex3d', 0, 1, 0, 0);
+      const cameraPos = { x: 0, y: 10, z: 10 };
+      const ray = makeRayThrough(
+        new THREE.Vector3(cameraPos.x, cameraPos.y, cameraPos.z),
+        new THREE.Vector3(v0.x - 0.05, 1.04, v0.z - 0.02)
+      );
+
+      const dest = pickDirectFloorDestination({
+        ray,
+        cameraPos,
+        targetPos: { x: 0, y: 0.5, z: 0 },
+        activeY: 0,
+        gridType: 'hex3d',
+        size: 2,
+        faces: createFaceDict([upperHex]),
+        options: { defaultFloor: true },
+        occupancy: null,
+        viewerEyes: null,
+        stippleMode: 'off',
+        corridorWidth: 1.0,
+      });
+
+      expect(dest).toEqual({ kind: 'vertex', x: 0, y: 1, z: 0, v: 0 });
+    });
+  });
+
+  describe('pickTokenAtScreenPoint & pickTokensInScreenRect', () => {
+    it('picks the closest visible non-stippled selectable token and skips stippled foreground tokens', () => {
+      const cameraPos = { x: 0, y: 10, z: 10 };
+      const targetPos = { x: 0, y: 0.5, z: 0 };
+      const ray = makeRayThrough(
+        new THREE.Vector3(cameraPos.x, cameraPos.y, cameraPos.z),
+        new THREE.Vector3(0.5, 0.5, 0.5)
+      );
+
+      const stippledFront = makeToken('front', { kind: 'cell', x: 0, y: 2, z: 2 }, 1);
+      const targetTok = makeToken('target', { kind: 'cell', x: 0, y: 0, z: 0 }, 1);
+      const hiddenTok = makeToken('hidden', { kind: 'cell', x: 0, y: 0, z: 1 }, 1);
+      const lockedTok = makeToken('locked', { kind: 'cell', x: 1, y: 0, z: 0 }, 1);
+
+      const overlays = [
+        makeOverlay('hidden', 100, 100, { visible: false }),
+        makeOverlay('locked', 100, 100, { selectable: false }),
+        makeOverlay('front', 100, 100, { radiusPx: 24 }),
+        makeOverlay('target', 102, 100, { radiusPx: 24 }),
+      ];
+
+      // In corridor mode, 'front' sits inside the stipple cone and is skipped -> picks 'target'
+      expect(
+        pickTokenAtScreenPoint({
+          ray,
+          screenX: 100,
+          screenY: 100,
+          cameraPos,
+          targetPos,
+          stippleMode: 'corridor',
+          corridorWidth: 1.0,
+          tokens: [hiddenTok, lockedTok, stippledFront, targetTok],
+          gridType: 'square3d',
+          overlays,
+        })?.id
+      ).toBe('target');
+
+      // With stipple off, 'front' is closer to cameraPos -> wins over 'target'
+      expect(
+        pickTokenAtScreenPoint({
+          ray,
+          screenX: 100,
+          screenY: 100,
+          cameraPos,
+          targetPos,
+          stippleMode: 'off',
+          corridorWidth: 1.0,
+          tokens: [hiddenTok, lockedTok, stippledFront, targetTok],
+          gridType: 'square3d',
+          overlays,
+        })?.id
+      ).toBe('front');
+
+      // Verify distance-based tie-break uses cameraPos accurately via tokenAnchor3DToWorldBase
+      const frontBase = tokenAnchor3DToWorldBase('square3d', stippledFront.anchor, stippledFront.size);
+      const targetBase = tokenAnchor3DToWorldBase('square3d', targetTok.anchor, targetTok.size);
+      expect(Math.hypot(frontBase.x - cameraPos.x, frontBase.y - cameraPos.y, frontBase.z - cameraPos.z)).toBeLessThan(
+        Math.hypot(targetBase.x - cameraPos.x, targetBase.y - cameraPos.y, targetBase.z - cameraPos.z)
+      );
+    });
+
+    it('pickTokensInScreenRect handles normalized and reversed drag rects and filters visibility/selectability', () => {
+      const overlays = [
+        makeOverlay('a', 50, 50),
+        makeOverlay('b', 120, 80),
+        makeOverlay('hidden', 70, 70, { visible: false }),
+        makeOverlay('locked', 75, 75, { selectable: false }),
+        makeOverlay('outside', 200, 200),
+      ];
+
+      expect(pickTokensInScreenRect(overlays, { x: 40, y: 40, width: 100, height: 60 })).toEqual([
+        'a',
+        'b',
+      ]);
+      expect(pickTokensInScreenRect(overlays, { x: 140, y: 100, width: -100, height: -60 })).toEqual([
+        'a',
+        'b',
+      ]);
+    });
+  });
+});
