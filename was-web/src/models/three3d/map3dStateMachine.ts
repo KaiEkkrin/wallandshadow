@@ -165,7 +165,10 @@ function parseTokenSize3D(size: ITokenProperties['size']): TokenSize3D {
   return 1;
 }
 
-function toTokenPropertiesFrom3D(token: IToken3D): ITokenProperties {
+function toTokenPropertiesFrom3D(
+  token: IToken3D,
+  resolvedSprites: readonly ISprite[]
+): ITokenProperties {
   const sizeStr: ITokenProperties['size'] =
     token.size === 2 ? '2' : token.size === 3 ? '3' : token.size === 4 ? '4' : '1';
   return {
@@ -177,7 +180,7 @@ function toTokenPropertiesFrom3D(token: IToken3D): ITokenProperties {
     note: token.note,
     noteVisibleToPlayers: token.noteVisibleToPlayers,
     characterId: token.characterId,
-    sprites: token.sprites.map((s) => ({ ...s })),
+    sprites: resolvedSprites.map((s) => ({ ...s })),
     outline: false,
   };
 }
@@ -337,6 +340,7 @@ export class Map3DStateMachine {
     | null = null;
   private _projectedTokens: readonly ProjectedTokenOverlay3D[] = [];
   private _projectedNotes: readonly ProjectedNote3D[] = [];
+  private _lastPushedViewerKey = '';
 
   private _snapshot: Map3DStateSnapshot;
   private _isDisposed = false;
@@ -426,6 +430,7 @@ export class Map3DStateMachine {
 
   setDrawing(drawing: IDrawing3DLike | null): void {
     this._drawing = drawing;
+    this._lastPushedViewerKey = '';
     if (drawing) {
       drawing.onOverlaysUpdate((tokens, notes) => {
         if (this._isDisposed) return;
@@ -554,18 +559,15 @@ export class Map3DStateMachine {
       ? (chs.user.length > 0 ? chs.user : this._map.record.owner)
       : chs.user;
 
-    if (isBase) {
-      // Allow pre-existing persisted maps to load even if the owner was demoted.
-      this._tracker.setUserPolicy(undefined);
-    }
+    // Server-originated changes (both base and incremental) must never be rejected
+    // by the viewing client's own userPolicy tier cap; local caps live in submitChanges().
+    this._tracker.setUserPolicy(undefined);
 
     let ok: boolean;
     try {
       ok = trackChanges3D(this._map.record, this._tracker, chs.chs, effectiveUser);
     } finally {
-      if (isBase) {
-        this._tracker.setUserPolicy(prevPolicy);
-      }
+      this._tracker.setUserPolicy(prevPolicy);
     }
 
     if (!ok) {
@@ -640,6 +642,7 @@ export class Map3DStateMachine {
 
   panCamera(deltaScreenX: number, deltaScreenY: number): void {
     this._drawing?.cameraController.panOnXZ(deltaScreenX, deltaScreenY);
+    this._syncViewersIfChanged();
   }
 
   orbitCamera(deltaYawDeg: number, deltaPitchDeg: number): void {
@@ -676,6 +679,7 @@ export class Map3DStateMachine {
       }
     }
     this._drawing?.resetView(target);
+    this._syncViewersIfChanged();
     this._emitState();
   }
 
@@ -1182,9 +1186,13 @@ export class Map3DStateMachine {
     return [...selected, ...others].slice(0, MAX_VIEWERS);
   }
 
-  private _resolveTokenSprite(token: IToken3D): ISprite | undefined {
+  private _resolveTokenSprites(token: IToken3D): readonly ISprite[] {
     const char = token.characterId !== '' ? this._characterById.get(token.characterId) : undefined;
-    const sprites = char && char.sprites.length > 0 ? char.sprites : token.sprites;
+    return char && char.sprites.length > 0 ? char.sprites : token.sprites;
+  }
+
+  private _resolveTokenSprite(token: IToken3D): ISprite | undefined {
+    const sprites = this._resolveTokenSprites(token);
     return sprites.length > 0 ? sprites[0] : undefined;
   }
 
@@ -1196,18 +1204,21 @@ export class Map3DStateMachine {
     }
 
     for (const token of this._tracker.tokens) {
-      const sprite = this._resolveTokenSprite(token);
+      const resolvedSprites = this._resolveTokenSprites(token);
+      const sprite = resolvedSprites.length > 0 ? resolvedSprites[0] : undefined;
       if (!sprite || sprite.source.length === 0) continue;
       if (this._spriteUrlCache.has(sprite.source) || this._spriteUrlInFlight.has(sprite.source)) {
         continue;
       }
       this._spriteUrlInFlight.add(sprite.source);
       const sourceKey = sprite.source;
+      let emitted = false;
       const sub = manager
-        .lookupToken(toTokenPropertiesFrom3D(token))
+        .lookupToken(toTokenPropertiesFrom3D(token, resolvedSprites))
         .pipe(take(1))
         .subscribe({
           next: (entry) => {
+            emitted = true;
             if (!entry || this._isDisposed) {
               this._spriteUrlInFlight.delete(sourceKey);
               return;
@@ -1227,6 +1238,11 @@ export class Map3DStateMachine {
           error: (err: unknown) => {
             this._spriteUrlInFlight.delete(sourceKey);
             console.warn(`Failed to lookup 3D token sprite ${sourceKey}:`, err);
+          },
+          complete: () => {
+            if (!emitted) {
+              this._spriteUrlInFlight.delete(sourceKey);
+            }
           },
         });
       sub.add(() => {
@@ -1255,6 +1271,20 @@ export class Map3DStateMachine {
     };
   }
 
+  private _activeViewerKey(viewers: readonly IToken3D[]): string {
+    return viewers.map((t) => t.id).join('\0');
+  }
+
+  private _syncViewersIfChanged(): void {
+    if (!this._drawing || this._isDisposed) {
+      return;
+    }
+    const nextKey = this._activeViewerKey(this._selectActiveViewerTokens());
+    if (nextKey !== this._lastPushedViewerKey) {
+      this._pushDrawingSnapshot();
+    }
+  }
+
   private _pushDrawingSnapshot(): void {
     const drawing = this._drawing;
     if (!drawing || this._isDisposed) {
@@ -1263,6 +1293,7 @@ export class Map3DStateMachine {
 
     const los = this._computeLosSelection();
     const activeViewers = this._selectActiveViewerTokens();
+    this._lastPushedViewerKey = this._activeViewerKey(activeViewers);
     const viewerSet = new Set(activeViewers.map((t) => t.id));
     const selectable = this._getSelectableTokenIds();
     const strictLos = los.losMode === 'los';

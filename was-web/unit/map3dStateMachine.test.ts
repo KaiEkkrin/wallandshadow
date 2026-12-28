@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { EMPTY, of } from 'rxjs';
 import { describe, expect, it, vi } from 'vitest';
 import {
   CHANGES_3D_VERSION,
@@ -12,6 +13,7 @@ import {
   type IFace3D,
   type IMap,
   type IPlayer,
+  type ISpriteManager,
   type IToken3D,
   type ITokenProperties,
   type IUserPolicy,
@@ -873,6 +875,168 @@ describe('Map3DStateMachine — owner dimming, group vision, zero-source player 
     expect(sendChanges).not.toHaveBeenCalled();
     expect(onError).toHaveBeenCalledTimes(1);
 
+    // Incoming server incrementals from a higher-tier owner MUST still apply beyond the viewer's cap (2)
+    expect(
+      sm.applyIncomingChanges({
+        v: CHANGES_3D_VERSION,
+        chs: [createFace3DAdd({ position: { x: 1, y: 0, z: 1, face: 'f0' }, colour: 0, kind: 'solid' })],
+        incremental: true,
+        resync: false,
+        user: 'owner-1',
+      })
+    ).toBe(true);
+    expect(sm.snapshot.objectCount).toBe(3);
+
+    sm.dispose();
+    fake.dispose();
+  });
+
+  it('pushes updated top-8 viewer snapshots on panCamera() and resetView() when >8 viewers exist', () => {
+    const fake = createFakeDrawing();
+    fake.cameraController.applyConfig({
+      mode: 'diablo-persp',
+      fov: 32,
+      pitchDeg: 50,
+      yawDeg: 0,
+      zoom: 16,
+      target: { x: 0.5, y: 0.5, z: 0.5 },
+    });
+
+    const sm = new Map3DStateMachine({
+      map: makeMap({ enableGroupVision: true }),
+      uid: 'owner-1',
+      sendChanges: vi.fn().mockResolvedValue(undefined),
+      drawing: fake.drawing,
+    });
+
+    const tokens = Array.from({ length: 12 }, (_, i) =>
+      makeToken(`t${i}`, { kind: 'cell', x: i * 2, y: 0, z: 0 }, { colour: 0 })
+    );
+    sm.applyIncomingChanges(makeBaseChanges(tokens.map(createToken3DAdd)));
+    sm.setVisionMode('groupVision', new Set([0]));
+    const snapsBeforePan = fake.snapshots.length;
+    expect(fake.lastSnapshot?.viewers.map((v) => v.anchor.x)).toEqual([0, 2, 4, 6, 8, 10, 12, 14]);
+
+    // Pan strongly along +X so camera target shifts toward t11 (x=22)
+    sm.panCamera(-800, 0);
+    expect(fake.snapshots.length).toBeGreaterThan(snapsBeforePan);
+    const pannedViewerXs = fake.lastSnapshot?.viewers.map((v) => v.anchor.x) ?? [];
+    expect(pannedViewerXs).toContain(22);
+    expect(pannedViewerXs).not.toContain(0);
+    expect(fake.lastSnapshot?.viewers.map((v) => getToken3DEyeWorldPosition('square3d', v.anchor, v.size))).toEqual(
+      sm.getActiveViewerEyes()
+    );
+
+    // resetView() snaps camera target back and refreshes GPU viewer snapshot to match CPU eyes
+    const snapsBeforeReset = fake.snapshots.length;
+    sm.resetView('t0');
+    expect(fake.snapshots.length).toBeGreaterThan(snapsBeforeReset);
+    expect(fake.lastSnapshot?.viewers.map((v) => v.anchor.x)).toEqual([0, 2, 4, 6, 8, 10, 12, 14]);
+    expect(fake.lastSnapshot?.viewers.map((v) => getToken3DEyeWorldPosition('square3d', v.anchor, v.size))).toEqual(
+      sm.getActiveViewerEyes()
+    );
+
+    sm.dispose();
+    fake.dispose();
+  });
+
+  it('resolves character portrait URLs from ICharacter.sprites and clears in-flight entry on empty completion', async () => {
+    const fake = createFakeDrawing();
+    let shouldEmitEmpty = true;
+    const lookupToken = vi.fn((props: ITokenProperties) => {
+      if (shouldEmitEmpty) {
+        return EMPTY;
+      }
+      expect(props.sprites).toEqual([{ source: 'hero-sprite', geometry: 'square' }]);
+      return of({
+        sheet: { sprites: ['hero-sprite'], supersededBy: '', free: true, geometry: 'square' },
+        path: 'sprites/sheet-1.png',
+        position: 0,
+        character: undefined,
+      });
+    });
+    const spriteManager: ISpriteManager = {
+      adventureId: 'adv-1',
+      lookupCharacter: () => EMPTY,
+      lookupSprite: () => EMPTY,
+      lookupToken: lookupToken as unknown as ISpriteManager['lookupToken'],
+      dispose: () => undefined,
+    };
+    const resolveImageUrl = vi.fn().mockResolvedValue('https://cdn.example/sheet-1.png');
+
+    const sm = new Map3DStateMachine({
+      map: makeMap(),
+      uid: 'owner-1',
+      sendChanges: vi.fn().mockResolvedValue(undefined),
+      drawing: fake.drawing,
+      spriteManager,
+      resolveImageUrl,
+    });
+
+    sm.setPlayers([
+      {
+        id: 'adv-1',
+        name: 'Adv',
+        description: '',
+        owner: 'owner-1',
+        ownerName: 'GM',
+        imagePath: '',
+        playerId: 'player-1',
+        playerName: 'Alice',
+        allowed: true,
+        characters: [
+          {
+            id: 'char-hero',
+            name: 'Aria',
+            text: 'ARI',
+            sprites: [{ source: 'hero-sprite', geometry: 'square' }],
+          },
+        ],
+      },
+    ]);
+
+    // First lookup completes EMPTY -> must NOT strand _spriteUrlInFlight
+    sm.applyIncomingChanges(
+      makeBaseChanges([
+        createToken3DAdd(
+          makeToken('h1', { kind: 'cell', x: 0, y: 0, z: 0 }, { characterId: 'char-hero', sprites: [] })
+        ),
+      ])
+    );
+    expect(lookupToken).toHaveBeenCalledTimes(1);
+    expect(resolveImageUrl).not.toHaveBeenCalled();
+
+    // Second pass after spritesheet arrives succeeds using ICharacter.sprites
+    shouldEmitEmpty = false;
+    sm.setPlayers([
+      {
+        id: 'adv-1',
+        name: 'Adv',
+        description: '',
+        owner: 'owner-1',
+        ownerName: 'GM',
+        imagePath: '',
+        playerId: 'player-1',
+        playerName: 'Alice',
+        allowed: true,
+        characters: [
+          {
+            id: 'char-hero',
+            name: 'Aria',
+            text: 'ARI',
+            sprites: [{ source: 'hero-sprite', geometry: 'square' }],
+          },
+        ],
+      },
+    ]);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(lookupToken).toHaveBeenCalledTimes(2);
+    expect(resolveImageUrl).toHaveBeenCalledWith('sprites/sheet-1.png');
+    expect(fake.lastSnapshot?.tokens.find((t) => t.id === 'h1')?.spriteUrl).toBe(
+      'https://cdn.example/sheet-1.png'
+    );
+
     sm.dispose();
     fake.dispose();
   });
@@ -1098,6 +1262,84 @@ describe('Map3DUi — 2D-matched mouse & keyboard bindings', () => {
     expect(sendChanges).toHaveBeenCalledTimes(1);
     await Promise.resolve();
 
+    sm.dispose();
+    fake.dispose();
+  });
+
+  it('commits drag-and-drop onto a group-vision ally-lit cell on mouseUp and guards modifier hotkeys / modal contextMenu', async () => {
+    const fake = createFakeDrawing();
+    const sendChanges = vi.fn().mockResolvedValue(undefined);
+    const onError = vi.fn();
+    const sm = new Map3DStateMachine({
+      map: makeMap({ ffa: false, enableGroupVision: true }),
+      uid: 'player-1',
+      sendChanges,
+      drawing: fake.drawing,
+      onError,
+    });
+    let uiState!: Map3DUiState;
+    const ui = new Map3DUi({
+      stateMachine: sm,
+      setState: (s) => {
+        uiState = s;
+      },
+      onError,
+    });
+    uiState = ui.getState();
+
+    const hero = makeToken('hero', { kind: 'cell', x: 0, y: 0, z: 0 }, { players: ['player-1'], colour: 0 });
+    const ally = makeToken('ally', { kind: 'cell', x: 5, y: 0, z: 0 }, { players: ['player-2'], colour: 0 });
+    const wallFaces = [-6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6].flatMap((z) => [
+      createFace3DAdd({ position: { x: 2, y: 0, z, face: 'f0' }, colour: 1, kind: 'solid' }),
+      createFace3DAdd({ position: { x: 2, y: 1, z, face: 'f0' }, colour: 1, kind: 'solid' }),
+    ]);
+    sm.applyIncomingChanges(
+      makeBaseChanges([...wallFaces, createToken3DAdd(hero), createToken3DAdd(ally)])
+    );
+
+    // Center camera between hero (x=0) and ally-lit cell (x=4)
+    fake.cameraController.setTarget(2.5, 0.5, 0.5);
+    const rect = fake.drawing.getViewportRect()!;
+    fake.emitOverlays([
+      projectTokenToOverlay(fake.cameraController.activeCamera, rect, 'square3d', hero, true, false),
+    ]);
+
+    // Stationary selected hero cannot see (4, 0, 0) behind the wall at X=2
+    sm.selectTokens(['hero']);
+    expect(sm.canPlayerMoveTokenTo(hero, { kind: 'cell', x: 4, y: 0, z: 0 })).toBe(false);
+
+    // Drag hero to (4, 0, 0) which IS lit by same-colour ally at (5, 0, 0) during dragInProgress
+    const startClient = projectWorldToClient(fake.cameraController.activeCamera, rect, { x: 0.5, y: 0.5, z: 0.5 });
+    const destClient = projectWorldToClient(fake.cameraController.activeCamera, rect, { x: 4.5, y: 0.04, z: 0.5 });
+    ui.mouseDown({ clientX: startClient.clientX, clientY: startClient.clientY, button: 0, shiftKey: false, ctrlKey: false });
+    ui.mouseMove({ clientX: destClient.clientX, clientY: destClient.clientY, button: 0, shiftKey: false, ctrlKey: false });
+    expect(fake.lastSnapshot?.dragPreview?.tokens?.[0]?.valid).toBe(true);
+    ui.mouseUp({ clientX: destClient.clientX, clientY: destClient.clientY, button: 0, shiftKey: false, ctrlKey: false });
+    expect(sendChanges).toHaveBeenCalledWith('adv-1', 'map-1', [
+      {
+        kind: 'tokenMove',
+        tokenId: 'hero',
+        oldAnchor: { kind: 'cell', x: 0, y: 0, z: 0 },
+        newAnchor: { kind: 'cell', x: 4, y: 0, z: 0 },
+      },
+    ]);
+    expect(onError).not.toHaveBeenCalled();
+
+    // Modifier combos ignore single-letter edit-mode hotkeys
+    ui.keyUp({ key: 'w', ctrlKey: true }, true);
+    expect(uiState.editMode).toBe('select');
+    ui.keyUp({ key: 'f', metaKey: true }, true);
+    expect(uiState.editMode).toBe('select');
+    ui.keyUp({ key: 't', altKey: true }, true);
+    expect(uiState.editMode).toBe('select');
+
+    // contextMenu is ignored when an editor modal is open
+    ui.openSettingsModal();
+    expect(uiState.showSettingsModal).toBe(true);
+    ui.contextMenu({ clientX: 200, clientY: 200, button: 2, shiftKey: false, ctrlKey: false });
+    expect(uiState.showContextMenu).toBe(false);
+
+    await Promise.resolve();
     sm.dispose();
     fake.dispose();
   });

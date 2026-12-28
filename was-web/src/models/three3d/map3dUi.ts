@@ -10,6 +10,7 @@ import {
   coord3DString,
   createToken3DRemove,
   face3DString,
+  tokenAnchors3DEqual,
 } from '@wallandshadow/shared';
 
 import type {
@@ -83,6 +84,7 @@ export interface KeyEventLike {
   readonly shiftKey?: boolean;
   readonly ctrlKey?: boolean;
   readonly metaKey?: boolean;
+  readonly altKey?: boolean;
   preventDefault?: () => void;
 }
 
@@ -388,15 +390,8 @@ export class Map3DUi {
       }
       const moves = this._buildMovesForDestination(dest);
       const res = this._sm.buildTokenMoveChanges(moves);
-      const isNoOp = moves.every(
-        (m) =>
-          m.token.anchor.x === m.newAnchor.x &&
-          m.token.anchor.y === m.newAnchor.y &&
-          m.token.anchor.z === m.newAnchor.z &&
-          m.token.anchor.kind === m.newAnchor.kind &&
-          (m.token.anchor.kind !== 'vertex' ||
-            m.newAnchor.kind !== 'vertex' ||
-            m.token.anchor.v === m.newAnchor.v)
+      const isNoOp = moves.every((m) =>
+        tokenAnchors3DEqual(m.token.anchor, m.newAnchor)
       );
       const valid = isNoOp || res.changes.length > 0;
       const tokens: Drawing3DPreviewToken[] = moves.map((m) => ({
@@ -462,18 +457,20 @@ export class Map3DUi {
         ? this._pickDirectFloor(picked.ray, this._dragTokenSize)
         : this._lastTokenPreviewDest;
       const moves = dest ? this._buildMovesForDestination(dest) : [];
+      // Validate while dragInProgress is still true so group-vision ally-lit drops match preview.
+      const moveResult = moves.length > 0 ? this._sm.buildTokenMoveChanges(moves) : null;
+
       this._dragTokenId = null;
       this._dragTokenAnchor = null;
       this._lastTokenPreviewDest = null;
       this._sm.setDragInProgress(false);
       this._sm.setPreviewState(null, null, null);
 
-      if (moves.length > 0) {
-        const res = this._sm.buildTokenMoveChanges(moves);
-        if (res.changes.length > 0) {
-          void this._sm.submitChanges(res.changes);
-        } else if (res.rejectedReason) {
-          this._onError?.(res.rejectedReason);
+      if (moveResult !== null) {
+        if (moveResult.changes.length > 0) {
+          void this._sm.submitChanges(moveResult.changes);
+        } else if (moveResult.rejectedReason) {
+          this._onError?.(moveResult.rejectedReason);
         }
       }
       this._changeState({ ...this._state, isDraggingView: false });
@@ -554,6 +551,9 @@ export class Map3DUi {
 
   contextMenu(e: PointerEventLike): void {
     e.preventDefault?.();
+    if (isAny3DEditorOpen(this._state)) {
+      return;
+    }
     this._cancelActiveDrag();
 
     const picked = this._buildRay(e.clientX, e.clientY);
@@ -660,6 +660,10 @@ export class Map3DUi {
           tokensToDelete: selected,
         });
       }
+      return;
+    }
+
+    if (e.ctrlKey || e.metaKey || e.altKey) {
       return;
     }
 
