@@ -1,6 +1,9 @@
+import { isChanges3D } from '@wallandshadow/shared';
 import type {
   Change,
+  Change3D,
   Changes,
+  Changes3D,
   IAdventure,
   IIdentified,
   ILiveData,
@@ -46,18 +49,38 @@ interface MapChangesUpdate {
   changes: Changes;
 }
 
+interface RawMapChangesSnapshot {
+  changes: unknown[];
+  lastSeq: string | null;
+  full: boolean;
+}
+
+interface RawMapChangesUpdate {
+  seq: string;
+  changes: unknown;
+}
+
 // The WS handlers deliver `unknown`; the payloads have already been through
-// `decode()` (which validates each Changes via the shared converter), so only
-// the outer frame shape needs narrowing here.
-function isMapChangesSnapshot(data: unknown): data is MapChangesSnapshot {
+// `decode()` (which validates each Changes via the shared converter or passes
+// through Changes3D), so only the outer frame shape needs narrowing here.
+// 3D subscribers additionally verify each Changes3D payload via `isChanges3D`.
+function isRawMapChangesSnapshot(data: unknown): data is RawMapChangesSnapshot {
   return typeof data === 'object' && data !== null
     && Array.isArray((data as { changes?: unknown }).changes);
 }
 
-function isMapChangesUpdate(data: unknown): data is MapChangesUpdate {
+function isRawMapChangesUpdate(data: unknown): data is RawMapChangesUpdate {
   if (typeof data !== 'object' || data === null) return false;
   const changes = (data as { changes?: unknown }).changes;
   return typeof changes === 'object' && changes !== null;
+}
+
+function isMapChangesSnapshot(data: unknown): data is MapChangesSnapshot {
+  return isRawMapChangesSnapshot(data);
+}
+
+function isMapChangesUpdate(data: unknown): data is MapChangesUpdate {
+  return isRawMapChangesUpdate(data);
 }
 
 // HonoLiveData owns the multiplexed WebSocket and presents the typed
@@ -230,6 +253,49 @@ export class HonoLiveData implements ILiveData {
     }
   }
 
+  watchMapChanges3D(
+    mapId: string,
+    onNext: (changes: Changes3D) => void,
+    onError?: (error: Error) => void,
+    onSubscribed?: () => void,
+  ): () => void {
+    try {
+      const sub = this.getSocket().subscribe('mapChanges', mapId, {
+        onSnapshot: (data) => {
+          if (!isRawMapChangesSnapshot(data)) {
+            logError('watchMapChanges3D: malformed snapshot frame', data);
+            return;
+          }
+          for (const c of data.changes) {
+            if (!isChanges3D(c)) {
+              logError('watchMapChanges3D: malformed Changes3D in snapshot frame', c);
+              continue;
+            }
+            onNext(c);
+          }
+        },
+        onUpdate: (data) => {
+          if (!isRawMapChangesUpdate(data)) {
+            logError('watchMapChanges3D: malformed update frame', data);
+            return;
+          }
+          if (!isChanges3D(data.changes)) {
+            logError('watchMapChanges3D: malformed Changes3D in update frame', data.changes);
+            return;
+          }
+          onNext(data.changes);
+        },
+        onError,
+        onSubscribed,
+      });
+      return () => sub.unsubscribe();
+    } catch (e) {
+      logError('watchMapChanges3D subscribe failed', e);
+      onError?.(e instanceof Error ? e : new Error(String(e)));
+      return () => {};
+    }
+  }
+
   watchPlayers(
     adventureId: string,
     onNext: (players: IPlayer[]) => void,
@@ -282,6 +348,10 @@ export class HonoLiveData implements ILiveData {
   }
 
   async sendMapChange(adventureId: string, mapId: string, changes: Change[]): Promise<void> {
+    await this.getSocket().sendMapChange(adventureId, mapId, changes);
+  }
+
+  async sendMapChange3D(adventureId: string, mapId: string, changes: Change3D[]): Promise<void> {
     await this.getSocket().sendMapChange(adventureId, mapId, changes);
   }
 

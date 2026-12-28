@@ -1,19 +1,32 @@
-import { Changes, IApi, ILiveData } from '@wallandshadow/shared';
+import { Changes, Changes3D, IApi, ILiveData } from '@wallandshadow/shared';
 
 import { interval, Subject } from 'rxjs';
 import { throttle } from 'rxjs/operators';
 
-// Watches map changes and automatically consolidates at a suitable interval.
-export function watchChangesAndConsolidate(
+type ConsolidatableChanges = {
+  incremental: boolean;
+  resync: boolean;
+};
+
+type WatchChangesFn<T extends ConsolidatableChanges> = (
+  live: ILiveData,
+  mapId: string,
+  onNext: (changes: T) => void,
+  onError: (error: Error) => void,
+  onSubscribed: () => void,
+) => () => void;
+
+function watchChangesGeneric<T extends ConsolidatableChanges>(
+  watchFn: WatchChangesFn<T>,
   live: ILiveData | undefined,
   api: IApi | undefined,
   adventureId: string,
   mapId: string,
-  onNext: (chs: Changes) => boolean, // applies changes and returns true if successful, else false
+  onNext: (chs: T) => boolean, // applies changes and returns true if successful, else false
   onReset: () => void, // reset the map state to blank (expect an onNext() right after)
   onError?: ((message: string, ...params: unknown[]) => void) | undefined,
   resyncIntervalMillis?: number | undefined
-) {
+): (() => void) | undefined {
   if (live === undefined || api === undefined) {
     return undefined;
   }
@@ -41,9 +54,10 @@ export function watchChangesAndConsolidate(
     });
 
   let seenBaseChange = false;
-  const stopWatching = live.watchMapChanges(
+  const stopWatching = watchFn(
+    live,
     mapId,
-    (chs: Changes) => {
+    (chs: T) => {
       // If this isn't a resync and we've seen the base change already, we can
       // safely skip this; there shouldn't be any new information
       if (chs.incremental === false && chs.resync === false && seenBaseChange === true) {
@@ -84,4 +98,38 @@ export function watchChangesAndConsolidate(
     stopWatching();
     resyncSub.unsubscribe();
   }
+}
+
+// Watches map changes and automatically consolidates at a suitable interval.
+export function watchChangesAndConsolidate(
+  live: ILiveData | undefined,
+  api: IApi | undefined,
+  adventureId: string,
+  mapId: string,
+  onNext: (chs: Changes) => boolean,
+  onReset: () => void,
+  onError?: ((message: string, ...params: unknown[]) => void) | undefined,
+  resyncIntervalMillis?: number | undefined
+): (() => void) | undefined {
+  return watchChangesGeneric(
+    (l, id, next, err, subscribed) => l.watchMapChanges(id, next, err, subscribed),
+    live, api, adventureId, mapId, onNext, onReset, onError, resyncIntervalMillis,
+  );
+}
+
+// Watches 3D map changes and automatically consolidates at a suitable interval.
+export function watchChanges3DAndConsolidate(
+  live: ILiveData | undefined,
+  api: IApi | undefined,
+  adventureId: string,
+  mapId: string,
+  onNext: (chs: Changes3D) => boolean,
+  onReset: () => void,
+  onError?: ((message: string, ...params: unknown[]) => void) | undefined,
+  resyncIntervalMillis?: number | undefined
+): (() => void) | undefined {
+  return watchChangesGeneric(
+    (l, id, next, err, subscribed) => l.watchMapChanges3D(id, next, err, subscribed),
+    live, api, adventureId, mapId, onNext, onReset, onError, resyncIntervalMillis,
+  );
 }
