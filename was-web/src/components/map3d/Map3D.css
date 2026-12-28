@@ -1,0 +1,68 @@
+.Map3D-overlays {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 2;
+}
+
+.Map3D-token-overlay {
+  position: fixed;
+  border-radius: 50%;
+  overflow: hidden;
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transform: translate(-50%, -50%);
+  box-sizing: border-box;
+  border: 2px solid rgba(17, 24, 39, 0.72);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+}
+
+.Map3D-token-overlay--selected {
+  border-color: #ffffff;
+  box-shadow: 0 0 0 3px #0d6efd, 0 2px 8px rgba(0, 0, 0, 0.6);
+}
+
+.Map3D-token-overlay-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  pointer-events: none;
+}
+
+.Map3D-token-overlay-monogram {
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.02em;
+  user-select: none;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.Map3D-marquee {
+  position: fixed;
+  border: 1px solid #38bdf8;
+  background-color: rgba(56, 189, 248, 0.18);
+  pointer-events: none;
+  z-index: 3;
+}
+
+.Map3D-stepper-readout {
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding-left: 0.35rem;
+  padding-right: 0.35rem;
+  white-space: nowrap;
+}
+
+.Map3D-unsupported-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}

@@ -30,7 +30,7 @@ const AdventurePage = lazy(() => import('./Adventure'));
 const All = lazy(() => import('./All'));
 const InvitePage = lazy(() => import('./Invite'));
 const Login = lazy(() => import('./Login'));
-const MapPage = lazy(() => import('./Map'));
+const MapRoute = lazy(() => import('./MapRoute'));
 const OidcCallback = lazy(() => import('./OidcCallback'));
 const Shared = lazy(() => import('./Shared'));
 
@@ -81,7 +81,7 @@ function App(props: IRoutingProps) {
                         <Route path="/about/acknowledgements" element={<About page="acknowledgements" />} />
                         <Route path="/all" element={<All />} />
                         <Route path="/adventure/:adventureId" element={<AdventurePage />} />
-                        <Route path="/adventure/:adventureId/map/:mapId" element={<MapPage />} />
+                        <Route path="/adventure/:adventureId/map/:mapId" element={<MapRoute />} />
                         <Route path="/invite/:inviteId" element={<InvitePage />} />
                         <Route path="/auth/callback" element={<OidcCallback />} />
                         <Route path="/login" element={<Login />} />
