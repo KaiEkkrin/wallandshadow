@@ -70,6 +70,7 @@ import {
   computeDefaultFloorWindow,
   computeSlidingOccupancyBounds,
   isCoordInBounds,
+  shouldExpandOccupancyY,
   shouldRecenterWindow,
   shouldRecenterWindowXZ,
 } from './slidingWindow3d';
@@ -820,12 +821,34 @@ export class Drawing3D {
 
   private _syncAllFromSnapshot(snapshot: Drawing3DSnapshot, forceOccupancyRebuild: boolean): void {
     const camCell = this._getCameraCellCoord(snapshot.gridType);
-    const needsOccRebuild =
+    let nextOccBounds: WindowBounds3D | null = null;
+    let needsOccRebuild =
       forceOccupancyRebuild ||
       this._occupancyGrid === null ||
       this._occupancyBounds === null ||
       this._materials === null ||
       shouldRecenterWindow(this._occupancyBounds, camCell, DEFAULT_OCCUPANCY_RECENTER_MARGIN_XZ);
+
+    if (!needsOccRebuild && this._occupancyBounds !== null) {
+      const desired = computeSlidingOccupancyBounds({
+        cameraTarget: camCell,
+        viewerCells: snapshot.viewers.map((v) => ({
+          x: v.anchor.x,
+          y: v.anchor.y,
+          z: v.anchor.z,
+        })),
+        faceCoords: snapshot.faces.map((f) => ({
+          x: f.position.x,
+          y: f.position.y,
+          z: f.position.z,
+        })),
+        defaultFloor: snapshot.options3d.defaultFloor,
+      });
+      if (shouldExpandOccupancyY(this._occupancyBounds, desired)) {
+        needsOccRebuild = true;
+        nextOccBounds = desired;
+      }
+    }
 
     const needsFloorWindowRecenter =
       snapshot.options3d.defaultFloor &&
@@ -838,7 +861,7 @@ export class Drawing3D {
         ));
 
     if (needsOccRebuild) {
-      this._rebuildOccupancyAndMaterials(snapshot, camCell);
+      this._rebuildOccupancyAndMaterials(snapshot, camCell, nextOccBounds ?? undefined);
     } else {
       this._diffUpdateOccupancyFaces(snapshot);
     }
@@ -866,25 +889,27 @@ export class Drawing3D {
 
   private _rebuildOccupancyAndMaterials(
     snapshot: Drawing3DSnapshot,
-    camCell: GridCoord3D
+    camCell: GridCoord3D,
+    precomputedBounds?: WindowBounds3D
   ): void {
     this._disposeSceneBindings();
 
-    const viewerCells: GridCoord3D[] = snapshot.viewers.map((v) => ({
-      x: v.anchor.x,
-      y: v.anchor.y,
-      z: v.anchor.z,
-    }));
-    const bounds = computeSlidingOccupancyBounds({
-      cameraTarget: camCell,
-      viewerCells,
-      faceCoords: snapshot.faces.map((f) => ({
-        x: f.position.x,
-        y: f.position.y,
-        z: f.position.z,
-      })),
-      defaultFloor: snapshot.options3d.defaultFloor,
-    });
+    const bounds =
+      precomputedBounds ??
+      computeSlidingOccupancyBounds({
+        cameraTarget: camCell,
+        viewerCells: snapshot.viewers.map((v) => ({
+          x: v.anchor.x,
+          y: v.anchor.y,
+          z: v.anchor.z,
+        })),
+        faceCoords: snapshot.faces.map((f) => ({
+          x: f.position.x,
+          y: f.position.y,
+          z: f.position.z,
+        })),
+        defaultFloor: snapshot.options3d.defaultFloor,
+      });
     this._occupancyBounds = bounds;
 
     const occPlacements = buildOccupancyFacePlacements(snapshot.faces, bounds);

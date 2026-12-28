@@ -6,6 +6,7 @@ import {
   buildVisibleFacePlacements,
   computeDefaultFloorWindow,
   computeSlidingOccupancyBounds,
+  shouldExpandOccupancyY,
   shouldRecenterWindow,
   shouldRecenterWindowXZ,
   type WindowBounds3D,
@@ -254,5 +255,32 @@ describe('slidingWindow3d', () => {
       { coord: { x: 0, y: 0, z: 0 }, channel: 'floor', occupancy: 0, colourIndex: 0 },
       { coord: { x: 1, y: 0, z: 0 }, channel: 'f0', occupancy: 1, colourIndex: 2 },
     ]);
+  });
+
+  test('shouldExpandOccupancyY returns true only when desired extends below min.y or above max.y', () => {
+    const initial: WindowBounds3D = {
+      min: { x: -64, y: 0, z: -64 },
+      max: { x: 64, y: 0, z: 64 },
+    };
+    const expandedUp = computeSlidingOccupancyBounds({
+      cameraTarget: { x: 0, y: 0, z: 0 },
+      viewerCells: [],
+      faceCoords: [
+        { x: 2, y: 1, z: 0 },
+        { x: -1, y: 1, z: 0 },
+      ],
+      defaultFloor: true,
+    });
+    const expandedDown = computeSlidingOccupancyBounds({
+      cameraTarget: { x: 0, y: 0, z: 0 },
+      viewerCells: [],
+      faceCoords: [{ x: 0, y: -2, z: 0 }],
+      defaultFloor: true,
+    });
+
+    expect(shouldExpandOccupancyY(initial, initial)).toBe(false);
+    expect(shouldExpandOccupancyY(initial, expandedUp)).toBe(true);
+    expect(shouldExpandOccupancyY(initial, expandedDown)).toBe(true);
+    expect(shouldExpandOccupancyY(expandedUp, initial)).toBe(false);
   });
 });

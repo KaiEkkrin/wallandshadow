@@ -176,6 +176,19 @@ export function shouldRecenterWindow(
 }
 
 /**
+ * Returns true when `desired` extends vertically beyond `current` (`min.y` lower
+ * or `max.y` higher). Triggers occupancy expansion when multi-level faces or viewers
+ * arrive after an empty `Y=0` snapshot or via incremental painting, without shrinking
+ * thrash or rebuild loops when distant outliers are clamped by `maxSpanY`.
+ */
+export function shouldExpandOccupancyY(
+  current: WindowBounds3D,
+  desired: WindowBounds3D
+): boolean {
+  return desired.min.y < current.min.y || desired.max.y > current.max.y;
+}
+
+/**
  * Returns all explicit face entries within `windowBounds` mapped to
  * `OccupancyGrid3D` placements (`'solid'` -> `1`, `'absent'` -> `0`).
  * Preserves explicit `Y = 0` `'absent'` holes so `OccupancyGrid3D` carves them
