@@ -1343,4 +1343,72 @@ describe('Map3DUi — 2D-matched mouse & keyboard bindings', () => {
     sm.dispose();
     fake.dispose();
   });
+
+  it('cancelDrag() clears isDraggingView, dragInProgress, and drag previews mid-pan and mid-tokenMove without clearing selection', () => {
+    const fake = createFakeDrawing();
+    const sm = new Map3DStateMachine({
+      map: makeMap({ enableGroupVision: true }),
+      uid: 'player-1',
+      sendChanges: vi.fn().mockResolvedValue(undefined),
+      drawing: fake.drawing,
+    });
+    let uiState!: Map3DUiState;
+    const ui = new Map3DUi({
+      stateMachine: sm,
+      setState: (s) => {
+        uiState = s;
+      },
+      onError: vi.fn(),
+    });
+    uiState = ui.getState();
+
+    // Mid-pan cancel stops dragging and prevents subsequent mouseMove from panning
+    ui.mouseDown({ clientX: 400, clientY: 300, button: 0, shiftKey: false, ctrlKey: false });
+    expect(uiState.isDraggingView).toBe(true);
+    ui.cancelDrag();
+    expect(uiState.isDraggingView).toBe(false);
+    const targetAfterCancel = fake.cameraController.target.clone();
+    ui.mouseMove({ clientX: 520, clientY: 380, button: 0, shiftKey: false, ctrlKey: false });
+    expect(fake.cameraController.target.distanceTo(targetAfterCancel)).toBeCloseTo(0, 6);
+
+    // Mid-tokenMove cancel clears dragInProgress and dragPreview while preserving selection & editMode
+    const hero = makeToken('hero', { kind: 'cell', x: 0, y: 0, z: 0 }, { players: ['player-1'], colour: 0 });
+    const ally = makeToken('ally', { kind: 'cell', x: 5, y: 0, z: 0 }, { players: ['player-2'], colour: 0 });
+    const wallFaces = [-6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6].flatMap((z) => [
+      createFace3DAdd({ position: { x: 2, y: 0, z, face: 'f0' }, colour: 1, kind: 'solid' }),
+      createFace3DAdd({ position: { x: 2, y: 1, z, face: 'f0' }, colour: 1, kind: 'solid' }),
+    ]);
+    sm.applyIncomingChanges(
+      makeBaseChanges([...wallFaces, createToken3DAdd(hero), createToken3DAdd(ally)])
+    );
+    fake.cameraController.setTarget(2.5, 0.5, 0.5);
+    const rect = fake.drawing.getViewportRect()!;
+    fake.emitOverlays([
+      projectTokenToOverlay(fake.cameraController.activeCamera, rect, 'square3d', hero, true, false),
+    ]);
+    sm.selectTokens(['hero']);
+    const startClient = projectWorldToClient(fake.cameraController.activeCamera, rect, { x: 0.5, y: 0.5, z: 0.5 });
+    const destClient = projectWorldToClient(fake.cameraController.activeCamera, rect, { x: 4.5, y: 0.04, z: 0.5 });
+    ui.mouseDown({ clientX: startClient.clientX, clientY: startClient.clientY, button: 0, shiftKey: false, ctrlKey: false });
+    ui.mouseMove({ clientX: destClient.clientX, clientY: destClient.clientY, button: 0, shiftKey: false, ctrlKey: false });
+    expect(fake.lastSnapshot?.dragPreview?.tokens?.length).toBe(1);
+    expect(fake.lastSnapshot?.viewers.length).toBe(2);
+
+    ui.cancelDrag();
+    expect(uiState.isDraggingView).toBe(false);
+    expect(uiState.editMode).toBe('select');
+    expect(sm.selectedTokenIds).toEqual(['hero']);
+    expect(fake.lastSnapshot?.dragPreview).toBeNull();
+    expect(fake.lastSnapshot?.viewers.length).toBe(1);
+
+    // targetCell() updates activeY, moves target, and emits state
+    sm.targetCell({ x: 3, y: 2, z: -1 });
+    expect(sm.activeY).toBe(2);
+    expect(fake.cameraController.target.x).toBeCloseTo(3.5, 5);
+    expect(fake.cameraController.target.y).toBeCloseTo(2.5, 5);
+    expect(fake.cameraController.target.z).toBeCloseTo(-0.5, 5);
+
+    sm.dispose();
+    fake.dispose();
+  });
 });

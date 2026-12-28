@@ -63,7 +63,6 @@ import {
   type ProjectedNote3D,
   type ProjectedTokenOverlay3D,
 } from './models/three3d/drawing3d';
-import { cellCenterToWorld } from './models/three3d/grid3d';
 import {
   Map3DStateMachine,
   type Map3DStateSnapshot,
@@ -531,10 +530,12 @@ function Map3D({ map }: IMap3DProps) {
     }
   }, [uiState]);
 
-  // Notify player when they have no visible LoS source on this map.
+  const canDoAnything = mapState?.seeEverything ?? (isOwner || map.record.ffa === true);
+
+  // Notify player (never owners/FFA previewing group vision) when they have no visible LoS source.
   const hasAnyVisibleSource = mapState?.hasAnyVisibleSource ?? true;
   useEffect(() => {
-    if (!hasLoadedBase || hasAnyVisibleSource || unsupported !== null) {
+    if (!hasLoadedBase || canDoAnything || hasAnyVisibleSource || unsupported !== null) {
       return undefined;
     }
     const removeToast = addToast(statusContext, {
@@ -546,9 +547,7 @@ function Map3D({ map }: IMap3DProps) {
       removeToast();
       smRef.current?.resetView();
     };
-  }, [hasLoadedBase, hasAnyVisibleSource, unsupported, statusContext]);
-
-  const canDoAnything = mapState?.seeEverything ?? (isOwner || map.record.ffa === true);
+  }, [hasLoadedBase, canDoAnything, hasAnyVisibleSource, unsupported, statusContext]);
 
   const toggleGroupVisionColour = useCallback((value: number) => {
     setGroupVisionColours(prev => {
@@ -670,14 +669,14 @@ function Map3D({ map }: IMap3DProps) {
   }, [api, imageToDelete, statusContext]);
 
   const handleTargetHere = useCallback(() => {
-    const drawing = drawingRef.current;
     const cell = uiState.contextMenuCell;
-    if (drawing && cell) {
-      drawing.resetView(cellCenterToWorld(gridType, cell));
+    if (cell) {
+      uiRef.current?.setActiveY(cell.y);
+      smRef.current?.targetCell(cell);
       return;
     }
     smRef.current?.resetView(uiState.contextMenuTokens[0]?.id);
-  }, [gridType, uiState.contextMenuCell, uiState.contextMenuTokens]);
+  }, [uiState.contextMenuCell, uiState.contextMenuTokens]);
 
   const handleCanvasMouseDown = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
     // Prevent Chromium middle-click autoscroll from hijacking camera rotate.
@@ -745,6 +744,7 @@ function Map3D({ map }: IMap3DProps) {
       pointerActiveRef.current = false;
       marqueeOriginRef.current = null;
       setMarqueeRect(null);
+      uiRef.current?.cancelDrag();
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {

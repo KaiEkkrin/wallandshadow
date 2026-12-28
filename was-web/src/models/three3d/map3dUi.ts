@@ -732,6 +732,13 @@ export class Map3DUi {
     this._changeState({ ...this._state, showContextMenu: false });
   }
 
+  cancelDrag(): void {
+    this._cancelActiveDrag();
+    if (this._state.isDraggingView) {
+      this._changeState({ ...this._state, isDraggingView: false });
+    }
+  }
+
   openSettingsModal(): void {
     this._changeState({ ...this._state, showSettingsModal: true, showContextMenu: false });
   }

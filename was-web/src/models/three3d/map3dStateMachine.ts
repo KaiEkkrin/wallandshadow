@@ -683,6 +683,22 @@ export class Map3DStateMachine {
     this._emitState();
   }
 
+  targetCell(cell: GridCoord3D): void {
+    const nextY = normalizeZero(Math.trunc(cell.y));
+    if (nextY !== this._activeY) {
+      this._activeY = nextY;
+      this._drawing?.setActiveY(nextY);
+    }
+    const target = cellCenterToWorld(this._gridType, {
+      x: normalizeZero(Math.trunc(cell.x)),
+      y: nextY,
+      z: normalizeZero(Math.trunc(cell.z)),
+    });
+    this._drawing?.resetView(target);
+    this._syncViewersIfChanged();
+    this._emitState();
+  }
+
   selectTokens(ids: readonly string[]): void {
     const selectable = this._getSelectableTokenIds();
     const next: string[] = [];
