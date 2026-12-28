@@ -1,4 +1,4 @@
-import { MapType } from '@wallandshadow/shared';
+import { is3DMapType, isValidMapType, normalizeMapOptions3D } from '@wallandshadow/shared';
 import type {
   IAdventure,
   IAdventureSummary,
@@ -7,6 +7,7 @@ import type {
   IMapSummary,
   IPlayer,
   ISpritesheet,
+  MapType,
 } from '@wallandshadow/shared';
 import type {
   AdventureDetailRow,
@@ -21,7 +22,7 @@ import type {
 // the MapType enum at the conversion boundary so a bad/unknown value surfaces
 // as a caught error here rather than a downstream rendering fault.
 function toMapType(ty: string): MapType {
-  if (ty === MapType.Hex || ty === MapType.Square) {
+  if (isValidMapType(ty)) {
     return ty;
   }
   throw new Error(`Unrecognised map type from server: ${JSON.stringify(ty)}`);
@@ -65,15 +66,17 @@ export function adventureRowToSummary(row: AdventureRow): IAdventureSummary {
 }
 
 export function mapRowToIMap(row: MapRow, adventureName: string, owner: string): IMap {
+  const ty = toMapType(row.ty);
   return {
     adventureName,
     name: row.name,
     description: row.description,
     owner,
-    ty: toMapType(row.ty),
+    ty,
     ffa: row.ffa,
     enableGroupVision: row.enableGroupVision,
     imagePath: row.imagePath,
+    ...(is3DMapType(ty) ? { options3d: normalizeMapOptions3D(row.options3d) } : {}),
   };
 }
 

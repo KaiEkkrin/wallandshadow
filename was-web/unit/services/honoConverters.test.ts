@@ -150,6 +150,24 @@ describe('mapRowToIMap', () => {
     expect(() => mapRowToIMap({ ...mapRow, ty: 'hexx' }, 'Adventure One', 'user-1'))
       .toThrow(/Unrecognised map type/);
   });
+
+  test('converts 3D map types and normalises options3d', () => {
+    const sq3d = mapRowToIMap(
+      { ...mapRow, ty: 'square3d', options3d: { defaultFloor: false } },
+      'Adventure One',
+      'user-1',
+    );
+    expect(sq3d.ty).toBe(MapType.Square3D);
+    expect(sq3d.options3d).toEqual({ defaultFloor: false });
+
+    const hex3dDefault = mapRowToIMap(
+      { ...mapRow, ty: 'hex3d' },
+      'Adventure One',
+      'user-1',
+    );
+    expect(hex3dDefault.ty).toBe(MapType.Hex3D);
+    expect(hex3dDefault.options3d).toEqual({ defaultFloor: true });
+  });
 });
 
 describe('playerRowToIPlayer', () => {

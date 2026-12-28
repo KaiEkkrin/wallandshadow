@@ -13,6 +13,7 @@ import {
   check,
 } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
+import type { IMapOptions3D } from '@wallandshadow/shared';
 
 // Shorthand: timestamp with time zone
 const tstz = (name: string) => timestamp(name, { withTimezone: true, mode: 'date' });
@@ -73,6 +74,7 @@ export const maps = pgTable('maps', {
   ffa: boolean('ffa').notNull().default(false),
   enableGroupVision: boolean('enable_group_vision').notNull().default(false),
   imagePath: text('image_path').notNull().default(''),
+  options3d: jsonb('options_3d').$type<IMapOptions3D | null>(),
   deletedAt: tstz('deleted_at'),                            // Soft-delete marker (e.g. owner banned) — NULL for live rows
   createdAt: tstz('created_at').notNull().defaultNow(),
 }, (t) => [

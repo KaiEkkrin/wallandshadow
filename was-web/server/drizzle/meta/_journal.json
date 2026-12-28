@@ -85,6 +85,13 @@
       "when": 1779619445878,
       "tag": "0011_watery_dracula",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1798317600737,
+      "tag": "0012_magenta_beast",
+      "breakpoints": true
     }
   ]
 }

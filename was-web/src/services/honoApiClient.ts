@@ -1,5 +1,5 @@
 import type {
-  IAdminUserDetail, IAdminUserSummary, ICharacter, IInviteExpiryPolicy, IMe, MapType,
+  IAdminUserDetail, IAdminUserSummary, ICharacter, IInviteExpiryPolicy, IMapOptions3D, IMe, MapType,
   UserLevel,
 } from '@wallandshadow/shared';
 
@@ -41,6 +41,7 @@ export interface MapSummaryRow {
 export interface MapRow extends MapSummaryRow {
   ffa: boolean;
   enableGroupVision: boolean;
+  options3d?: IMapOptions3D | null;
 }
 
 export interface PlayerRow {
@@ -240,11 +241,14 @@ export class HonoApiClient {
 
   createMap(
     adventureId: string, name: string, description: string, ty: MapType,
-    ffa: boolean, enableGroupVision: boolean,
+    ffa: boolean, enableGroupVision: boolean, options3d?: Partial<IMapOptions3D>,
   ): Promise<{ id: string }> {
     return this.request(
       'POST', `/api/adventures/${adventureId}/maps`,
-      { name, description, ty, ffa, enableGroupVision },
+      {
+        name, description, ty, ffa, enableGroupVision,
+        ...(options3d !== undefined ? { options3d } : {}),
+      },
     );
   }
 
@@ -252,7 +256,7 @@ export class HonoApiClient {
     adventureId: string, mapId: string,
     fields: {
       name?: string; description?: string; imagePath?: string;
-      ffa?: boolean; enableGroupVision?: boolean;
+      ffa?: boolean; enableGroupVision?: boolean; options3d?: Partial<IMapOptions3D>;
     },
   ): Promise<void> {
     return this.request('PATCH', `/api/adventures/${adventureId}/maps/${mapId}`, fields);

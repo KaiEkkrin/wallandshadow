@@ -3,8 +3,16 @@ import {
   ChangeCategory,
   ChangeType,
   Changes,
+  Change3D,
+  Changes3D,
+  CHANGES_3D_VERSION,
+  MAX_CHANGES_3D_BATCH,
   SimpleChangeTracker,
+  SimpleChangeTracker3D,
   trackChanges,
+  trackChanges3D,
+  validateChanges3D,
+  validateChanges3DArray,
   GridCoord,
   GridEdge,
   coordString,
@@ -17,7 +25,15 @@ import {
   IMapImage,
   IAnnotation,
   IMap,
+  IMapOptions3D,
   MapType,
+  MapType3D,
+  defaultMapOptions3D,
+  is3DMapType,
+  isValidMapType,
+  normalizeMapOptions3D,
+  validateMapOptions3D,
+  validateMapOptions3DPatch,
   getUserPolicy,
   IInviteExpiryPolicy,
   defaultInviteExpiryPolicy,
@@ -27,6 +43,8 @@ import {
   createChangesConverter,
   createTokenAdd,
   createTokenRemove,
+  createToken3DAdd,
+  createToken3DRemove,
   IUserPolicy,
   UserLevel,
   ICharacter,
@@ -35,6 +53,7 @@ import {
   getSpritePathFromId,
 } from '@wallandshadow/shared';
 import { throwApiError } from '../errors.js';
+import { logger as serverLogger } from './logger.js';
 import { Db, DbTransaction } from '../db/connection.js';
 import {
   notifyMapChange,
@@ -59,6 +78,10 @@ import {
 import { eq, and, count, sql, inArray, gt, or, isNull } from 'drizzle-orm';
 import { v7 as uuidv7 } from 'uuid';
 import dayjs from 'dayjs';
+
+// Matches a canonical UUID (any version) so malformed keys fail with 400
+// instead of raising a Postgres 22P02 syntax error (500).
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // ─── Shared query helpers ────────────────────────────────────────────────────
 
@@ -92,6 +115,26 @@ async function reconcileTokenSprites(
   );
   return consolidated.map(ch => {
     if (ch.cat !== ChangeCategory.Token || ch.ty !== ChangeType.Add) return ch;
+    const filteredSprites = ch.feature.sprites.filter(s => validSpritePaths.has(s.source));
+    if (filteredSprites.length === ch.feature.sprites.length) return ch;
+    return { ...ch, feature: { ...ch.feature, sprites: filteredSprites } };
+  });
+}
+
+async function reconcileTokenSprites3D(
+  tx: Pick<Db, 'select'>,
+  mapId: string,
+  consolidated: Change3D[],
+): Promise<Change3D[]> {
+  const sheetRows = await tx.select({ sprites: spritesheets.sprites })
+    .from(spritesheets)
+    .innerJoin(maps, eq(maps.adventureId, spritesheets.adventureId))
+    .where(and(eq(maps.id, mapId), isNull(spritesheets.supersededBy)));
+  const validSpritePaths = new Set(
+    sheetRows.flatMap(r => (r.sprites as string[]).filter(p => p !== '')),
+  );
+  return consolidated.map(ch => {
+    if (ch.kind !== 'tokenAdd') return ch;
     const filteredSprites = ch.feature.sprites.filter(s => validSpritePaths.has(s.source));
     if (filteredSprites.length === ch.feature.sprites.length) return ch;
     return { ...ch, feature: { ...ch.feature, sprites: filteredSprites } };
@@ -517,7 +560,27 @@ export async function createMap(
   ty: MapType,
   ffa: boolean,
   enableGroupVision: boolean,
+  options3d?: unknown,
 ): Promise<string> {
+  if (!isValidMapType(ty)) {
+    throwApiError('invalid-argument', 'Invalid map type');
+  }
+
+  let validatedOptions3d: IMapOptions3D | null = null;
+  if (is3DMapType(ty)) {
+    if (options3d === undefined || options3d === null) {
+      validatedOptions3d = { ...defaultMapOptions3D };
+    } else {
+      const parsed = validateMapOptions3D(options3d);
+      if (parsed === null) {
+        throwApiError('invalid-argument', 'Invalid options3d');
+      }
+      validatedOptions3d = parsed;
+    }
+  } else if (options3d !== undefined && options3d !== null) {
+    throwApiError('invalid-argument', 'options3d is only valid for 3D maps');
+  }
+
   const id = uuidv7();
 
   await db.transaction(async (tx) => {
@@ -548,7 +611,17 @@ export async function createMap(
       throwApiError('permission-denied', 'You already have the maximum number of maps in this adventure.');
     }
 
-    await tx.insert(maps).values({ id, adventureId, name, description, ty, ffa, enableGroupVision, imagePath: '' });
+    await tx.insert(maps).values({
+      id,
+      adventureId,
+      name,
+      description,
+      ty,
+      ffa,
+      enableGroupVision,
+      imagePath: '',
+      options3d: validatedOptions3d,
+    });
   });
 
   await notifySafe(notifyAdventureDetail(adventureId));
@@ -592,6 +665,11 @@ export async function cloneMap(
     throwApiError('not-found', 'Adventure not found');
   }
 
+  const is3D = is3DMapType(existingMap.ty);
+  const clonedOptions3d: IMapOptions3D | null = is3D
+    ? normalizeMapOptions3D(existingMap.options3d)
+    : null;
+
   const mapRecord: IMap = {
     adventureName: adventure.name,
     name: existingMap.name,
@@ -601,6 +679,7 @@ export async function cloneMap(
     enableGroupVision: existingMap.enableGroupVision,
     imagePath: existingMap.imagePath,
     owner: adventure.ownerId,
+    ...(clonedOptions3d ? { options3d: clonedOptions3d } : {}),
   };
 
   // Consolidate the source map to get a clean base state
@@ -638,6 +717,7 @@ export async function cloneMap(
       ffa: existingMap.ffa,
       enableGroupVision: existingMap.enableGroupVision,
       imagePath: existingMap.imagePath,
+      options3d: clonedOptions3d,
     });
 
     // Copy the consolidated base state to the new map
@@ -650,7 +730,9 @@ export async function cloneMap(
         resync: baseChange.resync ?? false,
         userId: uid,
       });
-      await syncMapImagesFromChanges(tx, id, baseChange.chs);
+      if (!is3D) {
+        await syncMapImagesFromChanges(tx, id, (baseChange as Changes).chs);
+      }
     }
   });
 
@@ -661,8 +743,146 @@ export async function cloneMap(
 // ─── Consolidation ───────────────────────────────────────────────────────────
 
 interface ConsolidateResult {
-  baseChange: Changes | undefined;
+  baseChange: Changes | Changes3D | undefined;
   isNew: boolean;
+}
+
+async function tryConsolidateMapChanges3D(
+  db: Db,
+  uid: string,
+  mapId: string,
+  m: IMap,
+  ty: MapType3D,
+  resync: boolean,
+): Promise<ConsolidateResult> {
+  const txResult = await db.transaction(async (tx): Promise<ConsolidateResult & { notifyInfo?: { id: string; seq: string } }> => {
+    const lockRows = await tx.execute(
+      sql`SELECT pg_try_advisory_xact_lock(hashtext(${mapId})) AS acquired`,
+    );
+    const acquired = (lockRows.rows[0] as { acquired: boolean }).acquired;
+    if (!acquired) return { baseChange: undefined, isNew: false };
+
+    // Read options3d inside the locked transaction so consolidation always uses
+    // the authoritative committed map options.
+    const [freshMapRow] = await tx.select({ options3d: maps.options3d })
+      .from(maps)
+      .where(eq(maps.id, mapId))
+      .limit(1);
+    const options3d = normalizeMapOptions3D(freshMapRow?.options3d ?? m.options3d);
+    const mapForReplay: IMap = { ...m, options3d };
+
+    const baseRows = await tx.select({ id: mapChanges.id, seq: mapChanges.seq, changes: mapChanges.changes })
+      .from(mapChanges)
+      .where(and(eq(mapChanges.mapId, mapId), eq(mapChanges.isBase, true)))
+      .limit(1);
+    const baseRow = baseRows[0];
+    let baseChange: Changes3D | undefined;
+    let isResync = resync;
+
+    if (baseRow) {
+      const parsedBase = validateChanges3D(ty, baseRow.changes);
+      if (!parsedBase.ok) {
+        serverLogger.logError(
+          `Aborting 3D consolidation for map ${mapId}: invalid persisted base row (${parsedBase.error})`,
+        );
+        throwApiError('internal', 'Corrupted or unsupported 3D map base state');
+      }
+      baseChange = parsedBase.value;
+    }
+
+    const incrementalRows = await tx.select({ id: mapChanges.id, changes: mapChanges.changes })
+      .from(mapChanges)
+      .where(and(eq(mapChanges.mapId, mapId), eq(mapChanges.isBase, false)))
+      .orderBy(mapChanges.seq)
+      .limit(499);
+
+    if (incrementalRows.length === 0) {
+      return { baseChange, isNew: false };
+    }
+
+    const [user] = await tx.select({ level: users.level })
+      .from(users).where(eq(users.id, m.owner)).limit(1);
+    const ownerPolicy = getUserPolicy((user?.level ?? 'basic') as UserLevel);
+
+    // Load the already-persisted base state BEFORE attaching ownerPolicy so a
+    // subsequent tier demotion never rolls back existing objects and wipes the map.
+    const tracker = new SimpleChangeTracker3D(ty, options3d, undefined);
+
+    if (baseChange !== undefined) {
+      const baseOk = trackChanges3D(mapForReplay, tracker, baseChange.chs, baseChange.user);
+      if (!baseOk) {
+        serverLogger.logError(
+          `Aborting 3D consolidation for map ${mapId}: failed to replay persisted base state`,
+        );
+        throwApiError('internal', 'Failed to replay 3D map base state');
+      }
+    }
+
+    tracker.setUserPolicy(ownerPolicy);
+
+    for (const row of incrementalRows) {
+      const parsed = validateChanges3D(ty, row.changes);
+      if (!parsed.ok) {
+        serverLogger.logWarning(
+          `Skipping invalid 3D incremental change row ${row.id} on map ${mapId}: ${parsed.error}`,
+        );
+        isResync = true;
+        continue;
+      }
+      const success = trackChanges3D(mapForReplay, tracker, parsed.value.chs, parsed.value.user);
+      if (success === false) {
+        isResync = true;
+      }
+    }
+
+    const consolidated: Change3D[] = tracker.getConsolidated();
+    const hasTokenSprites = consolidated.some(
+      ch => ch.kind === 'tokenAdd' && ch.feature.sprites.length > 0,
+    );
+    const reconciled: Change3D[] = hasTokenSprites
+      ? await reconcileTokenSprites3D(tx, mapId, consolidated)
+      : consolidated;
+
+    const newBaseChange: Changes3D = {
+      v: CHANGES_3D_VERSION,
+      chs: reconciled,
+      incremental: false,
+      user: m.owner,
+      resync: isResync,
+    };
+
+    let returning: { id: string; seq: bigint }[];
+    if (baseRow) {
+      returning = await tx.update(mapChanges)
+        .set({ changes: newBaseChange as unknown as object, resync: isResync, userId: uid })
+        .where(eq(mapChanges.id, baseRow.id))
+        .returning({ id: mapChanges.id, seq: mapChanges.seq });
+    } else {
+      returning = await tx.insert(mapChanges).values({
+        id: uuidv7(),
+        mapId,
+        changes: newBaseChange as unknown as object,
+        isBase: true,
+        resync: isResync,
+        userId: uid,
+      }).returning({ id: mapChanges.id, seq: mapChanges.seq });
+    }
+
+    const returnedRow = returning[0];
+    if (!returnedRow) throwApiError('internal', 'Failed to write consolidated base change');
+
+    const ids = incrementalRows.map(r => r.id);
+    await tx.delete(mapChanges).where(inArray(mapChanges.id, ids));
+
+    return { baseChange: newBaseChange, isNew: true, notifyInfo: { id: returnedRow.id, seq: returnedRow.seq.toString() } };
+  });
+
+  const { notifyInfo, baseChange, isNew } = txResult;
+  if (notifyInfo) {
+    await notifySafe(notifyMapChange(mapId, notifyInfo.id, notifyInfo.seq));
+  }
+
+  return { baseChange, isNew };
 }
 
 async function tryConsolidateMapChanges(
@@ -673,6 +893,9 @@ async function tryConsolidateMapChanges(
   resync: boolean,
   syncChanges?: (tokenDict: ITokenDictionary) => void,
 ): Promise<ConsolidateResult> {
+  if (is3DMapType(m.ty)) {
+    return tryConsolidateMapChanges3D(db, uid, mapId, m, m.ty, resync);
+  }
   const converter = createChangesConverter();
 
   // All reads and writes happen inside a single transaction. The exclusive
@@ -800,7 +1023,7 @@ export async function consolidateMapChanges(
   m: IMap,
   resync: boolean,
   syncChanges?: (tokenDict: ITokenDictionary) => void,
-): Promise<Changes | undefined> {
+): Promise<Changes | Changes3D | undefined> {
   const maxIterations = 20;
   for (let i = 0; i < maxIterations; ++i) {
     const result = await tryConsolidateMapChanges(db, uid, mapId, m, resync, syncChanges);
@@ -924,22 +1147,69 @@ export async function updateMap(
   uid: string,
   adventureId: string,
   mapId: string,
-  fields: { name?: string; description?: string; imagePath?: string; ffa?: boolean; enableGroupVision?: boolean },
+  fields: {
+    name?: string;
+    description?: string;
+    imagePath?: string;
+    ffa?: boolean;
+    enableGroupVision?: boolean;
+    options3d?: unknown;
+  },
 ): Promise<void> {
   await assertAdventureOwner(db, uid, adventureId);
   // A soft-deleted map within a live adventure is gone for every purpose
   // except admin views — refuse the mutation explicitly so the caller doesn't
   // get a silent 204 + spurious NOTIFY.
-  const [mapRow] = await db.select({ id: maps.id })
+  const [mapRow] = await db.select({
+    id: maps.id,
+    ty: maps.ty,
+    options3d: maps.options3d,
+  })
     .from(maps)
     .where(and(eq(maps.id, mapId), eq(maps.adventureId, adventureId), isNull(maps.deletedAt)))
     .limit(1);
   if (!mapRow) {
     throwApiError('not-found', 'Map not found');
   }
-  if (Object.keys(fields).length === 0) return;
+
+  const updateValues: {
+    name?: string;
+    description?: string;
+    imagePath?: string;
+    ffa?: boolean;
+    enableGroupVision?: boolean;
+    options3d?: IMapOptions3D;
+  } = {};
+  if (fields.name !== undefined) updateValues.name = fields.name;
+  if (fields.description !== undefined) updateValues.description = fields.description;
+  if (fields.imagePath !== undefined) updateValues.imagePath = fields.imagePath;
+  if (fields.ffa !== undefined) updateValues.ffa = fields.ffa;
+  if (fields.enableGroupVision !== undefined) updateValues.enableGroupVision = fields.enableGroupVision;
+
+  if (fields.options3d !== undefined) {
+    if (!is3DMapType(mapRow.ty)) {
+      throwApiError('invalid-argument', 'options3d is only valid for 3D maps');
+    }
+    const patch = validateMapOptions3DPatch(fields.options3d);
+    if (patch === null) {
+      throwApiError('invalid-argument', 'Invalid options3d');
+    }
+    const current = normalizeMapOptions3D(mapRow.options3d);
+    // `defaultFloor` defines whether Y=0 faces exist implicitly and whether
+    // `absent` hole overrides are valid; flipping it post-creation would
+    // invalidate persisted holes or straddling tall tokens.
+    if (patch.defaultFloor !== undefined && patch.defaultFloor !== current.defaultFloor) {
+      throwApiError('invalid-argument', 'defaultFloor cannot be changed after map creation');
+    }
+    const nextOptions: IMapOptions3D = { ...current, ...patch };
+    if (Object.keys(patch).length > 0 && nextOptions.defaultFloor !== current.defaultFloor) {
+      updateValues.options3d = nextOptions;
+    }
+  }
+
+  if (Object.keys(updateValues).length === 0) return;
   await db.update(maps)
-    .set(fields)
+    .set(updateValues)
     .where(and(eq(maps.id, mapId), eq(maps.adventureId, adventureId), isNull(maps.deletedAt)));
 
   await notifySafe(notifyAdventureDetail(adventureId));
@@ -1156,17 +1426,67 @@ export async function insertMapChangesInTx(
   return { id: row.id, seq: row.seq.toString() };
 }
 
+export async function insertMapChanges3DInTx(
+  tx: MapChangesTx,
+  uid: string,
+  mapId: string,
+  chs: Change3D[],
+  idempotencyKey?: string,
+): Promise<{ id: string; seq: string }> {
+  await tx.execute(sql`SELECT pg_advisory_xact_lock_shared(hashtext(${mapId}))`);
+
+  const changesDoc: Changes3D = {
+    v: CHANGES_3D_VERSION,
+    chs,
+    incremental: true,
+    user: uid,
+    resync: false,
+  };
+
+  const id = uuidv7();
+  const values = {
+    id,
+    mapId,
+    changes: changesDoc as unknown as object,
+    isBase: false as const,
+    resync: false as const,
+    userId: uid,
+    ...(idempotencyKey ? { idempotencyKey } : {}),
+  };
+
+  let returning: { id: string; seq: bigint }[] = await tx.insert(mapChanges)
+    .values(values)
+    .onConflictDoNothing()
+    .returning({ id: mapChanges.id, seq: mapChanges.seq });
+
+  if (returning.length === 0 && idempotencyKey) {
+    returning = await tx.select({ id: mapChanges.id, seq: mapChanges.seq })
+      .from(mapChanges)
+      .where(eq(mapChanges.idempotencyKey, idempotencyKey))
+      .limit(1);
+  }
+
+  const row = returning[0];
+  if (!row) throwApiError('internal', 'Failed to insert map change');
+
+  return { id: row.id, seq: row.seq.toString() };
+}
+
 export async function addMapChanges(
   db: Db,
   uid: string,
   adventureId: string,
   mapId: string,
-  chs: Change[],
+  chs: unknown[],
   idempotencyKey?: string,
 ): Promise<{ id: string; seq: string }> {
+  if (idempotencyKey !== undefined && (typeof idempotencyKey !== 'string' || !UUID_RE.test(idempotencyKey))) {
+    throwApiError('invalid-argument', 'Invalid idempotencyKey');
+  }
+
   await assertAdventureMember(db, uid, adventureId);
 
-  const [mapRow] = await db.select({ id: maps.id })
+  const [mapRow] = await db.select({ id: maps.id, ty: maps.ty })
     .from(maps)
     .where(and(eq(maps.id, mapId), eq(maps.adventureId, adventureId), isNull(maps.deletedAt)))
     .limit(1);
@@ -1174,8 +1494,20 @@ export async function addMapChanges(
     throwApiError('not-found', 'Map not found');
   }
 
+  if (is3DMapType(mapRow.ty)) {
+    const validated = validateChanges3DArray(mapRow.ty, chs, MAX_CHANGES_3D_BATCH);
+    if (!validated.ok) {
+      throwApiError('invalid-argument', validated.error);
+    }
+    const result = await db.transaction(async (tx) =>
+      insertMapChanges3DInTx(tx, uid, mapId, validated.value, idempotencyKey),
+    );
+    await notifySafe(notifyMapChange(mapId, result.id, result.seq));
+    return result;
+  }
+
   const result = await db.transaction(async (tx) =>
-    insertMapChangesInTx(tx, uid, mapId, chs, idempotencyKey),
+    insertMapChangesInTx(tx, uid, mapId, chs as Change[], idempotencyKey),
   );
 
   await notifySafe(notifyMapChange(mapId, result.id, result.seq));
@@ -1202,6 +1534,7 @@ export async function scrubMapSpriteReferences(
     ffa: maps.ffa,
     enableGroupVision: maps.enableGroupVision,
     imagePath: maps.imagePath,
+    options3d: maps.options3d,
     adventureName: adventures.name,
     ownerId: adventures.ownerId,
   })
@@ -1211,6 +1544,7 @@ export async function scrubMapSpriteReferences(
     .limit(1);
   if (!row) return undefined;
 
+  const is3D = is3DMapType(row.ty);
   const m: IMap = {
     adventureName: row.adventureName,
     name: row.name,
@@ -1220,6 +1554,7 @@ export async function scrubMapSpriteReferences(
     ffa: row.ffa,
     enableGroupVision: row.enableGroupVision,
     imagePath: row.imagePath,
+    ...(is3D ? { options3d: normalizeMapOptions3D(row.options3d) } : {}),
   };
 
   const [baseRow] = await tx.select({ changes: mapChanges.changes })
@@ -1230,6 +1565,50 @@ export async function scrubMapSpriteReferences(
     .from(mapChanges)
     .where(and(eq(mapChanges.mapId, mapId), eq(mapChanges.isBase, false)))
     .orderBy(mapChanges.seq);
+
+  if (is3DMapType(row.ty)) {
+    const tracker = new SimpleChangeTracker3D(row.ty, normalizeMapOptions3D(row.options3d), undefined);
+    if (baseRow) {
+      const parsedBase = validateChanges3D(row.ty, baseRow.changes);
+      if (!parsedBase.ok) {
+        serverLogger.logError(
+          `Skipping 3D sprite scrub for map ${mapId}: invalid persisted base row (${parsedBase.error})`,
+        );
+        return undefined;
+      }
+      if (!trackChanges3D(m, tracker, parsedBase.value.chs, parsedBase.value.user)) {
+        serverLogger.logError(
+          `Skipping 3D sprite scrub for map ${mapId}: failed to replay persisted base state`,
+        );
+        return undefined;
+      }
+    }
+    for (const r of incRows) {
+      const parsed = validateChanges3D(row.ty, r.changes);
+      if (!parsed.ok) {
+        serverLogger.logWarning(
+          `Skipping invalid 3D incremental row during sprite scrub for map ${mapId}: ${parsed.error}`,
+        );
+        continue;
+      }
+      trackChanges3D(m, tracker, parsed.value.chs, parsed.value.user);
+    }
+
+    const cleanupChs: Change3D[] = [];
+    for (const ch of tracker.getConsolidated()) {
+      if (ch.kind !== 'tokenAdd') continue;
+      const token = ch.feature;
+      if (!token.sprites.some(s => s.source === spritePath)) continue;
+      cleanupChs.push(createToken3DRemove(token.anchor, token.id));
+      cleanupChs.push(createToken3DAdd({
+        ...token,
+        sprites: token.sprites.filter(s => s.source !== spritePath),
+      }));
+    }
+
+    if (cleanupChs.length === 0) return undefined;
+    return insertMapChanges3DInTx(tx, row.ownerId, mapId, cleanupChs);
+  }
 
   const { tracker } = buildMapChangeTracker(m, undefined);
   const converter = createChangesConverter();
