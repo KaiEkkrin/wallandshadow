@@ -843,9 +843,15 @@ export class Drawing3D {
       this._diffUpdateOccupancyFaces(snapshot);
     }
 
-    if (snapshot.options3d.defaultFloor && (needsFloorWindowRecenter || needsOccRebuild)) {
-      this._defaultFloorWindow = computeDefaultFloorWindow(camCell, DEFAULT_FLOOR_HALF_SPAN_XZ);
+    if (snapshot.options3d.defaultFloor) {
+      if (needsFloorWindowRecenter || needsOccRebuild) {
+        this._defaultFloorWindow = computeDefaultFloorWindow(camCell, DEFAULT_FLOOR_HALF_SPAN_XZ);
+        this._lastDefaultFloorSignature = '';
+      }
+    } else {
+      this._defaultFloorWindow = null;
       this._lastDefaultFloorSignature = '';
+      this._disposeDefaultFloorMesh();
     }
 
     this._syncExplicitY0Keys(snapshot.faces);
@@ -978,7 +984,7 @@ export class Drawing3D {
     const materials = this._materials;
     const occBounds = this._occupancyBounds;
     const floorBounds = this._defaultFloorWindow;
-    if (!group || !materials || !occBounds || !floorBounds) return;
+    if (!group || !materials || !occBounds) return;
 
     const solidPlacements: FacePlacement3D[] = [];
     const sigParts: string[] = [];
@@ -995,7 +1001,12 @@ export class Drawing3D {
       const { x, y, z, face: channel } = face.position;
       const coord: GridCoord3D = { x, y, z };
       const inOcc = isCoordInBounds(coord, occBounds);
-      const inFloor = channel === 'floor' && y === 0 && isCoordInBounds(coord, floorBounds);
+      const inFloor =
+        snapshot.options3d.defaultFloor &&
+        floorBounds !== null &&
+        channel === 'floor' &&
+        y === 0 &&
+        isCoordInBounds(coord, floorBounds);
       if (!inOcc && !inFloor) continue;
 
       solidPlacements.push({
@@ -1147,15 +1158,15 @@ export class Drawing3D {
   ): void {
     const scene = this._scene;
     const materials = this._materials;
-    const floorWin = this._defaultFloorWindow;
-    if (!scene || !materials || !floorWin) return;
+    if (!scene || !materials) return;
 
     if (!snapshot.options3d.defaultFloor) {
-      if (this._defaultFloorMesh) {
-        this._defaultFloorMesh.visible = false;
-      }
+      this._disposeDefaultFloorMesh();
       return;
     }
+
+    const floorWin = this._defaultFloorWindow;
+    if (!floorWin) return;
 
     const sig = `${snapshot.gridType}:${floorWin.min.x},${floorWin.min.z}..${floorWin.max.x},${floorWin.max.z}:${this._lastExplicitY0Signature}`;
     if (!forceRebuild && sig === this._lastDefaultFloorSignature) {
@@ -1622,7 +1633,7 @@ export class Drawing3D {
 
   private _maybeRecenterWindows(): void {
     const snapshot = this._snapshot;
-    if (!snapshot || !this._occupancyBounds || !this._defaultFloorWindow) return;
+    if (!snapshot || !this._occupancyBounds) return;
 
     const camCell = this._getCameraCellCoord(snapshot.gridType);
     if (shouldRecenterWindow(this._occupancyBounds, camCell, DEFAULT_OCCUPANCY_RECENTER_MARGIN_XZ)) {
@@ -1631,11 +1642,12 @@ export class Drawing3D {
     }
     if (
       snapshot.options3d.defaultFloor &&
-      shouldRecenterWindowXZ(
-        this._defaultFloorWindow,
-        camCell,
-        DEFAULT_FLOOR_RECENTER_MARGIN_XZ
-      )
+      (this._defaultFloorWindow === null ||
+        shouldRecenterWindowXZ(
+          this._defaultFloorWindow,
+          camCell,
+          DEFAULT_FLOOR_RECENTER_MARGIN_XZ
+        ))
     ) {
       this._defaultFloorWindow = computeDefaultFloorWindow(camCell, DEFAULT_FLOOR_HALF_SPAN_XZ);
       this._rebuildDefaultFloorMeshIfNeeded(snapshot, true);
@@ -1940,6 +1952,8 @@ export class Drawing3D {
       this._occupancyGrid = null;
     }
     this._occupancyBounds = null;
+    this._defaultFloorWindow = null;
+    this._lastDefaultFloorSignature = '';
     this._lastOccupancyMap.clear();
     this._uniforms = null;
   }
