@@ -436,8 +436,9 @@ export function enumerateFloorRectCells(
 
 /**
  * Raycast priority for direct click-to-move floor picking:
- * 1. In strict LoS mode with zero viewers (`viewerEyes !== null && viewerEyes.length === 0`),
- *    no floor is visible (matches GPU dark-screen parity) -> return `null`.
+ * 1. In strict LoS mode with zero viewers or missing occupancy grid
+ *    (`viewerEyes !== null && (viewerEyes.length === 0 || occupancy === null)`),
+ *    fail closed and return `null` (matches GPU dark-screen parity).
  * 2. Intersect only distinct horizontal floor `Y` planes present in `options.defaultFloor`
  *    (`Y = 0`) and explicit solid floor entries in `faces`, sorted front-to-back by ray `t`.
  * 3. First plane hit whose cell floor is solid, not stippled out, and visible in LoS (when
@@ -461,7 +462,7 @@ export function pickDirectFloorDestination(params: PickDirectFloorParams): Token
     corridorWidth,
   } = params;
 
-  if (viewerEyes !== null && viewerEyes.length === 0) {
+  if (viewerEyes !== null && (viewerEyes.length === 0 || occupancy === null)) {
     return null;
   }
 
@@ -577,7 +578,15 @@ export function pickTokenAtScreenPoint(
       y: base.y + FLOOR_TOP_Y_OFFSET + token.size * 0.5,
       z: base.z,
     };
-    if (isPointStippledOut(center, cameraPos, targetPos, stippleMode, corridorWidth, false)) {
+    const stipplePoint: WorldPoint3D =
+      stippleMode === 'y-slice'
+        ? {
+            x: base.x,
+            y: base.y + FLOOR_TOP_Y_OFFSET + Math.min(token.size * 0.5, 0.5),
+            z: base.z,
+          }
+        : center;
+    if (isPointStippledOut(stipplePoint, cameraPos, targetPos, stippleMode, corridorWidth, false)) {
       continue;
     }
 

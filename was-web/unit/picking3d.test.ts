@@ -487,6 +487,32 @@ describe('picking3d', () => {
       }
     });
 
+    it('returns null when viewerEyes is non-null and occupancy is null (fail-closed LoS guard)', () => {
+      const cameraPos = { x: 0, y: 10, z: 10 };
+      const ray = makeRayThrough(
+        new THREE.Vector3(cameraPos.x, cameraPos.y, cameraPos.z),
+        new THREE.Vector3(0.5, 0.04, 0.5)
+      );
+      const viewerEye = getToken3DEyeWorldPosition('square3d', { kind: 'cell', x: 0, y: 0, z: 0 }, 1);
+
+      expect(
+        pickDirectFloorDestination({
+          ray,
+          cameraPos,
+          targetPos: { x: 0, y: 0.5, z: 0 },
+          activeY: 0,
+          gridType: 'square3d',
+          size: 1,
+          faces: createFaceDict(),
+          options: { defaultFloor: true },
+          occupancy: null,
+          viewerEyes: [viewerEye],
+          stippleMode: 'off',
+          corridorWidth: 1.0,
+        })
+      ).toBeNull();
+    });
+
     it('falls back cleanly to activeY plane when clicking open void on a defaultFloor: false map', () => {
       const cameraPos = { x: 0, y: 10, z: 10 };
       const ray = makeRayThrough(
@@ -603,6 +629,52 @@ describe('picking3d', () => {
       expect(Math.hypot(frontBase.x - cameraPos.x, frontBase.y - cameraPos.y, frontBase.z - cameraPos.z)).toBeLessThan(
         Math.hypot(targetBase.x - cameraPos.x, targetBase.y - cameraPos.y, targetBase.z - cameraPos.z)
       );
+    });
+
+    it('keeps tall tokens standing on activeY selectable in y-slice mode while skipping tokens on upper layers', () => {
+      const cameraPos = { x: 0, y: 10, z: 10 };
+      const targetPos = { x: 0, y: 0.5, z: 0 };
+      const ray = makeRayThrough(
+        new THREE.Vector3(cameraPos.x, cameraPos.y, cameraPos.z),
+        new THREE.Vector3(0.5, 0.5, 0.5)
+      );
+
+      const tallActive = makeToken('tall', { kind: 'cell', x: 0, y: 0, z: 0 }, 3);
+      const upperTok = makeToken('upper', { kind: 'cell', x: 1, y: 1, z: 0 }, 1);
+      const overlays = [
+        makeOverlay('tall', 100, 100, { radiusPx: 24 }),
+        makeOverlay('upper', 200, 100, { radiusPx: 24 }),
+      ];
+
+      expect(
+        pickTokenAtScreenPoint({
+          ray,
+          screenX: 100,
+          screenY: 100,
+          cameraPos,
+          targetPos,
+          stippleMode: 'y-slice',
+          corridorWidth: 1.0,
+          tokens: [tallActive, upperTok],
+          gridType: 'square3d',
+          overlays,
+        })?.id
+      ).toBe('tall');
+
+      expect(
+        pickTokenAtScreenPoint({
+          ray,
+          screenX: 200,
+          screenY: 100,
+          cameraPos,
+          targetPos,
+          stippleMode: 'y-slice',
+          corridorWidth: 1.0,
+          tokens: [tallActive, upperTok],
+          gridType: 'square3d',
+          overlays,
+        })
+      ).toBeUndefined();
     });
 
     it('pickTokensInScreenRect handles normalized and reversed drag rects and filters visibility/selectability', () => {
