@@ -3,7 +3,7 @@ import '../App.css';
 
 import ExpansionToggle from './ExpansionToggle';
 import { UserContext } from './UserContext';
-import { IMapSummary, IAdventureSummary } from '@wallandshadow/shared';
+import { IMapSummary, IAdventureSummary, MapType } from '@wallandshadow/shared';
 
 import Accordion from 'react-bootstrap/Accordion';
 import Button from 'react-bootstrap/Button';
@@ -18,6 +18,23 @@ import { Link } from 'react-router';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import { faCopy, faImage, faTimes } from '@fortawesome/free-solid-svg-icons';
 import ImageCardContent from './ImageCardContent';
+
+function formatMapType(ty: MapType): string {
+  switch (ty) {
+    case MapType.Hex:
+      return 'Hex';
+    case MapType.Square:
+      return 'Square';
+    case MapType.Hex3D:
+      return '3D Hex';
+    case MapType.Square3D:
+      return '3D Square';
+    default: {
+      const _exhaustive: never = ty;
+      return String(_exhaustive);
+    }
+  }
+}
 
 interface INewMapCardProps {
   collapsing: boolean;
@@ -113,7 +130,7 @@ function MapCard({ collapsing, adventures, map, cloneMap, deleteMap, pickImage }
   const content = useMemo(
     () => (
       <Fragment>
-        <Card.Subtitle className="text-muted">{map.ty} map</Card.Subtitle>
+        <Card.Subtitle className="text-muted">{formatMapType(map.ty)} map</Card.Subtitle>
         <Card.Text>{map.description}</Card.Text>
         <div className="card-row-spaced">
           <Card.Link as={Link} to={"/adventure/" + map.adventureId + "/map/" + map.id}>Open map</Card.Link>

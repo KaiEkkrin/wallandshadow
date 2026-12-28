@@ -81,6 +81,7 @@ function MapCollection({ adventures, maps, showNewMap, deleteMap, pickImage }: I
         ty: map.ty,
         ffa: map.ffa,
         enableGroupVision: map.enableGroupVision,
+        options3d: map.options3d,
       });
       navigate('/adventure/' + adventureId + '/map/' + id, { replace: true });
     } catch (e: unknown) {

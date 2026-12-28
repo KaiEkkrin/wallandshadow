@@ -4,7 +4,7 @@ import * as React from 'react';
 import BusyElement from './BusyElement';
 import { UserContext } from './UserContext';
 
-import { IAdventureIdentified, IMap, MapType, IAdventureSummary } from '@wallandshadow/shared';
+import { IAdventureIdentified, IMap, is3DMapType, isValidMapType, MapType, IAdventureSummary } from '@wallandshadow/shared';
 
 import Button from 'react-bootstrap/Button';
 import Form from 'react-bootstrap/Form';
@@ -34,6 +34,7 @@ function MapEditorModal({ show, adventures, map, handleClose, handleSave }: IMap
   const [adventureId, setAdventureId] = useState<string | undefined>(undefined);
   const [description, setDescription] = useState("");
   const [ty, setTy] = useState(MapType.Square);
+  const [defaultFloor, setDefaultFloor] = useState(true);
   const [ffa, setFfa] = useState(false);
   const [enableGroupVision, setEnableGroupVision] = useState(false);
 
@@ -53,6 +54,7 @@ function MapEditorModal({ show, adventures, map, handleClose, handleSave }: IMap
     setAdventureId(map?.adventureId ?? firstAdventure?.id);
     setDescription(map?.record.description ?? "");
     setTy(map?.record.ty ?? MapType.Square);
+    setDefaultFloor(map?.record.options3d?.defaultFloor ?? true);
     setFfa(map?.record.ffa ?? false);
     setEnableGroupVision(map?.record.enableGroupVision ?? false);
     setIsSaving(false);
@@ -103,10 +105,11 @@ function MapEditorModal({ show, adventures, map, handleClose, handleSave }: IMap
       ty: ty,
       ffa: ffa,
       enableGroupVision: enableGroupVision,
-      imagePath: ""
+      imagePath: "",
+      ...(is3DMapType(ty) ? { options3d: { defaultFloor } } : {})
     }).then(() => console.debug("created new map"))
       .catch(_e => setIsSaving(false));
-  }, [adventures, map, handleSave, adventureId, description, ffa, enableGroupVision, name, setIsSaving, ty, user]);
+  }, [adventures, map, handleSave, adventureId, defaultFloor, description, ffa, enableGroupVision, name, setIsSaving, ty, user]);
 
   return (
     <Modal show={show} onHide={handleClose}>
@@ -139,11 +142,29 @@ function MapEditorModal({ show, adventures, map, handleClose, handleSave }: IMap
             <Form.Label htmlFor="mapType">Map type</Form.Label>
             <Form.Control id="mapType" as="select" value={ty}
               disabled={newMapControlsDisabled}
-              onChange={e => setTy(e.target.value as MapType)}>
-              <option>{MapType.Hex}</option>
-              <option>{MapType.Square}</option>
+              onChange={e => {
+                if (isValidMapType(e.target.value)) {
+                  setTy(e.target.value);
+                }
+              }}>
+              <option value={MapType.Hex}>Hex</option>
+              <option value={MapType.Square}>Square</option>
+              <option value={MapType.Hex3D}>3D Hex</option>
+              <option value={MapType.Square3D}>3D Square</option>
             </Form.Control>
           </Form.Group>
+          {is3DMapType(ty) && (
+            <Form.Group>
+              <Form.Check type="checkbox" id="mapDefaultFloor" label="Default floor at Y=0"
+                checked={defaultFloor} disabled={newMapControlsDisabled}
+                onChange={e => setDefaultFloor(e.currentTarget.checked)} />
+              {newMapControlsDisabled && (
+                <Form.Text muted>
+                  Default floor can only be set when the map is created.
+                </Form.Text>
+              )}
+            </Form.Group>
+          )}
           <Form.Group>
             <Form.Check type="checkbox" id="mapFfa" label="Free-for-all mode" checked={ffa}
               onChange={handleFfaChange} />
