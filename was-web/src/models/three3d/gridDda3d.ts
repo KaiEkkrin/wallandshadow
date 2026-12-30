@@ -3,12 +3,14 @@ import {
   GridCoord3D,
 } from './types';
 import {
+  FLOOR_THICKNESS,
   HALF_SQRT3,
   HEX_APOTHEM,
   WorldPoint3D,
   cellCenterToWorld,
   worldToCellCoord,
 } from './grid3d';
+import { OCT_MAX_DIST } from './octahedral3d';
 import { OccupancyGrid3D } from './occupancyGrid3d';
 
 export interface DdaRayResult {
@@ -16,6 +18,24 @@ export interface DdaRayResult {
   readonly steps: number;
   readonly blockedAt?: { readonly coord: GridCoord3D; readonly channel: CanonicalFaceChannel };
 }
+
+/**
+ * Upper-ledge floor visibility toggle (Option A vs Option B for A/B playtesting).
+ * - `true` (Option A, default): upward-facing floor surfaces (`normalWorld.y > 0.5`)
+ *   viewed from below (`eye.y < pos.y`) evaluate LoS at the open cell center directly
+ *   above the floor without back-face early-out, so open visible balconies light up while
+ *   sealed / walled-off upper rooms remain pitch black.
+ * - `false` (Option B): flip to `false` to switch both CPU (`isFloorSurfaceVisibleToAnyViewer`)
+ *   and GPU (`materials3d.ts`) to strict geometric face visibility, hiding upper floor top
+ *   surfaces from viewers strictly below them.
+ */
+export const ENABLE_UPPER_LEDGE_FLOOR_VISIBILITY = true;
+
+/** Maximum semantic Line-of-Sight ray distance in world units (matches GPU `OCT_MAX_DIST`). */
+export const MAX_LOS_SIGHT_DIST = OCT_MAX_DIST;
+
+/** Maximum Grid-DDA cell-stepping iterations (matches GPU `Loop(MAX_DDA_STEPS)`). */
+export const MAX_DDA_STEPS = 72;
 
 const EPS = 1e-6;
 const LARGE_T = 1e9;
@@ -75,7 +95,7 @@ export function traceRayDda3D(
   grid: OccupancyGrid3D,
   origin: WorldPoint3D,
   target: WorldPoint3D,
-  maxSteps = 96
+  maxSteps = MAX_DDA_STEPS
 ): DdaRayResult {
   const ox = origin.x + DDA_ORIGIN_BIAS_X;
   const oy = origin.y + DDA_ORIGIN_BIAS_Y;
@@ -88,6 +108,9 @@ export function traceRayDda3D(
   const dist = Math.hypot(dx, dy, dz);
   if (dist < 1e-4) {
     return { visible: true, steps: 0 };
+  }
+  if (dist >= MAX_LOS_SIGHT_DIST) {
+    return { visible: false, steps: 0 };
   }
 
   const dirX = dx / dist;
@@ -169,7 +192,7 @@ function traceSquareDda(
     }
   }
 
-  return { visible: true, steps: maxSteps };
+  return { visible: false, steps: maxSteps };
 }
 
 function traceHexPrismDda(
@@ -287,7 +310,7 @@ function traceHexPrismDda(
     }
   }
 
-  return { visible: true, steps: maxSteps };
+  return { visible: false, steps: maxSteps };
 }
 
 /**
@@ -353,4 +376,49 @@ export function isCellVisibleToAnyViewer(
 ): boolean {
   const center = cellCenterToWorld(grid.gridType, cell);
   return isPointVisibleToAnyViewer(grid, viewerEyes, center, sampleCount);
+}
+
+/**
+ * Semantic visibility check for an upward-facing floor surface at `cell` (`Y = cell.y`).
+ * Mirrors `ENABLE_UPPER_LEDGE_FLOOR_VISIBILITY` in `materials3d.ts`:
+ * - When a viewer is strictly below the floor top surface (`eye.y < floorSurfaceY`):
+ *   - If `allowUpperLedge` is `true` (Option A), tests LoS to the open cell center directly
+ *     above the floor (`floor(floorSurfaceY + 0.1) + 0.5`) without back-face early-out.
+ *   - If `allowUpperLedge` is `false` (Option B), skips the viewer (back-facing surface).
+ * - Otherwise, tests LoS to the point just above the floor slab (`floorSurfaceY + 0.03`).
+ */
+export function isFloorSurfaceVisibleToAnyViewer(
+  grid: OccupancyGrid3D,
+  viewers: readonly WorldPoint3D[],
+  cell: GridCoord3D,
+  allowUpperLedge: boolean = ENABLE_UPPER_LEDGE_FLOOR_VISIBILITY
+): boolean {
+  if (viewers.length === 0) return true;
+  const center = cellCenterToWorld(grid.gridType, cell);
+  const floorSurfaceY = cell.y + FLOOR_THICKNESS / 2;
+  for (const eye of viewers) {
+    if (eye.y < floorSurfaceY) {
+      if (!allowUpperLedge) {
+        continue;
+      }
+      const aboveTarget: WorldPoint3D = {
+        x: center.x,
+        y: Math.floor(floorSurfaceY + 0.1) + 0.5,
+        z: center.z,
+      };
+      if (traceRayDda3D(grid, eye, aboveTarget).visible) {
+        return true;
+      }
+    } else {
+      const surfaceTarget: WorldPoint3D = {
+        x: center.x,
+        y: floorSurfaceY + 0.03,
+        z: center.z,
+      };
+      if (traceRayDda3D(grid, eye, surfaceTarget).visible) {
+        return true;
+      }
+    }
+  }
+  return false;
 }

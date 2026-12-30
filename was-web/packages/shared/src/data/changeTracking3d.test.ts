@@ -29,6 +29,7 @@ import {
   netObjectCount3D,
   trackChanges3D,
 } from './changeTracking3d';
+import { getTokenBaseFloorFaces3D } from './tokenGeometry3d';
 
 function makeMap(
   ty: MapType3D,
@@ -214,15 +215,17 @@ describe('SimpleChangeTracker3D', () => {
     expect(trackChanges3D(map, tracker, [createToken3DAdd(tallToken)], map.owner)).toBe(false);
     expect(tracker.objectCount).toBe(0);
 
-    // Punch explicit 'absent' holes in the 4 Y=0 floor cells covering the 2x2 footprint
+    // Punch explicit 'absent' holes in the 4 Y=0 floor cells covering the 2x2 footprint,
+    // plus an explicit floor at y=-1 so the tall token has floor support.
     const holes: Change3D[] = [
       createFace3DAdd({ position: { x: -1, y: 0, z: -1, face: 'floor' }, colour: 0, kind: 'absent' }),
       createFace3DAdd({ position: { x: 0, y: 0, z: -1, face: 'floor' }, colour: 0, kind: 'absent' }),
       createFace3DAdd({ position: { x: -1, y: 0, z: 0, face: 'floor' }, colour: 0, kind: 'absent' }),
       createFace3DAdd({ position: { x: 0, y: 0, z: 0, face: 'floor' }, colour: 0, kind: 'absent' }),
     ];
-    expect(trackChanges3D(map, tracker, [...holes, createToken3DAdd(tallToken)], map.owner)).toBe(true);
-    expect(tracker.objectCount).toBe(5);
+    const pitFloor = createFace3DAdd({ position: { x: 0, y: -1, z: 0, face: 'floor' }, colour: 1, kind: 'solid' });
+    expect(trackChanges3D(map, tracker, [...holes, pitFloor, createToken3DAdd(tallToken)], map.owner)).toBe(true);
+    expect(tracker.objectCount).toBe(6);
     expect(tracker.isFaceSolid({ x: 0, y: 0, z: 0, face: 'floor' })).toBe(false);
 
     // Refilling one of those Y=0 holes while the tall token stands through it must be REJECTED
@@ -231,11 +234,11 @@ describe('SimpleChangeTracker3D', () => {
     ], map.owner)).toBe(false);
     expect(tracker.isFaceSolid({ x: 0, y: 0, z: 0, face: 'floor' })).toBe(false);
 
-    // Consolidation emits faces (including holes) BEFORE tokens so replaying into a fresh tracker succeeds
+    // Consolidation emits faces (including holes and pit floor) BEFORE tokens so replaying into a fresh tracker succeeds
     const consolidated = tracker.getConsolidated();
     const fresh = new SimpleChangeTracker3D(MapType.Square3D, map.options3d, basicUser);
     expect(trackChanges3D(map, fresh, consolidated, map.owner)).toBe(true);
-    expect(fresh.objectCount).toBe(5);
+    expect(fresh.objectCount).toBe(6);
     expect(fresh.tokens.ofId('tall')).toEqual(tallToken);
     expect(fresh.isFaceSolid({ x: 0, y: 0, z: 0, face: 'floor' })).toBe(false);
 
@@ -245,7 +248,7 @@ describe('SimpleChangeTracker3D', () => {
       createFace3DRemove({ x: 0, y: 0, z: 0, face: 'floor' }),
     ], map.owner)).toBe(true);
     expect(tracker.isFaceSolid({ x: 0, y: 0, z: 0, face: 'floor' })).toBe(true);
-    expect(tracker.objectCount).toBe(3);
+    expect(tracker.objectCount).toBe(4);
   });
 
   test('defaultFloor=false rejects absent hole overrides and leaves Y=0 open', () => {
@@ -257,9 +260,13 @@ describe('SimpleChangeTracker3D', () => {
       createFace3DAdd({ position: { x: 0, y: 0, z: 0, face: 'floor' }, colour: 0, kind: 'absent' }),
     ], map.owner)).toBe(false);
 
-    // A tall token at y=-1 fits freely when there is no Y=0 default floor
+    // A tall token at y=-1 needs floor support at y=-1, then fits freely through open y=0
     const tallHex = makeToken('hex-tall', 2, { kind: 'vertex', x: 0, y: -1, z: 0, v: 1 });
-    expect(trackChanges3D(map, tracker, [createToken3DAdd(tallHex)], map.owner)).toBe(true);
+    expect(trackChanges3D(map, tracker, [createToken3DAdd(tallHex)], map.owner)).toBe(false);
+    expect(trackChanges3D(map, tracker, [
+      createFace3DAdd({ position: { x: 0, y: -1, z: 0, face: 'floor' }, colour: 1, kind: 'solid' }),
+      createToken3DAdd(tallHex),
+    ], map.owner)).toBe(true);
 
     // Placing an explicit solid floor at y=0 through that token is rejected
     expect(trackChanges3D(map, tracker, [
@@ -396,8 +403,9 @@ describe('SimpleChangeTracker3D', () => {
       createFace3DAdd({ position: { x: 0, y: 0, z: 0, face: 'floor' }, colour: 0, kind: 'absent' }),
     ];
 
-    // Order-independent add: tokenAdd listed BEFORE absent holes still succeeds
-    expect(trackChanges3D(map, tracker, [createToken3DAdd(tallToken), ...holes], map.owner)).toBe(true);
+    // Order-independent add: place pit floor first (solid), and list tokenAdd BEFORE absent holes
+    const pitFloor = createFace3DAdd({ position: { x: 0, y: -1, z: 0, face: 'floor' }, colour: 1, kind: 'solid' });
+    expect(trackChanges3D(map, tracker, [pitFloor, createToken3DAdd(tallToken), ...holes], map.owner)).toBe(true);
     expect(tracker.tokens.ofId('tall')).toEqual(tallToken);
 
     // Failed move out of pit + hole refill rolls back BOTH hole refill and token lift cleanly
@@ -445,5 +453,139 @@ describe('SimpleChangeTracker3D', () => {
       createFace3DRemove({ x: 1, y: 0, z: 0, face: 'f0' }),
     ], map.owner)).toBe(true);
     expect(tracker.objectCount).toBe(1);
+  });
+
+  test('enforces any-cell floor support for size-1 tokens across y=0, y=1, and absent holes', () => {
+    const mapDefault = makeMap(MapType.Square3D, { options3d: { defaultFloor: true } });
+    const trackerDefault = new SimpleChangeTracker3D(MapType.Square3D, mapDefault.options3d, basicUser);
+
+    // Size 1 at y=0 succeeds when defaultFloor=true
+    const t0 = makeToken('t0', 1, { kind: 'cell', x: 1, y: 0, z: 1 });
+    expect(trackChanges3D(mapDefault, trackerDefault, [createToken3DAdd(t0)], mapDefault.owner)).toBe(true);
+
+    // Size 1 at y=0 fails when an 'absent' hole sits at (x, 0, z)
+    expect(trackChanges3D(mapDefault, trackerDefault, [
+      createFace3DAdd({ position: { x: 2, y: 0, z: 2, face: 'floor' }, colour: 0, kind: 'absent' }),
+      createToken3DAdd(makeToken('t-hole', 1, { kind: 'cell', x: 2, y: 0, z: 2 })),
+    ], mapDefault.owner)).toBe(false);
+
+    // Size 1 at y=1 fails without a floor, succeeds after placing solid floor at y=1
+    const t1 = makeToken('t1', 1, { kind: 'cell', x: 3, y: 1, z: 3 });
+    expect(trackChanges3D(mapDefault, trackerDefault, [createToken3DAdd(t1)], mapDefault.owner)).toBe(false);
+    expect(trackChanges3D(mapDefault, trackerDefault, [
+      createFace3DAdd({ position: { x: 3, y: 1, z: 3, face: 'floor' }, colour: 2, kind: 'solid' }),
+    ], mapDefault.owner)).toBe(true);
+    expect(trackChanges3D(mapDefault, trackerDefault, [createToken3DAdd(t1)], mapDefault.owner)).toBe(true);
+
+    // defaultFloor=false rejects size 1 at y=0 without explicit floor
+    const mapOpen = makeMap(MapType.Square3D, { options3d: { defaultFloor: false } });
+    const trackerOpen = new SimpleChangeTracker3D(MapType.Square3D, mapOpen.options3d, basicUser);
+    expect(trackChanges3D(mapOpen, trackerOpen, [createToken3DAdd(t0)], mapOpen.owner)).toBe(false);
+    expect(trackChanges3D(mapOpen, trackerOpen, [
+      createFace3DAdd({ position: { x: 1, y: 0, z: 1, face: 'floor' }, colour: 1, kind: 'solid' }),
+      createToken3DAdd(t0),
+    ], mapOpen.owner)).toBe(true);
+  });
+
+  test.each<{ ty: MapType3D; size: TokenSize3D; anchor: TokenAnchor3D }>([
+    { ty: MapType.Square3D, size: 2, anchor: { kind: 'vertex', x: 0, y: 1, z: 0, v: 0 } },
+    { ty: MapType.Square3D, size: 3, anchor: { kind: 'cell', x: 0, y: 1, z: 0 } },
+    { ty: MapType.Square3D, size: 4, anchor: { kind: 'vertex', x: 0, y: 1, z: 0, v: 0 } },
+    { ty: MapType.Hex3D, size: 2, anchor: { kind: 'vertex', x: 0, y: 1, z: 0, v: 0 } },
+    { ty: MapType.Hex3D, size: 3, anchor: { kind: 'cell', x: 0, y: 1, z: 0 } },
+    { ty: MapType.Hex3D, size: 4, anchor: { kind: 'vertex', x: 0, y: 1, z: 0, v: 1 } },
+  ])('enforces any-cell floor support for $ty size $size (both owner and non-owner)', ({ ty, size, anchor }) => {
+    const ffaMap = makeMap(ty, { ffa: true, owner: 'gm', options3d: { defaultFloor: false } });
+    const tracker = new SimpleChangeTracker3D(ty, ffaMap.options3d, basicUser);
+    const token = makeToken(`tok-${size}`, size, anchor);
+    const baseFaces = getTokenBaseFloorFaces3D(ty, anchor, size);
+
+    // Zero base cells supported -> rejected for BOTH owner and non-owner
+    expect(tracker.hasTokenFloorSupport(anchor, size)).toBe(false);
+    expect(trackChanges3D(ffaMap, tracker, [createToken3DAdd(token)], 'gm')).toBe(false);
+    expect(trackChanges3D(ffaMap, tracker, [createToken3DAdd(token)], 'player-1')).toBe(false);
+
+    // Add a single solid floor under the last footprint cell -> allowed for owner
+    const singleFloor = baseFaces[baseFaces.length - 1];
+    expect(trackChanges3D(ffaMap, tracker, [
+      createFace3DAdd({ position: singleFloor, colour: 1, kind: 'solid' }),
+    ], 'gm')).toBe(true);
+    expect(tracker.hasTokenFloorSupport(anchor, size)).toBe(true);
+    expect(trackChanges3D(ffaMap, tracker, [createToken3DAdd(token)], 'gm')).toBe(true);
+
+    // Non-owner also blocked when placing/moving onto zero supported cells
+    const emptyAnchor: TokenAnchor3D = anchor.kind === 'cell'
+      ? { kind: 'cell', x: 20, y: 1, z: 20 }
+      : { kind: 'vertex', x: 20, y: 1, z: 20, v: anchor.v };
+    expect(trackChanges3D(ffaMap, tracker, [
+      createToken3DMove(anchor, emptyAnchor, token.id),
+    ], 'player-1')).toBe(false);
+    // Token stayed at its original anchor after failed move
+    expect(tracker.tokens.ofId(token.id)?.anchor).toEqual(anchor);
+
+    const nonOwnerToken = makeToken(`tok-p-${size}`, size, emptyAnchor);
+    expect(trackChanges3D(ffaMap, tracker, [createToken3DAdd(nonOwnerToken)], 'player-1')).toBe(false);
+  });
+
+  test('rejects floor removal or absent hole overrides that would strand a standing token', () => {
+    const map = makeMap(MapType.Square3D, { options3d: { defaultFloor: true } });
+    const tracker = new SimpleChangeTracker3D(MapType.Square3D, map.options3d, basicUser);
+
+    // Size-1 token on explicit y=1 floor cannot have its floor removed
+    const f1: GridFace3D = { x: 5, y: 1, z: 5, face: 'floor' };
+    const t1 = makeToken('stand-1', 1, { kind: 'cell', x: 5, y: 1, z: 5 });
+    expect(trackChanges3D(map, tracker, [
+      createFace3DAdd({ position: f1, colour: 1, kind: 'solid' }),
+      createToken3DAdd(t1),
+    ], map.owner)).toBe(true);
+    expect(trackChanges3D(map, tracker, [createFace3DRemove(f1)], map.owner)).toBe(false);
+    expect(tracker.isFaceSolid(f1)).toBe(true);
+
+    // Size-2 token on two explicit y=1 floors allows removing one, rejects removing the last
+    const anchor2: TokenAnchor3D = { kind: 'vertex', x: 0, y: 1, z: 0, v: 0 };
+    const t2 = makeToken('stand-2', 2, anchor2);
+    const fA: GridFace3D = { x: -1, y: 1, z: -1, face: 'floor' };
+    const fB: GridFace3D = { x: 0, y: 1, z: 0, face: 'floor' };
+    expect(trackChanges3D(map, tracker, [
+      createFace3DAdd({ position: fA, colour: 1, kind: 'solid' }),
+      createFace3DAdd({ position: fB, colour: 1, kind: 'solid' }),
+      createToken3DAdd(t2),
+    ], map.owner)).toBe(true);
+    expect(trackChanges3D(map, tracker, [createFace3DRemove(fA)], map.owner)).toBe(true);
+    expect(tracker.isFaceSolid(fA)).toBe(false);
+    expect(trackChanges3D(map, tracker, [createFace3DRemove(fB)], map.owner)).toBe(false);
+    expect(tracker.isFaceSolid(fB)).toBe(true);
+
+    // Size-1 token on y=0 with defaultFloor=true blocks punching an 'absent' hole beneath it
+    const y0Cell: GridFace3D = { x: 10, y: 0, z: 10, face: 'floor' };
+    const t0 = makeToken('stand-y0', 1, { kind: 'cell', x: 10, y: 0, z: 10 });
+    expect(trackChanges3D(map, tracker, [
+      createFace3DAdd({ position: y0Cell, colour: 2, kind: 'solid' }),
+      createToken3DAdd(t0),
+    ], map.owner)).toBe(true);
+    // Removing an explicit solid override at y=0 IS allowed because defaultFloor=true keeps y=0 solid
+    expect(trackChanges3D(map, tracker, [createFace3DRemove(y0Cell)], map.owner)).toBe(true);
+    expect(tracker.isFaceSolid(y0Cell)).toBe(true);
+    // Punching an 'absent' hole directly under stand-y0 is rejected
+    expect(trackChanges3D(map, tracker, [
+      createFace3DAdd({ position: y0Cell, colour: 0, kind: 'absent' }),
+    ], map.owner)).toBe(false);
+    expect(tracker.isFaceSolid(y0Cell)).toBe(true);
+
+    // Size-2 token on y=0 with defaultFloor=true allows punching holes under 3 of 4 base cells,
+    // then rejects punching the 4th (last remaining supported) base cell
+    const anchorY0: TokenAnchor3D = { kind: 'vertex', x: 20, y: 0, z: 20, v: 0 };
+    const t2Y0 = makeToken('stand-2-y0', 2, anchorY0);
+    const y0Base = getTokenBaseFloorFaces3D(MapType.Square3D, anchorY0, 2);
+    expect(trackChanges3D(map, tracker, [createToken3DAdd(t2Y0)], map.owner)).toBe(true);
+    for (const f of y0Base.slice(0, -1)) {
+      expect(trackChanges3D(map, tracker, [
+        createFace3DAdd({ position: f, colour: 0, kind: 'absent' }),
+      ], map.owner)).toBe(true);
+    }
+    expect(trackChanges3D(map, tracker, [
+      createFace3DAdd({ position: y0Base[y0Base.length - 1], colour: 0, kind: 'absent' }),
+    ], map.owner)).toBe(false);
+    expect(tracker.isFaceSolid(y0Base[y0Base.length - 1])).toBe(true);
   });
 });

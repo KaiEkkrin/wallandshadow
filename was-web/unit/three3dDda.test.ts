@@ -1,10 +1,18 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  MapType,
+  getTokenFootprintCellsAtY3D,
+} from '@wallandshadow/shared';
+import {
+  INV_SQRT3,
   cellCenterToWorld,
   getSharedCanonicalFace,
+  getToken3DEyeWorldPosition,
   getTokenEyeWorldPosition,
   getTokenOccupiedCells3D,
+  tokenAnchor3DToWorldBase,
+  vertex3DToWorld,
   worldToCellCoord,
 } from '../src/models/three3d/grid3d';
 import {
@@ -13,10 +21,17 @@ import {
   encodeOccupancyByte,
 } from '../src/models/three3d/occupancyGrid3d';
 import {
+  DDA_ORIGIN_BIAS_X,
+  DDA_ORIGIN_BIAS_Y,
+  DDA_ORIGIN_BIAS_Z,
+  ENABLE_UPPER_LEDGE_FLOOR_VISIBILITY,
+  MAX_DDA_STEPS,
+  MAX_LOS_SIGHT_DIST,
   MAX_SOFT_SAMPLES,
   SOFT_LOS_OFFSETS,
   computeSoftVisibility3D,
   isCellVisibleToAnyViewer,
+  isFloorSurfaceVisibleToAnyViewer,
   isPointVisibleToAnyViewer,
   traceRayDda3D,
 } from '../src/models/three3d/gridDda3d';
@@ -115,6 +130,86 @@ describe('3D grid coordinates & token geometry', () => {
     openGrid.setFace({ x: 0, y: 1, z: 0 }, 'floor', 1);
     expect(openGrid.tokenFitsWithoutClipping({ x: 0, y: 0, z: 0 }, 2)).toBe(false);
     openGrid.dispose();
+  });
+
+  it('places hex3d v=0 and v=1 vertex anchors equidistant at R=1/sqrt(3) from their 3 shared hex centers', () => {
+    for (const anchorBase of [
+      { x: 0, y: 0, z: 0 },
+      { x: 2, y: 1, z: -1 },
+      { x: -3, y: -1, z: 2 },
+    ]) {
+      for (const v of [0, 1] as const) {
+        const anchor = { kind: 'vertex' as const, ...anchorBase, v };
+        const vw = vertex3DToWorld('hex3d', anchor.x, anchor.y, anchor.z, v);
+        const bw = tokenAnchor3DToWorldBase('hex3d', anchor, 2);
+        const bw4 = tokenAnchor3DToWorldBase('hex3d', anchor, 4);
+
+        expect(vw).toEqual(bw);
+        expect(bw4).toEqual(bw);
+        expect(bw.y).toBe(anchor.y);
+
+        // Exact 3 shared hex centers from HEX_SIZE_2_V0 / HEX_SIZE_2_V1 in @wallandshadow/shared
+        const sharedCells = getTokenFootprintCellsAtY3D(MapType.Hex3D, anchor, 2, anchor.y);
+        expect(sharedCells).toHaveLength(3);
+        for (const cell of sharedCells) {
+          const cc = cellCenterToWorld('hex3d', cell);
+          expect(Math.hypot(bw.x - cc.x, bw.z - cc.z)).toBeCloseTo(INV_SQRT3, 10);
+        }
+
+        // Verify canonical sublattice angle (v=0 at 30° from self center, v=1 at 90°)
+        const selfCenter = cellCenterToWorld('hex3d', anchorBase);
+        const angleDeg = (Math.atan2(vw.z - selfCenter.z, vw.x - selfCenter.x) * 180) / Math.PI;
+        expect(angleDeg).toBeCloseTo(v === 0 ? 30 : 90, 10);
+      }
+    }
+
+    // Square3D v=0 sits at exact integer corner (x, y, z)
+    expect(vertex3DToWorld('square3d', 3, 2, -4, 0)).toEqual({ x: 3, y: 2, z: -4 });
+    expect(
+      tokenAnchor3DToWorldBase('square3d', { kind: 'vertex', x: 3, y: 2, z: -4, v: 0 }, 2)
+    ).toEqual({ x: 3, y: 2, z: -4 });
+
+    // Cell-anchored sizes 1 & 3 map to cell center X/Z with base Y = anchor.y
+    const sqCell = cellCenterToWorld('square3d', { x: 1, y: 2, z: 3 });
+    expect(
+      tokenAnchor3DToWorldBase('square3d', { kind: 'cell', x: 1, y: 2, z: 3 }, 1)
+    ).toEqual({ x: sqCell.x, y: 2, z: sqCell.z });
+    const hexCell = cellCenterToWorld('hex3d', { x: -1, y: 1, z: 2 });
+    expect(
+      tokenAnchor3DToWorldBase('hex3d', { kind: 'cell', x: -1, y: 1, z: 2 }, 3)
+    ).toEqual({ x: hexCell.x, y: 1, z: hexCell.z });
+
+    // Reject invalid vertex indices and mismatched anchor kinds
+    expect(() => vertex3DToWorld('square3d', 0, 0, 0, 1)).toThrow();
+    expect(() => vertex3DToWorld('hex3d', 0, 0, 0, 2)).toThrow();
+    expect(() =>
+      tokenAnchor3DToWorldBase('square3d', { kind: 'vertex', x: 0, y: 0, z: 0, v: 0 }, 1)
+    ).toThrow();
+    expect(() =>
+      tokenAnchor3DToWorldBase('hex3d', { kind: 'cell', x: 0, y: 0, z: 0 }, 2)
+    ).toThrow();
+  });
+
+  it('computes getToken3DEyeWorldPosition heights for sizes 1..4', () => {
+    const cases: readonly { size: 1 | 2 | 3 | 4; expectedOffset: number }[] = [
+      { size: 1, expectedOffset: 0.65 },
+      { size: 2, expectedOffset: 1.65 },
+      { size: 3, expectedOffset: 2.65 },
+      { size: 4, expectedOffset: 3.65 },
+    ];
+    for (const gridType of ['square3d', 'hex3d'] as const) {
+      for (const { size, expectedOffset } of cases) {
+        const anchor =
+          size === 1 || size === 3
+            ? { kind: 'cell' as const, x: 2, y: 1, z: -1 }
+            : { kind: 'vertex' as const, x: 2, y: 1, z: -1, v: gridType === 'hex3d' ? 1 : 0 };
+        const base = tokenAnchor3DToWorldBase(gridType, anchor, size);
+        const eye = getToken3DEyeWorldPosition(gridType, anchor, size);
+        expect(eye.x).toBeCloseTo(base.x, 10);
+        expect(eye.z).toBeCloseTo(base.z, 10);
+        expect(eye.y).toBeCloseTo(anchor.y + expectedOffset, 10);
+      }
+    }
   });
 });
 
@@ -456,6 +551,151 @@ describe('Analytical 3D Grid-DDA — Hex3D 4-Slab Prism', () => {
     // Viewer 0 always sees its own cell; grazing stress-hex probe (0,0,7) is deterministic
     expect(isCellVisibleToAnyViewer(hexGrid, viewerEyes4, hexDef.tokens[0].anchor, 1)).toBe(true);
     expect(isCellVisibleToAnyViewer(hexGrid, viewerEyes4, { x: 0, y: 0, z: 7 }, 1)).toBe(true);
+    hexGrid.dispose();
+  });
+});
+
+describe('64-cell LoS range parity, step exhaustion & upper-ledge floor visibility', () => {
+  it('exports aligned MAX_LOS_SIGHT_DIST, MAX_DDA_STEPS, and ENABLE_UPPER_LEDGE_FLOOR_VISIBILITY', () => {
+    expect(MAX_LOS_SIGHT_DIST).toBe(64.0);
+    expect(MAX_DDA_STEPS).toBe(72);
+    expect(ENABLE_UPPER_LEDGE_FLOOR_VISIBILITY).toBe(true);
+  });
+
+  it('returns visible: false beyond MAX_LOS_SIGHT_DIST or when maxSteps (72) is exhausted', () => {
+    for (const gridType of ['square3d', 'hex3d'] as const) {
+      const openGrid = new OccupancyGrid3D(
+        gridType,
+        true,
+        { x: -2, y: 0, z: -2 },
+        { x: 2, y: 2, z: 2 },
+        []
+      );
+
+      // Distance 65.0 > MAX_LOS_SIGHT_DIST (64.0) must return dark without stepping
+      const overRange = traceRayDda3D(
+        openGrid,
+        { x: 0.5, y: 5.5, z: 0.5 },
+        { x: 65.5, y: 5.5, z: 0.5 }
+      );
+      expect(overRange).toEqual({ visible: false, steps: 0 });
+
+      // Exact boundary dist === MAX_LOS_SIGHT_DIST (64.0) must also return dark (matches GPU dist < OCT_MAX_DIST)
+      const exactBoundary = traceRayDda3D(
+        openGrid,
+        { x: 0.5 - DDA_ORIGIN_BIAS_X, y: 5.5 - DDA_ORIGIN_BIAS_Y, z: 0.5 - DDA_ORIGIN_BIAS_Z },
+        { x: 0.5 + MAX_LOS_SIGHT_DIST, y: 5.5, z: 0.5 },
+        160
+      );
+      expect(exactBoundary).toEqual({ visible: false, steps: 0 });
+
+      // Just inside boundary (dist = 63.999 < 64.0) stays reachable when maxSteps allows (hex3d takes >72 steps off-center)
+      const justInside = traceRayDda3D(
+        openGrid,
+        { x: 0.5 - DDA_ORIGIN_BIAS_X, y: 5.5 - DDA_ORIGIN_BIAS_Y, z: 0.5 - DDA_ORIGIN_BIAS_Z },
+        { x: 0.5 + MAX_LOS_SIGHT_DIST - 0.001, y: 5.5, z: 0.5 },
+        160
+      );
+      expect(justInside.visible).toBe(true);
+
+      // Explicit step exhaustion (must return false, never seeing through unreached walls)
+      const shortCap = traceRayDda3D(
+        openGrid,
+        { x: 0.5, y: 5.5, z: 0.5 },
+        { x: 10.5, y: 5.5, z: 0.5 },
+        5
+      );
+      expect(shortCap).toEqual({ visible: false, steps: 5 });
+
+      openGrid.dispose();
+    }
+
+    // Default maxSteps (72) exhaustion on a diagonal ray shorter than 64.0 (~56.57 units, 80 steps)
+    const sqOpen = new OccupancyGrid3D(
+      'square3d',
+      true,
+      { x: -2, y: 0, z: -2 },
+      { x: 2, y: 2, z: 2 },
+      []
+    );
+    const diagExhausted = traceRayDda3D(
+      sqOpen,
+      { x: 0.5, y: 5.5, z: 0.5 },
+      { x: 40.5, y: 5.5, z: 40.5 }
+    );
+    expect(diagExhausted).toEqual({ visible: false, steps: MAX_DDA_STEPS });
+
+    const diagAllowed = traceRayDda3D(
+      sqOpen,
+      { x: 0.5, y: 5.5, z: 0.5 },
+      { x: 40.5, y: 5.5, z: 40.5 },
+      96
+    );
+    expect(diagAllowed.visible).toBe(true);
+    sqOpen.dispose();
+  });
+
+  it('controls upward floor visibility from below via allowUpperLedge while keeping sealed rooms dark', () => {
+    const grid = new OccupancyGrid3D(
+      'square3d',
+      true,
+      { x: -2, y: 0, z: -2 },
+      { x: 5, y: 3, z: 4 },
+      [
+        // Open Y=1 balcony at (2, 1, 0) — no front wall blocking it
+        { coord: { x: 2, y: 1, z: 0 }, channel: 'floor', occupancy: 1 },
+        // Walled-off Y=1 room at (2, 1, 2) — floor + solid front wall facing viewer
+        { coord: { x: 2, y: 1, z: 2 }, channel: 'floor', occupancy: 1 },
+        { coord: { x: 2, y: 1, z: 2 }, channel: 'f0', occupancy: 1 },
+        { coord: { x: 2, y: 1, z: 2 }, channel: 'f1', occupancy: 1 },
+        { coord: { x: 3, y: 1, z: 2 }, channel: 'f0', occupancy: 1 },
+        { coord: { x: 2, y: 1, z: 3 }, channel: 'f1', occupancy: 1 },
+      ]
+    );
+
+    const lowerViewer = [{ x: 0.5, y: 0.65, z: 0.5 }];
+
+    // Empty viewer list always returns true (see-everything)
+    expect(isFloorSurfaceVisibleToAnyViewer(grid, [], { x: 2, y: 1, z: 2 }, false)).toBe(true);
+
+    // Open Y=1 balcony: visible with Option A (true / default), hidden with Option B (false)
+    expect(isFloorSurfaceVisibleToAnyViewer(grid, lowerViewer, { x: 2, y: 1, z: 0 }, true)).toBe(true);
+    expect(isFloorSurfaceVisibleToAnyViewer(grid, lowerViewer, { x: 2, y: 1, z: 0 })).toBe(true);
+    expect(isFloorSurfaceVisibleToAnyViewer(grid, lowerViewer, { x: 2, y: 1, z: 0 }, false)).toBe(false);
+
+    // Walled-off Y=1 room: pitch black even when allowUpperLedge is true
+    expect(isFloorSurfaceVisibleToAnyViewer(grid, lowerViewer, { x: 2, y: 1, z: 2 }, true)).toBe(false);
+    expect(isFloorSurfaceVisibleToAnyViewer(grid, lowerViewer, { x: 2, y: 1, z: 2 }, false)).toBe(false);
+
+    // Same-level viewer sees the open balcony under both modes, and still cannot see into the sealed room
+    const upperViewer = [{ x: 0.5, y: 1.65, z: 0.5 }];
+    expect(isFloorSurfaceVisibleToAnyViewer(grid, upperViewer, { x: 2, y: 1, z: 0 }, false)).toBe(true);
+    expect(isFloorSurfaceVisibleToAnyViewer(grid, upperViewer, { x: 2, y: 1, z: 2 }, true)).toBe(false);
+
+    grid.dispose();
+
+    // Hex3D sanity check: open Y=1 balcony vs walled-off Y=1 room
+    const hexGrid = new OccupancyGrid3D(
+      'hex3d',
+      true,
+      { x: -2, y: 0, z: -2 },
+      { x: 4, y: 3, z: 4 },
+      [
+        { coord: { x: 2, y: 1, z: 0 }, channel: 'floor', occupancy: 1 },
+        { coord: { x: 0, y: 1, z: 2 }, channel: 'floor', occupancy: 1 },
+        // Enclose all 6 sides of hex (0, 1, 2)
+        { coord: { x: 0, y: 1, z: 2 }, channel: 'f0', occupancy: 1 },
+        { coord: { x: 0, y: 1, z: 2 }, channel: 'f1', occupancy: 1 },
+        { coord: { x: 0, y: 1, z: 2 }, channel: 'f2', occupancy: 1 },
+        { coord: { x: -1, y: 1, z: 2 }, channel: 'f0', occupancy: 1 },
+        { coord: { x: 0, y: 1, z: 1 }, channel: 'f1', occupancy: 1 },
+        { coord: { x: 1, y: 1, z: 1 }, channel: 'f2', occupancy: 1 },
+      ]
+    );
+    const hexLowerViewer = [{ x: 0, y: 0.65, z: 0 }];
+    expect(isFloorSurfaceVisibleToAnyViewer(hexGrid, hexLowerViewer, { x: 2, y: 1, z: 0 }, true)).toBe(true);
+    expect(isFloorSurfaceVisibleToAnyViewer(hexGrid, hexLowerViewer, { x: 2, y: 1, z: 0 }, false)).toBe(false);
+    expect(isFloorSurfaceVisibleToAnyViewer(hexGrid, hexLowerViewer, { x: 0, y: 1, z: 2 }, true)).toBe(false);
     hexGrid.dispose();
   });
 });

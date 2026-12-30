@@ -104,11 +104,74 @@ const ownerHelp = [
   </HelpItem>),
 ];
 
+const playerHelp3DBody = (
+  <div>
+    <b>Shift-drag</b> to select one or more tokens.<br />
+    <b>Arrow keys</b> move the selected token(s) or pan the view.<br />
+    <b>Ctrl-drag</b> or <b>middle-drag</b> to rotate the camera.<br />
+    <b>Q / E</b> (or <b>PageDown / PageUp</b>) to step the active Y-plane down / up.<br />
+    <b>V</b> to toggle between 3D Perspective and Top-Down view.<br />
+    <b>O</b> to centre on the currently selected token or map origin.<br />
+    <b>Esc</b> to cancel or return to Select mode.<br />
+      Double-click a note marker <FontAwesomeIcon icon={faMapMarker} color="white" /> to toggle it on or off.
+  </div>
+);
+
+const basicPlayerHelp3D = (
+  <HelpItem key="p1-3d">
+    {playerHelpTitle}
+    {playerHelp3DBody}
+  </HelpItem>
+);
+
+const ownerHelp3D = [
+  (<ExpandingHelpItem key="p1-3d" eventKey="0" summary={playerHelpTitle}>
+    {playerHelp3DBody}
+  </ExpandingHelpItem>),
+  (<ExpandingHelpItem key="o1-3d" eventKey="1" summary={(<div><b>Right-click</b> to bring up the context menu.</div>)}>
+    The context menu enables you to create and edit tokens and notes, target the camera at a cell, and switch paint modes.
+    Edit a token to assign it to a player.
+  </ExpandingHelpItem>),
+  (<ExpandingHelpItem key="o2-3d" eventKey="2" summary={(<div><b>S</b> to select and move tokens.</div>)}>
+    Click or <b>Shift-drag</b> to select tokens, drag a token onto any visible floor to move it (including across Y levels), or drag empty space to pan.
+  </ExpandingHelpItem>),
+  (<ExpandingHelpItem key="o3-3d" eventKey="3" summary={(<div><b>T</b> to add or edit tokens.</div>)}>
+    Adds a token on a floor cell, or edits an existing token.
+  </ExpandingHelpItem>),
+  (<ExpandingHelpItem key="o4-3d" eventKey="4" summary={(<div><b>C</b> to add or edit character tokens.</div>)}>
+    Adds a player character's token to the map, or edits an existing token.
+  </ExpandingHelpItem>),
+  (<ExpandingHelpItem key="o5-3d" eventKey="5" summary={(<div><b>N</b> to add or edit notes.</div>)}>
+    Adds a note on the active Y-plane, or edits an existing note.
+  </ExpandingHelpItem>),
+  (<ExpandingHelpItem key="o6-3d" eventKey="6" summary={(<div><b>W</b> to start painting walls.</div>)}>
+    Paints vertical walls on the active Y-plane in the selected colour (<b>drag</b> to draw continuously).
+    Use <b>Z / X</b> (or <b>[ / ]</b>) or <b>1–6</b> to change wall height, <b>Q / E</b> (or <b>PageDown / PageUp</b>) to change Y-plane, and <b>D</b> (or <b>`</b>) to toggle Eraser.
+    Players cannot move or see through solid walls.
+  </ExpandingHelpItem>),
+  (<ExpandingHelpItem key="o7-3d" eventKey="7" summary={(<div><b>F</b> to start painting floors.</div>)}>
+    Paints horizontal floor tiles on the active Y-plane (<b>drag</b> freehand or <b>Shift-drag</b> a rectangle).
+    Use <b>Z / X</b> (or <b>[ / ]</b>) or <b>1–5</b> to change brush size, <b>Q / E</b> (or <b>PageDown / PageUp</b>) to change Y-plane, and <b>D</b> (or <b>`</b>) to toggle Eraser (punching holes in the Y=0 default floor).
+  </ExpandingHelpItem>),
+  (<HelpItem key="o8-3d">
+    <b>Del</b> to delete the currently selected token(s).
+  </HelpItem>),
+];
+
 interface IPlayerHelpProps {
   canDoAnything: boolean;
+  is3D?: boolean;
 }
 
 function PlayerHelp(props: IPlayerHelpProps) {
+  if (props.is3D) {
+    return props.canDoAnything ? (
+      <Accordion defaultActiveKey="0">
+        {ownerHelp3D}
+      </Accordion>
+    ) : basicPlayerHelp3D;
+  }
+
   return props.canDoAnything ? (
     <Accordion defaultActiveKey="0">
       {ownerHelp}

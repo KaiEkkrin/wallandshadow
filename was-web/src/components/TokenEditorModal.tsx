@@ -52,6 +52,7 @@ interface ITokenEditorModalProps {
   show: boolean;
   token: ITokenProperties | undefined;
   players: IPlayer[];
+  hideOutline?: boolean;
   canSave: (properties: ITokenProperties) => boolean;
   handleClose: () => void;
   handleDelete: () => void;
@@ -62,7 +63,7 @@ interface ITokenEditorModalProps {
 // This modal is only for editing tokens that aren't attached to a character.
 // For that (and never the twain shall meet), see CharacterTokenEditorModal.
 function TokenEditorModal(
-  { adventureId, selectedColour, sizes, show, token, players,
+  { adventureId, selectedColour, sizes, show, token, players, hideOutline = false,
     canSave, handleClose, handleDelete, handleImageDelete, handleSave }: ITokenEditorModalProps
 ) {
   const { profile } = useContext(ProfileContext);
@@ -126,10 +127,12 @@ function TokenEditorModal(
       setNote(token?.note ?? "");
       setNoteVisibleToPlayers(token?.noteVisibleToPlayers ?? false);
       setSprites(token?.sprites ?? []);
-      setOutline(token?.outline ?? !canSave({ ...defaultTokenProperties, outline: false }));
+      setOutline(
+        hideOutline ? false : (token?.outline ?? !canSave({ ...defaultTokenProperties, outline: false }))
+      );
     }
   }, [
-    selectedColour, show, token, canSave,
+    selectedColour, show, token, canSave, hideOutline,
     setText, setColour, setSize, setPlayerIds, setNote, setNoteVisibleToPlayers, setOutline, setSprites,
   ]);
 
@@ -194,17 +197,19 @@ function TokenEditorModal(
                 <TokenPlayerSelection id="tokenPlayerSelect" players={players}
                   tokenPlayerIds={playerIds} setTokenPlayerIds={setPlayerIds} />
               </Form.Group>
-              <Form.Group>
-                <Form.Check type="checkbox" label="Outline token" checked={outline} disabled={outlineDisabled}
-                  onChange={handleOutlineChange} />
-                <Form.Text className="text-muted">
-                  Outline tokens can exist in the same space as regular tokens, and cannot show an image.
-                </Form.Text>
-              </Form.Group>
+              {!hideOutline && (
+                <Form.Group>
+                  <Form.Check type="checkbox" label="Outline token" checked={outline} disabled={outlineDisabled}
+                    onChange={handleOutlineChange} />
+                  <Form.Text className="text-muted">
+                    Outline tokens can exist in the same space as regular tokens, and cannot show an image.
+                  </Form.Text>
+                </Form.Group>
+              )}
             </Form>
           </Tab>
           {showImageTab && (
-            <Tab eventKey="image" title={imageTabTitle} disabled={outline}>
+            <Tab eventKey="image" title={imageTabTitle} disabled={!hideOutline && outline}>
               <TokenImageEditor adventureId={adventureId} altText={text} colour={colour} show={show}
                 busySettingImage={busySettingImage} setBusySettingImage={setBusySettingImage}
                 setImageTabTitle={setImageTabTitle}

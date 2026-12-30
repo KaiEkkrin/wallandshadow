@@ -1,6 +1,6 @@
 import { v7 as uuidv7 } from 'uuid';
 
-import { Change, OutgoingOverlayItem, UpdateScope, createChangesConverter, isChanges3D } from '@wallandshadow/shared';
+import { Change, Change3D, OutgoingOverlayItem, UpdateScope, createChangesConverter, isChanges3D } from '@wallandshadow/shared';
 import { HEARTBEAT_INTERVAL_MS } from '../models/networkQualityConstants';
 
 // Wire-compatible with was-web/server/src/ws/{handler,notify,subscriptions}.ts.
@@ -173,7 +173,7 @@ export class HonoWebSocket {
     };
   }
 
-  sendMapChange(adventureId: string, mapId: string, chs: Change[]): Promise<string> {
+  sendMapChange(adventureId: string, mapId: string, chs: Change[] | Change3D[]): Promise<string> {
     const ackId = this.nextAckId++;
     // Generated once and embedded in the encoded frame so a re-send after a
     // reconnect (queued frames survive in sendQueue) carries the same key,

@@ -1,6 +1,7 @@
 import type { Observable } from 'rxjs';
 import { IAdventure, IPlayer } from '../data/adventure';
 import { Change, Changes } from '../data/change';
+import { Change3D, Changes3D } from '../data/change3d';
 import { IIdentified } from '../data/identified';
 import { IMap } from '../data/map';
 import { PresenceSubscription, PresenceUserState } from '../data/presence';
@@ -53,6 +54,13 @@ export interface ILiveData {
     onSubscribed?: () => void,
   ): () => void;
 
+  watchMapChanges3D(
+    mapId: string,
+    onNext: (changes: Changes3D) => void,
+    onError?: (error: Error) => void,
+    onSubscribed?: () => void,
+  ): () => void;
+
   watchPlayers(
     adventureId: string,
     onNext: (players: IPlayer[]) => void,
@@ -74,6 +82,9 @@ export interface ILiveData {
 
   // Send an incremental map change. Goes over the WS, not REST.
   sendMapChange(adventureId: string, mapId: string, changes: Change[]): Promise<void>;
+
+  // Send an incremental 3D map change. Goes over the WS, not REST.
+  sendMapChange3D(adventureId: string, mapId: string, changes: Change3D[]): Promise<void>;
 
   // Send a fire-and-forget ephemeral overlay item (scribble/ruler) over the WS.
   // Not acked; dropped if the socket is down. The server stamps authorId.

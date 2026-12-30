@@ -1,3 +1,5 @@
+import type { TokenAnchor3D } from '@wallandshadow/shared';
+
 import {
   CanonicalFaceChannel,
   GridCoord3D,
@@ -326,6 +328,77 @@ export function getSharedCanonicalFace(
   if (dx === -1 && dz === 1) return { coord: a, channel: 'f2' };
   if (dx === 1 && dz === -1) return { coord: b, channel: 'f2' };
   return null;
+}
+
+/**
+ * World-space position of a canonical 3D vertex `(x, y, z, v)` at base elevation `y`.
+ * - `square3d`: `v = 0` at integer grid corner `(x, y, z)`.
+ * - `hex3d`:
+ *   - `v = 0` (sublattice A, 30°): cell center `+(0.5, 0, 1/(2√3))`
+ *     shared by `(q, r)`, `(q + 1, r)`, `(q, r + 1)`.
+ *   - `v = 1` (sublattice B, 90°): cell center `+(0, 0, 1/√3)`
+ *     shared by `(q, r)`, `(q, r + 1)`, `(q - 1, r + 1)`.
+ */
+export function vertex3DToWorld(
+  gridType: GridType3D,
+  x: number,
+  y: number,
+  z: number,
+  v: number
+): WorldPoint3D {
+  if (gridType === 'square3d') {
+    if (v !== 0) {
+      throw new Error(`Invalid square3d vertex index: ${v}`);
+    }
+    return { x, y, z };
+  }
+  const c = cellCenterToWorld('hex3d', { x, y, z });
+  if (v === 0) {
+    return { x: c.x + 0.5, y, z: c.z + 0.5 * INV_SQRT3 };
+  }
+  if (v === 1) {
+    return { x: c.x, y, z: c.z + INV_SQRT3 };
+  }
+  throw new Error(`Invalid hex3d vertex index: ${v}`);
+}
+
+/**
+ * World-space base position (bottom center at Y = anchor.y) for a discriminated
+ * shared `TokenAnchor3D`:
+ * - Sizes 1 & 3 require `kind: 'cell'` and sit at the cell center X/Z.
+ * - Sizes 2 & 4 require `kind: 'vertex'` and sit at `vertex3DToWorld(...)`.
+ */
+export function tokenAnchor3DToWorldBase(
+  gridType: GridType3D,
+  anchor: TokenAnchor3D,
+  size: TokenSize3D
+): WorldPoint3D {
+  const expectsCell = size === 1 || size === 3;
+  if (expectsCell && anchor.kind !== 'cell') {
+    throw new Error(`Invalid token anchor (${anchor.kind}) for ${gridType} size ${size}`);
+  }
+  if (!expectsCell && anchor.kind !== 'vertex') {
+    throw new Error(`Invalid token anchor (${anchor.kind}) for ${gridType} size ${size}`);
+  }
+  if (anchor.kind === 'cell') {
+    const c = cellCenterToWorld(gridType, anchor);
+    return { x: c.x, y: anchor.y, z: c.z };
+  }
+  return vertex3DToWorld(gridType, anchor.x, anchor.y, anchor.z, anchor.v);
+}
+
+/**
+ * Returns the eye world position used for semantic Line-of-Sight from a token
+ * identified by a discriminated shared `TokenAnchor3D`.
+ */
+export function getToken3DEyeWorldPosition(
+  gridType: GridType3D,
+  anchor: TokenAnchor3D,
+  size: TokenSize3D
+): WorldPoint3D {
+  const base = tokenAnchor3DToWorldBase(gridType, anchor, size);
+  const eyeY = base.y + Math.max(0.55, size - 0.35);
+  return { x: base.x, y: eyeY, z: base.z };
 }
 
 /**

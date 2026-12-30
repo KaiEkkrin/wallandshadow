@@ -65,7 +65,7 @@ export class NetworkStatusTracker {
     this._emitStatus(this._pruneAndCount());
   }
 
-  onChanges(changes: Changes) {
+  onChanges(changes: Pick<Changes, 'resync' | 'incremental'>) {
     if (changes.resync === true && this._seenBaseChange === true) {
       this._resyncs.push(dayjs());
     }
