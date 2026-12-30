@@ -664,6 +664,69 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
     return vec2(minD, maxD);
   });
 
+  // Probes `countF` (4 or 8) evenly spaced directions on a cone of half-angle `ang`
+  // (rotated by `phaseRad`) around `dir` using planar depth extrapolation along `surfNormal`.
+  // Returns `vec2(blockedCount, minBlockedHitDist)`. Keeping this as a single TSL `Fn`
+  // avoids unrolling 20 octahedral lookup trees in generated GLSL/WGSL, keeping SwiftShader
+  // and WebGL2 shader compilation fast.
+  const probeOctRing = Fn(
+    ([
+      idxF,
+      dir,
+      tangent,
+      bitangent,
+      surfNormal,
+      signedPlane,
+      dist,
+      useNormalCheck,
+      ang,
+      phaseRad,
+      margin,
+      countF,
+    ]: [
+      FloatNode,
+      Vec3Node,
+      Vec3Node,
+      Vec3Node,
+      Vec3Node,
+      FloatNode,
+      FloatNode,
+      FloatNode,
+      FloatNode,
+      FloatNode,
+      FloatNode,
+      FloatNode,
+    ]) => {
+      const blockedCount = float(0.0).toVar();
+      const minBlockedHit = float(OCT_MAX_DIST).toVar();
+      const countInt = int(countF);
+      const stepRad = float(6.2831853).div(max(countF, float(1.0)));
+
+      Loop(8, ({ i }) => {
+        If(i.greaterThanEqual(countInt), () => {
+          Break();
+        });
+        const a = phaseRad.add(float(i).mul(stepRad));
+        const pDir = normalize(
+          dir
+            .add(tangent.mul(cos(a).mul(ang)))
+            .add(bitangent.mul(sin(a).mul(ang)))
+        );
+        const pDenom = dot(pDir, surfNormal);
+        const validPlane = useNormalCheck.greaterThan(0.5).and(pDenom.lessThan(-0.005));
+        const safeDenom = min(pDenom, float(-0.005));
+        const expD = select(validPlane, min(dist, signedPlane.div(safeDenom)), dist);
+        const hitD = sampleOctAtlasDist(idxF, pDir).toVar();
+        If(hitD.lessThan(expD.sub(margin)), () => {
+          blockedCount.assign(blockedCount.add(1.0));
+          minBlockedHit.assign(min(minBlockedHit, hitD));
+        });
+      });
+
+      return vec2(blockedCount, minBlockedHit);
+    }
+  );
+
   // ============================================================================
   // Hybrid Octahedral-Accelerated Analytical Grid-DDA Soft LoS (1 observer)
   // ============================================================================
@@ -690,14 +753,14 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
   //
   //   Stage 1 (Fast Path 1 — Unambiguously Lit, 0 DDA rays):
   //             Check the center 2×2 octahedral texel quad (`sampleOctAtlasQuadMinMax`). If
-  //             all 4 texels clear `dist - 0.008`, verify two conservative probe rings:
+  //             all 4 texels clear `dist - 0.008`, verify two conservative probe rings via
+  //             `probeOctRing`:
   //               - Inner diagonal ring (`HYBRID_INNER_PROBE_ANG = 0.016 rad`, ~2.5–3 texels)
   //                 catches mid/distant narrow walls (`width >= 1/b >> R_EYE/b`) that a wide
   //                 outer probe could skip over.
   //               - Outer cardinal ring (`HYBRID_OUTER_PROBE_ANG = 0.11 rad >= R_EYE / 0.45`)
   //                 catches wide penumbrae cast by close doorway jambs (`b ≈ 0.5`).
-  //             Each probe compares against `expectedPlaneDist(pDir)`, which extrapolates
-  //             depth along the receiver's local surface plane (`signedPlane / dot(pDir, n)`,
+  //             Each probe compares against planar-extrapolated depth (`signedPlane / dot(pDir, n)`,
   //             clamped to `<= dist`) so grazing floors and walls do not self-flag as blockers.
   //             If an outer probe spots a blocker at `minBlocker`, we compute the physical
   //             penumbra half-angle `neededAng = R_EYE * (dist - b) / (b * dist) + margin`:
@@ -707,9 +770,8 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
   //
   //   Stage 2 (Fast Path 2 — Unambiguously Umbra, 0 DDA rays):
   //             When all 4 center quad texels hit `< dist - 0.055`, compute `neededAng` from
-  //             `bMin = quadRange.x` and test an 8-probe octagon (4 cardinal + 4 diagonal)
-  //             at `neededAng`. If all 8 hit `< expectedPlaneDist(pDir) - 0.055`, no eye-disk
-  //             ray can clear the occluder -> immediate `0.0` exit.
+  //             `bMin = quadRange.x` and test an 8-probe octagon at `neededAng`. If all 8 hit
+  //             `< expectedPlaneDist(pDir) - 0.055`, no eye-disk ray can clear -> `0.0` exit.
   //
   //   Stage 3 (Exact Boundary / Penumbra Pass — ~1–5% of pixels):
   //             Evaluate `HYBRID_DDA_TAP_COUNT` (13) interleaved-gradient-noise (IGN) rotated
@@ -753,16 +815,7 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
           const upRef = select(abs(dir.y).lessThan(0.95), vec3(0.0, 1.0, 0.0), vec3(1.0, 0.0, 0.0));
           const tangent = normalize(cross(upRef, dir)).toVar();
           const bitangent = cross(dir, tangent).toVar();
-
-          // Planar depth extrapolation along probe rays prevents grazing walls & floors from
-          // falsely flagging themselves as blockers during atlas guard-probe classification.
           const signedPlane = dot(delta, surfNormal).toVar();
-          const expectedPlaneDist = (pDir: Vec3Node): FloatNode => {
-            const pDenom = dot(pDir, surfNormal);
-            const validPlane = useNormalCheck.greaterThan(0.5).and(pDenom.lessThan(-0.005));
-            const safeDenom = min(pDenom, float(-0.005));
-            return select(validPlane, min(dist, signedPlane.div(safeDenom)), dist);
-          };
 
           const quadRange = sampleOctAtlasQuadMinMax(idxF, dir).toVar();
           const clearThresh = dist.sub(0.008).toVar();
@@ -771,54 +824,45 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
           const centerUmbra = quadRange.y.lessThan(umbraThresh);
 
           const needsExactDda = float(1.0).toVar();
-          const diagScale = float(0.70710678);
 
-          // Fast Path 1: Center 2×2 octahedral quad is unambiguously clear.
-          // Verify an inner diagonal ring (`HYBRID_INNER_PROBE_ANG`) and outer cardinal ring
-          // (`HYBRID_OUTER_PROBE_ANG`) so neither close doorway jambs nor distant narrow walls
-          // are ever skipped.
+          // Stage 1: Center 2×2 octahedral quad is unambiguously clear.
           If(centerClear, () => {
-            const inAng = float(HYBRID_INNER_PROBE_ANG).mul(diagScale);
-            const pI0 = normalize(dir.add(tangent.mul(inAng)).add(bitangent.mul(inAng)));
-            const pI1 = normalize(dir.sub(tangent.mul(inAng)).add(bitangent.mul(inAng)));
-            const pI2 = normalize(dir.add(tangent.mul(inAng)).sub(bitangent.mul(inAng)));
-            const pI3 = normalize(dir.sub(tangent.mul(inAng)).sub(bitangent.mul(inAng)));
+            const innerRing = probeOctRing(
+              idxF,
+              dir,
+              tangent,
+              bitangent,
+              surfNormal,
+              signedPlane,
+              dist,
+              useNormalCheck,
+              float(HYBRID_INNER_PROBE_ANG),
+              float(Math.PI * 0.25),
+              float(0.008),
+              float(4.0)
+            );
 
-            const innerClear = sampleOctAtlasDist(idxF, pI0)
-              .greaterThanEqual(expectedPlaneDist(pI0).sub(0.008))
-              .and(sampleOctAtlasDist(idxF, pI1).greaterThanEqual(expectedPlaneDist(pI1).sub(0.008)))
-              .and(sampleOctAtlasDist(idxF, pI2).greaterThanEqual(expectedPlaneDist(pI2).sub(0.008)))
-              .and(sampleOctAtlasDist(idxF, pI3).greaterThanEqual(expectedPlaneDist(pI3).sub(0.008)));
+            If(innerRing.x.lessThan(0.5), () => {
+              const outerRing = probeOctRing(
+                idxF,
+                dir,
+                tangent,
+                bitangent,
+                surfNormal,
+                signedPlane,
+                dist,
+                useNormalCheck,
+                float(HYBRID_OUTER_PROBE_ANG),
+                float(0.0),
+                float(0.008),
+                float(4.0)
+              ).toVar();
 
-            If(innerClear, () => {
-              const outAng = float(HYBRID_OUTER_PROBE_ANG);
-              const pO0 = normalize(dir.add(tangent.mul(outAng)));
-              const pO1 = normalize(dir.sub(tangent.mul(outAng)));
-              const pO2 = normalize(dir.add(bitangent.mul(outAng)));
-              const pO3 = normalize(dir.sub(bitangent.mul(outAng)));
-
-              const hO0 = sampleOctAtlasDist(idxF, pO0).toVar();
-              const hO1 = sampleOctAtlasDist(idxF, pO1).toVar();
-              const hO2 = sampleOctAtlasDist(idxF, pO2).toVar();
-              const hO3 = sampleOctAtlasDist(idxF, pO3).toVar();
-
-              const blk0 = hO0.lessThan(expectedPlaneDist(pO0).sub(0.008));
-              const blk1 = hO1.lessThan(expectedPlaneDist(pO1).sub(0.008));
-              const blk2 = hO2.lessThan(expectedPlaneDist(pO2).sub(0.008));
-              const blk3 = hO3.lessThan(expectedPlaneDist(pO3).sub(0.008));
-
-              const anyOuterBlocked = blk0.or(blk1).or(blk2).or(blk3);
-
-              If(anyOuterBlocked.not(), () => {
+              If(outerRing.x.lessThan(0.5), () => {
                 vis.assign(1.0);
                 needsExactDda.assign(0.0);
               }).Else(() => {
-                // Only close blockers can cast a penumbra wider than HYBRID_INNER_PROBE_ANG.
-                const bigD = float(OCT_MAX_DIST);
-                const minBlocker = min(
-                  min(select(blk0, hO0, bigD), select(blk1, hO1, bigD)),
-                  min(select(blk2, hO2, bigD), select(blk3, hO3, bigD))
-                ).toVar();
+                const minBlocker = outerRing.y;
                 const neededAng = clamp(
                   float(HYBRID_EYE_RADIUS)
                     .mul(max(float(0.0), dist.sub(minBlocker)))
@@ -829,21 +873,24 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
                 ).toVar();
 
                 If(neededAng.lessThanEqual(float(HYBRID_INNER_PROBE_ANG + 0.0005)), () => {
-                  // Inner ring already proved no blocker lies within `neededAng`.
                   vis.assign(1.0);
                   needsExactDda.assign(0.0);
                 }).ElseIf(neededAng.lessThan(float(HYBRID_OUTER_PROBE_ANG * 0.72)), () => {
-                  // Narrow check at the exact penumbra radius for close blockers.
-                  const pM0 = normalize(dir.add(tangent.mul(neededAng)));
-                  const pM1 = normalize(dir.sub(tangent.mul(neededAng)));
-                  const pM2 = normalize(dir.add(bitangent.mul(neededAng)));
-                  const pM3 = normalize(dir.sub(bitangent.mul(neededAng)));
-                  const midClear = sampleOctAtlasDist(idxF, pM0)
-                    .greaterThanEqual(expectedPlaneDist(pM0).sub(0.008))
-                    .and(sampleOctAtlasDist(idxF, pM1).greaterThanEqual(expectedPlaneDist(pM1).sub(0.008)))
-                    .and(sampleOctAtlasDist(idxF, pM2).greaterThanEqual(expectedPlaneDist(pM2).sub(0.008)))
-                    .and(sampleOctAtlasDist(idxF, pM3).greaterThanEqual(expectedPlaneDist(pM3).sub(0.008)));
-                  If(midClear, () => {
+                  const midRing = probeOctRing(
+                    idxF,
+                    dir,
+                    tangent,
+                    bitangent,
+                    surfNormal,
+                    signedPlane,
+                    dist,
+                    useNormalCheck,
+                    neededAng,
+                    float(0.0),
+                    float(0.008),
+                    float(4.0)
+                  );
+                  If(midRing.x.lessThan(0.5), () => {
                     vis.assign(1.0);
                     needsExactDda.assign(0.0);
                   });
@@ -851,8 +898,7 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
               });
             });
           }).ElseIf(centerUmbra, () => {
-            // Fast Path 2: Center 2×2 octahedral quad is unambiguously in umbra.
-            // Check an 8-probe octagon at the exact penumbra radius `neededAng` from the closest blocker.
+            // Stage 2: Center 2×2 octahedral quad is unambiguously in umbra.
             const bMin = quadRange.x;
             const neededAng = clamp(
               float(HYBRID_EYE_RADIUS)
@@ -862,28 +908,23 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
               float(HYBRID_INNER_PROBE_ANG),
               float(HYBRID_OUTER_PROBE_ANG)
             ).toVar();
-            const diagAng = neededAng.mul(diagScale);
 
-            const u0 = normalize(dir.add(tangent.mul(neededAng)));
-            const u1 = normalize(dir.sub(tangent.mul(neededAng)));
-            const u2 = normalize(dir.add(bitangent.mul(neededAng)));
-            const u3 = normalize(dir.sub(bitangent.mul(neededAng)));
-            const u4 = normalize(dir.add(tangent.mul(diagAng)).add(bitangent.mul(diagAng)));
-            const u5 = normalize(dir.sub(tangent.mul(diagAng)).add(bitangent.mul(diagAng)));
-            const u6 = normalize(dir.add(tangent.mul(diagAng)).sub(bitangent.mul(diagAng)));
-            const u7 = normalize(dir.sub(tangent.mul(diagAng)).sub(bitangent.mul(diagAng)));
+            const umbraRing = probeOctRing(
+              idxF,
+              dir,
+              tangent,
+              bitangent,
+              surfNormal,
+              signedPlane,
+              dist,
+              useNormalCheck,
+              neededAng,
+              float(0.0),
+              float(0.055),
+              float(8.0)
+            );
 
-            const allBlocked = sampleOctAtlasDist(idxF, u0)
-              .lessThan(expectedPlaneDist(u0).sub(0.055))
-              .and(sampleOctAtlasDist(idxF, u1).lessThan(expectedPlaneDist(u1).sub(0.055)))
-              .and(sampleOctAtlasDist(idxF, u2).lessThan(expectedPlaneDist(u2).sub(0.055)))
-              .and(sampleOctAtlasDist(idxF, u3).lessThan(expectedPlaneDist(u3).sub(0.055)))
-              .and(sampleOctAtlasDist(idxF, u4).lessThan(expectedPlaneDist(u4).sub(0.055)))
-              .and(sampleOctAtlasDist(idxF, u5).lessThan(expectedPlaneDist(u5).sub(0.055)))
-              .and(sampleOctAtlasDist(idxF, u6).lessThan(expectedPlaneDist(u6).sub(0.055)))
-              .and(sampleOctAtlasDist(idxF, u7).lessThan(expectedPlaneDist(u7).sub(0.055)));
-
-            If(allBlocked, () => {
+            If(umbraRing.x.greaterThan(7.5), () => {
               vis.assign(0.0);
               needsExactDda.assign(0.0);
             });

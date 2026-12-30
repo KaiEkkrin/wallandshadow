@@ -72,7 +72,8 @@ async function readAllChanges3D(mapId: string): Promise<StoredChange3D[]> {
 async function projectWorldToScreen(
   page: Page,
   world: Vec3,
-  activeY = 0
+  activeY = 0,
+  cameraTarget?: Vec3
 ): Promise<{ x: number; y: number }> {
   const rect = await page.locator('#drawing3dDiv').boundingBox();
   if (!rect || rect.width <= 0 || rect.height <= 0) {
@@ -84,7 +85,7 @@ async function projectWorldToScreen(
   const yawRad = 35 * DEG2RAD;
   const dist = 16;
 
-  const target: Vec3 = { x: 0.5, y: activeY + 0.5, z: 0.5 };
+  const target: Vec3 = cameraTarget ?? { x: 0.5, y: activeY + 0.5, z: 0.5 };
   const horiz = Math.cos(pitchRad);
   const camPos: Vec3 = {
     x: target.x + Math.sin(yawRad) * horiz * dist,
@@ -587,11 +588,14 @@ test.describe('3D Maps vertical slice E2E (#444-#450)', () => {
         .toBeLessThan(40);
 
       // Drag PLR onto the visible Y=1 balcony at (-1, 1, 0) and confirm it syncs back to GM.
+      // Note: dropping PLR onto (0, 0, 1) automatically re-centered playerPage's camera target
+      // to (0.5, 0.5, 1.5), so project the balcony from that centered target.
       const playerPlrAtVisible = await tokenOverlayCenter(playerPage, 'PLR');
       const playerBalconyPt = await projectWorldToScreen(
         playerPage,
         { x: -0.5, y: 1 + FLOOR_TOP_Y_OFFSET, z: 0.5 },
-        0
+        0,
+        { x: 0.5, y: 0.5, z: 1.5 }
       );
       await playerPage.mouse.move(playerPlrAtVisible.x, playerPlrAtVisible.y);
       await playerPage.mouse.down();
@@ -610,6 +614,11 @@ test.describe('3D Maps vertical slice E2E (#444-#450)', () => {
           );
         }, { timeout: 15000 })
         .toBe(true);
+
+      // Dropping PLR onto the Y=1 balcony also updates playerPage's active Y plane to Y=1.
+      await expect(playerPage.locator('button.Map3D-stepper-readout', { hasText: 'Y=1' })).toBeVisible({
+        timeout: 10000,
+      });
 
       // Verify GM sees PLR moved up onto the Y=1 balcony.
       const gmExpectedBalconyPt = await projectWorldToScreen(page, { x: -0.5, y: 1.54, z: 0.5 }, 0);
