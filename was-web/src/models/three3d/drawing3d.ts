@@ -1267,6 +1267,7 @@ export class Drawing3D {
         }
         this._explicitGeometries.push(geom);
         const mesh = new THREE.InstancedMesh(geom, mat, items.length);
+        mesh.frustumCulled = false;
         mesh.castShadow = true;
         mesh.receiveShadow = true;
         for (let i = 0; i < items.length; i++) {
@@ -1296,6 +1297,7 @@ export class Drawing3D {
         const geom = createHexVertexTriGeometry();
         this._explicitGeometries.push(geom);
         const mesh = new THREE.InstancedMesh(geom, mat, items.length);
+        mesh.frustumCulled = false;
         mesh.castShadow = true;
         mesh.receiveShadow = true;
         for (let i = 0; i < items.length; i++) {
@@ -1330,6 +1332,7 @@ export class Drawing3D {
           materials.floorMaterial,
           geomData.floorPanels.length
         );
+        floorMesh.frustumCulled = false;
         floorMesh.castShadow = true;
         floorMesh.receiveShadow = true;
         for (let i = 0; i < geomData.floorPanels.length; i++) {
@@ -1709,6 +1712,7 @@ export class Drawing3D {
       });
       const capacity = Math.max(8, rings.length);
       const mesh = new THREE.InstancedMesh(geom, mat, capacity);
+      mesh.frustumCulled = false;
       mesh.renderOrder = 2;
       scene.add(mesh);
       this._selectionRingGeom = geom;
@@ -1788,6 +1792,7 @@ export class Drawing3D {
           this._previewMaterial,
           cap
         );
+        mesh.frustumCulled = false;
         mesh.renderOrder = 3;
         previewGroup.add(mesh);
         this._previewWallMesh = mesh;
@@ -1839,6 +1844,7 @@ export class Drawing3D {
             : createHexFloorPanelGeometry();
         const cap = Math.max(16, floors.length);
         const mesh = new THREE.InstancedMesh(geom, this._previewMaterial, cap);
+        mesh.frustumCulled = false;
         mesh.renderOrder = 3;
         previewGroup.add(mesh);
         this._previewFloorPair = { gridType: snapshot.gridType, geom, mesh };

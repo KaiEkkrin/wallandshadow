@@ -172,6 +172,9 @@ export class Map3DUi {
   private _dragKind: DragKind = 'none';
   private _lastClientX = 0;
   private _lastClientY = 0;
+  private _pointerOnCanvas = false;
+  private _lastHoverClientX = 0;
+  private _lastHoverClientY = 0;
 
   private _marqueeStartX = 0;
   private _marqueeStartY = 0;
@@ -219,6 +222,9 @@ export class Map3DUi {
 
     this._lastClientX = e.clientX;
     this._lastClientY = e.clientY;
+    this._pointerOnCanvas = true;
+    this._lastHoverClientX = e.clientX;
+    this._lastHoverClientY = e.clientY;
 
     // Middle-mouse drag OR Ctrl+LMB drag rotates view.
     if (e.button === 1 || (e.button === 0 && e.ctrlKey)) {
@@ -366,6 +372,9 @@ export class Map3DUi {
     const dy = e.clientY - this._lastClientY;
     this._lastClientX = e.clientX;
     this._lastClientY = e.clientY;
+    this._pointerOnCanvas = true;
+    this._lastHoverClientX = e.clientX;
+    this._lastHoverClientY = e.clientY;
 
     if (this._dragKind === 'pan') {
       this._sm.panCamera(dx, dy);
@@ -484,7 +493,10 @@ export class Map3DUi {
     this._dragKind = 'none';
 
     if (prevDrag === 'pan' || prevDrag === 'rotate') {
+      this._lastHoverClientX = e.clientX;
+      this._lastHoverClientY = e.clientY;
       this._changeState({ ...this._state, isDraggingView: false });
+      this._refreshHoverPreviewAtLastPointer();
       return;
     }
 
@@ -552,12 +564,15 @@ export class Map3DUi {
       this._wallDragFaces = [];
       this._wallDragFaceKeys.clear();
       this._lastWallDragFace = null;
+      this._lastHoverClientX = e.clientX;
+      this._lastHoverClientY = e.clientY;
       this._sm.setPreviewState(null, null, null);
       const chs = this._sm.buildWallChanges(faces, this._state.selectedColour);
       if (chs.length > 0) {
         void this._sm.submitChanges(chs);
       }
       this._changeState({ ...this._state, isDraggingView: false });
+      this._refreshHoverPreviewAtLastPointer();
       return;
     }
 
@@ -567,12 +582,15 @@ export class Map3DUi {
       this._floorDragCellKeys.clear();
       this._floorDragStartCell = null;
       this._floorDragRect = false;
+      this._lastHoverClientX = e.clientX;
+      this._lastHoverClientY = e.clientY;
       this._sm.setPreviewState(null, null, null);
       const chs = this._sm.buildFloorChanges(cells, this._state.selectedColour);
       if (chs.length > 0) {
         void this._sm.submitChanges(chs);
       }
       this._changeState({ ...this._state, isDraggingView: false });
+      this._refreshHoverPreviewAtLastPointer();
       return;
     }
 
@@ -618,6 +636,23 @@ export class Map3DUi {
     e.preventDefault?.();
     const factor = Math.exp(e.deltaY * WHEEL_ZOOM_SENSITIVITY);
     this._sm.zoomCamera(factor);
+    this._refreshHoverPreviewAtLastPointer();
+  }
+
+  mouseEnter(e: PointerEventLike): void {
+    this._pointerOnCanvas = true;
+    this._lastClientX = e.clientX;
+    this._lastClientY = e.clientY;
+    this._lastHoverClientX = e.clientX;
+    this._lastHoverClientY = e.clientY;
+    this._refreshHoverPreviewAtLastPointer();
+  }
+
+  mouseLeave(): void {
+    this._pointerOnCanvas = false;
+    if (this._dragKind === 'none') {
+      this._sm.setPreviewState(null, null, null);
+    }
   }
 
   contextMenu(e: PointerEventLike): void {
@@ -686,6 +721,7 @@ export class Map3DUi {
       e.preventDefault?.();
       this._sm.stepActiveY(1);
       this._changeState({ ...this._state, activeY: this._sm.activeY });
+      this._refreshHoverPreviewAtLastPointer();
       return;
     }
 
@@ -694,6 +730,7 @@ export class Map3DUi {
       e.preventDefault?.();
       this._sm.stepActiveY(-1);
       this._changeState({ ...this._state, activeY: this._sm.activeY });
+      this._refreshHoverPreviewAtLastPointer();
       return;
     }
 
@@ -760,6 +797,7 @@ export class Map3DUi {
 
   setEditMode(editMode: EditMode3D): void {
     if (editMode === this._state.editMode) {
+      this._refreshHoverPreviewAtLastPointer();
       return;
     }
     this._cancelActiveDrag();
@@ -767,23 +805,27 @@ export class Map3DUi {
       this._sm.clearSelection();
     }
     this._changeState({ ...this._state, editMode });
+    this._refreshHoverPreviewAtLastPointer();
   }
 
   setSelectedColour(colour: number): void {
     if (colour === this._state.selectedColour) return;
     this._changeState({ ...this._state, selectedColour: colour });
+    this._refreshHoverPreviewAtLastPointer();
   }
 
   setWallHeight(height: number): void {
     const next = Math.max(1, Math.trunc(height));
     if (next === this._state.wallHeight) return;
     this._changeState({ ...this._state, wallHeight: next });
+    this._refreshHoverPreviewAtLastPointer();
   }
 
   setFloorBrushSize(size: number): void {
     const next = Math.max(1, Math.trunc(size));
     if (next === this._state.floorBrushSize) return;
     this._changeState({ ...this._state, floorBrushSize: next });
+    this._refreshHoverPreviewAtLastPointer();
   }
 
   setActiveY(y: number): void {
@@ -791,6 +833,7 @@ export class Map3DUi {
     if (this._state.activeY !== this._sm.activeY) {
       this._changeState({ ...this._state, activeY: this._sm.activeY });
     }
+    this._refreshHoverPreviewAtLastPointer();
   }
 
   stepActiveY(delta: number): void {
@@ -798,6 +841,7 @@ export class Map3DUi {
     if (this._state.activeY !== this._sm.activeY) {
       this._changeState({ ...this._state, activeY: this._sm.activeY });
     }
+    this._refreshHoverPreviewAtLastPointer();
   }
 
   hideContextMenu(): void {
@@ -1090,6 +1134,28 @@ export class Map3DUi {
       valid: true,
     }));
     return { floors };
+  }
+
+  private _refreshHoverPreviewAtLastPointer(): void {
+    if (this._dragKind !== 'none') {
+      return;
+    }
+    if (
+      !this._pointerOnCanvas ||
+      isAny3DEditorOpen(this._state) ||
+      !this._sm.seeEverything ||
+      this._state.editMode === 'select' ||
+      this._state.editMode === 'notes'
+    ) {
+      this._sm.setPreviewState(null, null, null);
+      return;
+    }
+    const picked = this._buildRay(this._lastHoverClientX, this._lastHoverClientY);
+    if (!picked) {
+      this._sm.setPreviewState(null, null, null);
+      return;
+    }
+    this._updateHoverPreview(picked.ray);
   }
 
   private _updateHoverPreview(ray: THREE.Ray): void {

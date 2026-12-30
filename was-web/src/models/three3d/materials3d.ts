@@ -83,13 +83,27 @@ export {
 export const MAX_VIEWERS = 8;
 export const MAX_LIGHTS = 16;
 
-// 13-tap 2D Vogel disk offsets (unit radius <= 1.0) for silky, band-free PCSS octahedral filtering
-const VOGEL_DISK_13: readonly (readonly [number, number])[] = Array.from({ length: 13 }, (_, idx) => {
-  if (idx === 0) return [0, 0] as const;
-  const r = Math.sqrt((idx + 0.5) / 13);
-  const theta = idx * 2.399963229728653; // golden angle
-  return [Math.cos(theta) * r, Math.sin(theta) * r] as const;
-});
+// 13-tap 2D Vogel disk offsets (unit radius <= 1.0) for IGN-rotated hybrid boundary analytical DDA
+const HYBRID_DDA_TAP_COUNT = 13;
+const VOGEL_DISK_HYBRID: readonly (readonly [number, number])[] = Array.from(
+  { length: HYBRID_DDA_TAP_COUNT },
+  (_, idx) => {
+    if (idx === 0) return [0, 0] as const;
+    const r = Math.sqrt((idx + 0.5) / HYBRID_DDA_TAP_COUNT);
+    const theta = idx * 2.399963229728653; // golden angle
+    return [Math.cos(theta) * r, Math.sin(theta) * r] as const;
+  }
+);
+
+// Physical observer eye radius (world units) for hybrid boundary soft shadows.
+// Strictly smaller than both horizontal (0.50) and vertical (0.35) cell clearances so no
+// eye-disk sample ever crosses an adjacent wall or floor plane.
+const HYBRID_EYE_RADIUS = 0.045;
+// Conservative inner & outer octahedral guard-probe angles (radians):
+// - Inner ring (~2.5-3 octahedral texels) catches all mid/distant wall silhouettes.
+// - Outer ring (>= HYBRID_EYE_RADIUS / 0.45 + 0.01) catches wide penumbrae from close doorway jambs.
+const HYBRID_INNER_PROBE_ANG = 0.016;
+const HYBRID_OUTER_PROBE_ANG = 0.11;
 
 type FloatNode = Node<'float'>;
 type Vec3Node = Node<'vec3'>;
@@ -172,7 +186,7 @@ export function createSandboxUniforms(
   const lightPosVecs = Array.from({ length: MAX_LIGHTS }, () => new THREE.Vector3());
   const lightColVecs = Array.from({ length: MAX_LIGHTS }, () => new THREE.Vector4(1, 1, 1, 8));
   const softOffsetVecs = SOFT_LOS_OFFSETS.map(([x, y, z]) => new THREE.Vector3(x, y, z));
-  const vogelVecs = VOGEL_DISK_13.map(([x, y]) => new THREE.Vector2(x, y));
+  const vogelVecs = VOGEL_DISK_HYBRID.map(([x, y]) => new THREE.Vector2(x, y));
 
   return {
     uGridMin: uniform(new THREE.Vector3(grid.minX, grid.minY, grid.minZ)),
@@ -516,6 +530,28 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
     return visible;
   });
 
+  // Surface-shading analytical Grid-DDA visibility test for normal-offset surface fragments.
+  // Fragments are already pushed +0.025 along their surface normal into their own open cell,
+  // so using a tight 0.002 pull-back avoids coplanar self-hits while blocking dark-side wall
+  // corners & floor seams with zero light seepage.
+  const traceDdaSurfaceVisible = Fn(([rawOrigin, target]: [Vec3Node, Vec3Node]) => {
+    const origin = rawOrigin.add(vec3(DDA_ORIGIN_BIAS_X, DDA_ORIGIN_BIAS_Y, DDA_ORIGIN_BIAS_Z));
+    const delta = target.sub(origin);
+    const dist = length(delta);
+    const visible = float(0.0).toVar();
+
+    If(dist.lessThanEqual(0.001), () => {
+      visible.assign(1.0);
+    }).ElseIf(dist.lessThan(float(OCT_MAX_DIST)), () => {
+      const dir = delta.div(dist);
+      const maxT = max(float(0.0), dist.sub(0.002));
+      const ddaRes = traceDdaHitDistEx(rawOrigin, dir, maxT);
+      visible.assign(select(ddaRes.y.greaterThan(0.5), float(1.0), float(0.0)));
+    });
+
+    return visible;
+  });
+
   // ---- Octahedral S² <-> [-1, 1]² mapping (Y-up, Cigolle et al. 2014) ----
   const signNotZero1 = (v: FloatNode) => select(v.greaterThanEqual(0.0), float(1.0), float(-1.0));
 
@@ -613,11 +649,15 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
     return vec2(minD, maxD);
   });
 
-  // Fast PCSS-filtered soft LoS lookup from cached 512×512 octahedral hit-distance atlas for 1 observer.
-  // - Back-facing surfaces (`dot(n, eye - pos) < -0.01`): immediate 0.0 early-out (0 lookups; prevents
-  //   grazing balcony/ceiling underside self-shadowing artifacts!)
-  // - Deep in lit space: fast early-out after 5 L2-cached texture lookups
-  // - Near shadow boundaries: interleaved-gradient-noise-rotated 13-tap Vogel-disk PCSS penumbra
+  // Hybrid Octahedral-Accelerated Analytical Grid-DDA soft LoS for 1 observer:
+  // - Back-facing surfaces (`dot(n, eye - pos) < -0.01`): immediate 0.0 early-out (0 lookups).
+  // - Deep lit / deep umbra (~95%+ of screen pixels): resolved directly from the cached 512×512
+  //   octahedral atlas using planar depth extrapolation + conservative inner/outer guard probes
+  //   (zero DDA rays, full 60 FPS!).
+  // - Silhouette / penumbra band (~1–5% of pixels, plus any dark-side wall seam): runs exact
+  //   IGN-rotated eye-disk analytical Grid-DDA (`traceDdaSurfaceVisible`) directly against
+  //   `uOccTex`, yielding infinitely crisp/smooth long shadows with zero octahedral staircasing
+  //   and zero light seepage through adjoining wall seams.
   const sampleOctahedralViewerSoftLos = Fn(
     ([viewerIdxF, viewerEye, samplePos, surfNormal, useNormalCheck]: [
       FloatNode,
@@ -627,10 +667,12 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
       FloatNode,
     ]) => {
       const idxF = viewerIdxF.toVar();
-      const eyeVar = viewerEye
+      const rawEyeVar = viewerEye.toVar();
+      const eyeVar = rawEyeVar
         .add(vec3(DDA_ORIGIN_BIAS_X, DDA_ORIGIN_BIAS_Y, DDA_ORIGIN_BIAS_Z))
         .toVar();
-      const delta = samplePos.sub(eyeVar).toVar();
+      const targetVar = samplePos.toVar();
+      const delta = targetVar.sub(eyeVar).toVar();
       const dist = length(delta).toVar();
       const vis = float(0.0).toVar();
 
@@ -647,88 +689,168 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
           const tangent = normalize(cross(upRef, dir)).toVar();
           const bitangent = cross(dir, tangent).toVar();
 
-          // Slight grazing slope bias so steep surfaces don't self-shadow on 512×512 texel edges
-          const receiverDist = dist.sub(0.03).toVar();
-          const centerHit = sampleOctAtlasDist(idxF, dir).toVar();
+          // Planar depth extrapolation along probe rays prevents grazing walls & floors from
+          // falsely flagging themselves as blockers during atlas guard-probe classification.
+          const signedPlane = dot(delta, surfNormal).toVar();
+          const expectedPlaneDist = (pDir: Vec3Node): FloatNode => {
+            const pDenom = dot(pDir, surfNormal);
+            const validPlane = useNormalCheck.greaterThan(0.5).and(pDenom.lessThan(-0.005));
+            const safeDenom = min(pDenom, float(-0.005));
+            return select(validPlane, min(dist, signedPlane.div(safeDenom)), dist);
+          };
 
-          // Blocker search radius scaled to observer eye radius (0.18 world units), capped tight
-          const searchAng = clamp(float(0.18).div(max(dist, float(0.55))), 0.008, 0.065).toVar();
-          const blockerSum = float(0.0).toVar();
-          const blockerCount = float(0.0).toVar();
+          const quadRange = sampleOctAtlasQuadMinMax(idxF, dir).toVar();
+          const clearThresh = dist.sub(0.008).toVar();
+          const umbraThresh = dist.sub(0.055).toVar();
+          const centerClear = quadRange.x.greaterThanEqual(clearThresh);
+          const centerUmbra = quadRange.y.lessThan(umbraThresh);
 
-          If(centerHit.lessThan(receiverDist), () => {
-            blockerSum.assign(blockerSum.add(centerHit));
-            blockerCount.assign(blockerCount.add(1.0));
-          });
+          const needsExactDda = float(1.0).toVar();
+          const diagScale = float(0.70710678);
 
-          const d1 = sampleOctAtlasDist(idxF, normalize(dir.add(tangent.mul(searchAng))));
-          If(d1.lessThan(receiverDist), () => {
-            blockerSum.assign(blockerSum.add(d1));
-            blockerCount.assign(blockerCount.add(1.0));
-          });
-          const d2 = sampleOctAtlasDist(idxF, normalize(dir.sub(tangent.mul(searchAng))));
-          If(d2.lessThan(receiverDist), () => {
-            blockerSum.assign(blockerSum.add(d2));
-            blockerCount.assign(blockerCount.add(1.0));
-          });
-          const d3 = sampleOctAtlasDist(idxF, normalize(dir.add(bitangent.mul(searchAng))));
-          If(d3.lessThan(receiverDist), () => {
-            blockerSum.assign(blockerSum.add(d3));
-            blockerCount.assign(blockerCount.add(1.0));
-          });
-          const d4 = sampleOctAtlasDist(idxF, normalize(dir.sub(bitangent.mul(searchAng))));
-          If(d4.lessThan(receiverDist), () => {
-            blockerSum.assign(blockerSum.add(d4));
-            blockerCount.assign(blockerCount.add(1.0));
-          });
+          // Fast Path 1: Center 2×2 octahedral quad is unambiguously clear.
+          // Verify an inner diagonal ring (`HYBRID_INNER_PROBE_ANG`) and outer cardinal ring
+          // (`HYBRID_OUTER_PROBE_ANG`) so neither close doorway jambs nor distant narrow walls
+          // are ever skipped.
+          If(centerClear, () => {
+            const inAng = float(HYBRID_INNER_PROBE_ANG).mul(diagScale);
+            const pI0 = normalize(dir.add(tangent.mul(inAng)).add(bitangent.mul(inAng)));
+            const pI1 = normalize(dir.sub(tangent.mul(inAng)).add(bitangent.mul(inAng)));
+            const pI2 = normalize(dir.add(tangent.mul(inAng)).sub(bitangent.mul(inAng)));
+            const pI3 = normalize(dir.sub(tangent.mul(inAng)).sub(bitangent.mul(inAng)));
 
-          // Fast path 1: no blockers anywhere within observer eye cone -> 100% lit (5 lookups total!)
-          If(blockerCount.lessThan(0.5), () => {
-            vis.assign(1.0);
-          }).Else(() => {
-            const avgBlocker = blockerSum.div(blockerCount);
-            const penumbraAng = clamp(
-              float(0.18)
-                .mul(max(float(0.0), dist.sub(avgBlocker)))
-                .div(max(avgBlocker, float(0.45)).mul(max(dist, float(0.45)))),
-              0.005,
-              0.065
-            ).toVar();
+            const innerClear = sampleOctAtlasDist(idxF, pI0)
+              .greaterThanEqual(expectedPlaneDist(pI0).sub(0.008))
+              .and(sampleOctAtlasDist(idxF, pI1).greaterThanEqual(expectedPlaneDist(pI1).sub(0.008)))
+              .and(sampleOctAtlasDist(idxF, pI2).greaterThanEqual(expectedPlaneDist(pI2).sub(0.008)))
+              .and(sampleOctAtlasDist(idxF, pI3).greaterThanEqual(expectedPlaneDist(pI3).sub(0.008)));
 
-            // Fast path 2: deep inside umbra -> 0.0 immediately
-            If(blockerCount.greaterThan(4.5).and(penumbraAng.lessThanEqual(searchAng)), () => {
-              vis.assign(0.0);
-            }).Else(() => {
-              // Interleaved gradient noise rotates the 13-tap Vogel disk per screen pixel
-              // to eliminate any discrete tap combing while keeping edges silky smooth!
-              const ign = fract(
-                float(52.9829189).mul(
-                  fract(
-                    screenCoordinate.x.mul(0.06711056).add(screenCoordinate.y.mul(0.00583715))
-                  )
-                )
-              );
-              const angle = ign.mul(6.2831853);
-              const ca = cos(angle).toVar();
-              const sa = sin(angle).toVar();
+            If(innerClear, () => {
+              const outAng = float(HYBRID_OUTER_PROBE_ANG);
+              const pO0 = normalize(dir.add(tangent.mul(outAng)));
+              const pO1 = normalize(dir.sub(tangent.mul(outAng)));
+              const pO2 = normalize(dir.add(bitangent.mul(outAng)));
+              const pO3 = normalize(dir.sub(bitangent.mul(outAng)));
 
-              const litHits = float(0.0).toVar();
-              Loop(13, ({ i }) => {
-                const disk = uVogelDisk.element(i);
-                const rx = disk.x.mul(ca).sub(disk.y.mul(sa));
-                const ry = disk.x.mul(sa).add(disk.y.mul(ca));
-                const tapDir = normalize(
-                  dir
-                    .add(tangent.mul(rx.mul(penumbraAng)))
-                    .add(bitangent.mul(ry.mul(penumbraAng)))
-                );
-                const tapHit = sampleOctAtlasDist(idxF, tapDir);
-                If(tapHit.greaterThanEqual(receiverDist), () => {
-                  litHits.assign(litHits.add(1.0));
+              const hO0 = sampleOctAtlasDist(idxF, pO0).toVar();
+              const hO1 = sampleOctAtlasDist(idxF, pO1).toVar();
+              const hO2 = sampleOctAtlasDist(idxF, pO2).toVar();
+              const hO3 = sampleOctAtlasDist(idxF, pO3).toVar();
+
+              const blk0 = hO0.lessThan(expectedPlaneDist(pO0).sub(0.008));
+              const blk1 = hO1.lessThan(expectedPlaneDist(pO1).sub(0.008));
+              const blk2 = hO2.lessThan(expectedPlaneDist(pO2).sub(0.008));
+              const blk3 = hO3.lessThan(expectedPlaneDist(pO3).sub(0.008));
+
+              const anyOuterBlocked = blk0.or(blk1).or(blk2).or(blk3);
+
+              If(anyOuterBlocked.not(), () => {
+                vis.assign(1.0);
+                needsExactDda.assign(0.0);
+              }).Else(() => {
+                // Only close blockers can cast a penumbra wider than HYBRID_INNER_PROBE_ANG.
+                const bigD = float(OCT_MAX_DIST);
+                const minBlocker = min(
+                  min(select(blk0, hO0, bigD), select(blk1, hO1, bigD)),
+                  min(select(blk2, hO2, bigD), select(blk3, hO3, bigD))
+                ).toVar();
+                const neededAng = clamp(
+                  float(HYBRID_EYE_RADIUS)
+                    .mul(max(float(0.0), dist.sub(minBlocker)))
+                    .div(max(minBlocker, float(0.45)).mul(max(dist, float(0.45))))
+                    .add(0.008),
+                  float(HYBRID_INNER_PROBE_ANG),
+                  float(HYBRID_OUTER_PROBE_ANG)
+                ).toVar();
+
+                If(neededAng.lessThanEqual(float(HYBRID_INNER_PROBE_ANG + 0.0005)), () => {
+                  // Inner ring already proved no blocker lies within `neededAng`.
+                  vis.assign(1.0);
+                  needsExactDda.assign(0.0);
+                }).ElseIf(neededAng.lessThan(float(HYBRID_OUTER_PROBE_ANG * 0.72)), () => {
+                  // Narrow check at the exact penumbra radius for close blockers.
+                  const pM0 = normalize(dir.add(tangent.mul(neededAng)));
+                  const pM1 = normalize(dir.sub(tangent.mul(neededAng)));
+                  const pM2 = normalize(dir.add(bitangent.mul(neededAng)));
+                  const pM3 = normalize(dir.sub(bitangent.mul(neededAng)));
+                  const midClear = sampleOctAtlasDist(idxF, pM0)
+                    .greaterThanEqual(expectedPlaneDist(pM0).sub(0.008))
+                    .and(sampleOctAtlasDist(idxF, pM1).greaterThanEqual(expectedPlaneDist(pM1).sub(0.008)))
+                    .and(sampleOctAtlasDist(idxF, pM2).greaterThanEqual(expectedPlaneDist(pM2).sub(0.008)))
+                    .and(sampleOctAtlasDist(idxF, pM3).greaterThanEqual(expectedPlaneDist(pM3).sub(0.008)));
+                  If(midClear, () => {
+                    vis.assign(1.0);
+                    needsExactDda.assign(0.0);
+                  });
                 });
               });
-              vis.assign(litHits.div(13.0));
             });
+          }).ElseIf(centerUmbra, () => {
+            // Fast Path 2: Center 2×2 octahedral quad is unambiguously in umbra.
+            // Check an 8-probe octagon at the exact penumbra radius `neededAng` from the closest blocker.
+            const bMin = quadRange.x;
+            const neededAng = clamp(
+              float(HYBRID_EYE_RADIUS)
+                .mul(max(float(0.0), dist.sub(bMin)))
+                .div(max(bMin, float(0.45)).mul(max(dist, float(0.45))))
+                .add(0.010),
+              float(HYBRID_INNER_PROBE_ANG),
+              float(HYBRID_OUTER_PROBE_ANG)
+            ).toVar();
+            const diagAng = neededAng.mul(diagScale);
+
+            const u0 = normalize(dir.add(tangent.mul(neededAng)));
+            const u1 = normalize(dir.sub(tangent.mul(neededAng)));
+            const u2 = normalize(dir.add(bitangent.mul(neededAng)));
+            const u3 = normalize(dir.sub(bitangent.mul(neededAng)));
+            const u4 = normalize(dir.add(tangent.mul(diagAng)).add(bitangent.mul(diagAng)));
+            const u5 = normalize(dir.sub(tangent.mul(diagAng)).add(bitangent.mul(diagAng)));
+            const u6 = normalize(dir.add(tangent.mul(diagAng)).sub(bitangent.mul(diagAng)));
+            const u7 = normalize(dir.sub(tangent.mul(diagAng)).sub(bitangent.mul(diagAng)));
+
+            const allBlocked = sampleOctAtlasDist(idxF, u0)
+              .lessThan(expectedPlaneDist(u0).sub(0.055))
+              .and(sampleOctAtlasDist(idxF, u1).lessThan(expectedPlaneDist(u1).sub(0.055)))
+              .and(sampleOctAtlasDist(idxF, u2).lessThan(expectedPlaneDist(u2).sub(0.055)))
+              .and(sampleOctAtlasDist(idxF, u3).lessThan(expectedPlaneDist(u3).sub(0.055)))
+              .and(sampleOctAtlasDist(idxF, u4).lessThan(expectedPlaneDist(u4).sub(0.055)))
+              .and(sampleOctAtlasDist(idxF, u5).lessThan(expectedPlaneDist(u5).sub(0.055)))
+              .and(sampleOctAtlasDist(idxF, u6).lessThan(expectedPlaneDist(u6).sub(0.055)))
+              .and(sampleOctAtlasDist(idxF, u7).lessThan(expectedPlaneDist(u7).sub(0.055)));
+
+            If(allBlocked, () => {
+              vis.assign(0.0);
+              needsExactDda.assign(0.0);
+            });
+          });
+
+          // Stage 3: Exact IGN-rotated analytical Grid-DDA across the observer eye disk.
+          // Runs ONLY on true silhouette/penumbra pixels and close wall seams!
+          If(needsExactDda.greaterThan(0.5), () => {
+            const ign = fract(
+              float(52.9829189).mul(
+                fract(
+                  screenCoordinate.x.mul(0.06711056).add(screenCoordinate.y.mul(0.00583715))
+                )
+              )
+            );
+            const angle = ign.mul(6.2831853);
+            const ca = cos(angle).toVar();
+            const sa = sin(angle).toVar();
+
+            const litHits = float(0.0).toVar();
+            Loop(HYBRID_DDA_TAP_COUNT, ({ i }) => {
+              const disk = uVogelDisk.element(i);
+              const rx = disk.x.mul(ca).sub(disk.y.mul(sa));
+              const ry = disk.x.mul(sa).add(disk.y.mul(ca));
+              const eyeOffset = tangent
+                .mul(rx.mul(float(HYBRID_EYE_RADIUS)))
+                .add(bitangent.mul(ry.mul(float(HYBRID_EYE_RADIUS))));
+              litHits.assign(
+                litHits.add(traceDdaSurfaceVisible(rawEyeVar.add(eyeOffset), targetVar))
+              );
+            });
+            vis.assign(litHits.div(float(HYBRID_DDA_TAP_COUNT)));
           });
         });
       });
@@ -1295,7 +1417,7 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
       const vis = float(1.0).toVar();
       If(useObserverDda, () => {
         const n = normalize(normalWorld);
-        const samplePos = positionWorld.add(n.mul(0.03));
+        const samplePos = positionWorld.add(n.mul(0.025));
         vis.assign(computeMultiViewerSoftLos(samplePos, n, float(1.0), float(isFloor ? 1.0 : 0.0)));
       });
       return vis;

@@ -699,10 +699,38 @@ function Map3D({ map }: IMap3DProps) {
   }, []);
 
   const handleCanvasMouseMove = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    // Auto-recover if a drag started on the canvas but the button was released outside
+    // the browser viewport where `window.mouseup` was not delivered.
+    if (pointerActiveRef.current) {
+      if ((e.buttons & 5) !== 0) {
+        return;
+      }
+      pointerActiveRef.current = false;
+      marqueeOriginRef.current = null;
+      setMarqueeRect(null);
+      uiRef.current?.cancelDrag();
+    }
+    uiRef.current?.mouseMove(e);
+  }, []);
+
+  const handleCanvasMouseEnter = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    if (pointerActiveRef.current) {
+      if ((e.buttons & 5) !== 0) {
+        return;
+      }
+      pointerActiveRef.current = false;
+      marqueeOriginRef.current = null;
+      setMarqueeRect(null);
+      uiRef.current?.cancelDrag();
+    }
+    uiRef.current?.mouseEnter(e);
+  }, []);
+
+  const handleCanvasMouseLeave = useCallback(() => {
     if (pointerActiveRef.current) {
       return;
     }
-    uiRef.current?.mouseMove(e);
+    uiRef.current?.mouseLeave();
   }, []);
 
   const handleCanvasContextMenu = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
@@ -714,6 +742,15 @@ function Map3D({ map }: IMap3DProps) {
   useEffect(() => {
     const handleWindowMouseMove = (e: MouseEvent) => {
       if (!pointerActiveRef.current) {
+        return;
+      }
+      if ((e.buttons & 5) === 0) {
+        pointerActiveRef.current = false;
+        if (marqueeOriginRef.current !== null) {
+          marqueeOriginRef.current = null;
+          setMarqueeRect(null);
+        }
+        uiRef.current?.mouseUp(e);
         return;
       }
       const origin = marqueeOriginRef.current;
@@ -925,6 +962,8 @@ function Map3D({ map }: IMap3DProps) {
           ref={canvasContainerRef}
           onMouseDown={handleCanvasMouseDown}
           onMouseMove={handleCanvasMouseMove}
+          onMouseEnter={handleCanvasMouseEnter}
+          onMouseLeave={handleCanvasMouseLeave}
           onContextMenu={handleCanvasContextMenu}
         />
         <Map3DTokenOverlays overlays={tokenOverlays} />

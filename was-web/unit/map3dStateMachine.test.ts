@@ -1863,4 +1863,65 @@ describe('Map3DUi — 2D-matched mouse & keyboard bindings', () => {
     sm.dispose();
     fake.dispose();
   });
+
+  it('keeps wall hover preview robust across toolbar leave/enter, colour/height/Y updates, and drag release', () => {
+    const fake = createFakeDrawing();
+    const sendChanges = vi.fn().mockResolvedValue(undefined);
+    const sm = new Map3DStateMachine({
+      map: makeMap({ ffa: false }),
+      uid: 'owner-1',
+      sendChanges,
+      drawing: fake.drawing,
+    });
+
+    let uiState!: Map3DUiState;
+    const ui = new Map3DUi({
+      stateMachine: sm,
+      setState: (s) => {
+        uiState = s;
+      },
+      onError: vi.fn(),
+    });
+    uiState = ui.getState();
+
+    // Pointer already on canvas before switching to wall mode via hotkey -> highlight appears immediately
+    ui.mouseMove({ clientX: 400, clientY: 300, button: 0, shiftKey: false, ctrlKey: false });
+    ui.setEditMode('wall');
+    expect(uiState.editMode).toBe('wall');
+    expect(fake.lastSnapshot?.hoverPreview?.walls).toHaveLength(1);
+    expect(fake.lastSnapshot?.hoverPreview?.walls?.[0].colour).toBe(0);
+
+    // Changing colour and wall height immediately refreshes the hover preview
+    ui.setSelectedColour(3);
+    expect(fake.lastSnapshot?.hoverPreview?.walls?.[0].colour).toBe(3);
+    ui.setWallHeight(3);
+    expect(fake.lastSnapshot?.hoverPreview?.walls).toHaveLength(3);
+
+    // Stepping activeY refreshes the preview on the new Y plane
+    ui.keyDown({ key: 'PageUp' });
+    expect(fake.lastSnapshot?.hoverPreview?.walls?.map((w) => w.face.y)).toEqual([1, 2, 3]);
+
+    // Leaving canvas (e.g. hovering toolbar or outside browser viewport) clears stale hover,
+    // and changing colour while off-canvas + re-entering immediately restores it with new colour
+    ui.mouseLeave();
+    expect(fake.lastSnapshot?.hoverPreview).toBeNull();
+    ui.setSelectedColour(5);
+    expect(fake.lastSnapshot?.hoverPreview).toBeNull();
+    ui.mouseEnter({ clientX: 410, clientY: 305, button: 0, shiftKey: false, ctrlKey: false });
+    expect(fake.lastSnapshot?.hoverPreview?.walls).toHaveLength(3);
+    expect(fake.lastSnapshot?.hoverPreview?.walls?.[0].colour).toBe(5);
+
+    // Finishing a wall drag keeps the hover highlight active immediately on mouseUp
+    ui.mouseDown({ clientX: 410, clientY: 305, button: 0, shiftKey: false, ctrlKey: false });
+    ui.mouseUp({ clientX: 410, clientY: 305, button: 0, shiftKey: false, ctrlKey: false });
+    expect(fake.lastSnapshot?.dragPreview).toBeNull();
+    expect(fake.lastSnapshot?.hoverPreview?.walls).toHaveLength(3);
+
+    // Switching back to select mode clears the hover highlight
+    ui.setEditMode('select');
+    expect(fake.lastSnapshot?.hoverPreview).toBeNull();
+
+    sm.dispose();
+    fake.dispose();
+  });
 });
