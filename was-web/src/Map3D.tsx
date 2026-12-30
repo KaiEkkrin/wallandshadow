@@ -986,7 +986,7 @@ function Map3D({ map }: IMap3DProps) {
           onChangeDisplaySettings={setDisplaySettings}
         />
         <TokenEditorModal
-          selectedColour={uiState.selectedColour}
+          selectedColour={Math.max(0, uiState.selectedColour)}
           show={uiState.showTokenEditor}
           adventureId={adventure?.id ?? map.adventureId}
           sizes={tokenSizes}
@@ -1000,7 +1000,7 @@ function Map3D({ map }: IMap3DProps) {
           handleSave={props => ui?.saveToken(props)}
         />
         <CharacterTokenEditorModal
-          selectedColour={uiState.selectedColour}
+          selectedColour={Math.max(0, uiState.selectedColour)}
           show={uiState.showCharacterTokenEditor}
           sizes={tokenSizes}
           token={tokenToEditProps}

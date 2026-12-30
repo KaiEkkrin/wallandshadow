@@ -35,11 +35,12 @@ import type {
   EditMode3D,
   VisionMode3D,
 } from '../../models/three3d/map3dStateMachine';
-
-const MIN_WALL_HEIGHT = 1;
-const MAX_WALL_HEIGHT = 6;
-const MIN_FLOOR_BRUSH_SIZE = 1;
-const MAX_FLOOR_BRUSH_SIZE = 5;
+import {
+  MAX_FLOOR_BRUSH_SIZE,
+  MAX_WALL_HEIGHT,
+  MIN_FLOOR_BRUSH_SIZE,
+  MIN_WALL_HEIGHT,
+} from '../../models/three3d/map3dUi';
 
 interface IModeButton3DProps<T extends string> {
   value: T;
@@ -293,7 +294,7 @@ function Map3DControls({
         <ButtonGroup className="Map-control" vertical>
           <OverlayTrigger
             placement="right"
-            overlay={<Tooltip id="map3d-wall-h-up-tooltip">Increase wall height</Tooltip>}
+            overlay={<Tooltip id="map3d-wall-h-up-tooltip">Increase wall height (X, ])</Tooltip>}
           >
             <Button
               variant="dark"
@@ -310,7 +311,7 @@ function Map3DControls({
           </Button>
           <OverlayTrigger
             placement="right"
-            overlay={<Tooltip id="map3d-wall-h-down-tooltip">Decrease wall height</Tooltip>}
+            overlay={<Tooltip id="map3d-wall-h-down-tooltip">Decrease wall height (Z, [)</Tooltip>}
           >
             <Button
               variant="dark"
@@ -329,7 +330,9 @@ function Map3DControls({
         <ButtonGroup className="Map-control" vertical>
           <OverlayTrigger
             placement="right"
-            overlay={<Tooltip id="map3d-floor-size-up-tooltip">Increase floor brush size</Tooltip>}
+            overlay={
+              <Tooltip id="map3d-floor-size-up-tooltip">Increase floor brush size (X, ])</Tooltip>
+            }
           >
             <Button
               variant="dark"
@@ -348,7 +351,9 @@ function Map3DControls({
           </Button>
           <OverlayTrigger
             placement="right"
-            overlay={<Tooltip id="map3d-floor-size-down-tooltip">Decrease floor brush size</Tooltip>}
+            overlay={
+              <Tooltip id="map3d-floor-size-down-tooltip">Decrease floor brush size (Z, [)</Tooltip>
+            }
           >
             <Button
               variant="dark"
@@ -409,8 +414,8 @@ function Map3DControls({
           overlay={
             <Tooltip id="map3d-camera-mode-tooltip">
               {isTopDown
-                ? 'Top-Down view (click for Diablo Persp)'
-                : 'Diablo Persp view (click for Top-Down)'}
+                ? 'Top-Down view (V for Diablo Persp)'
+                : 'Diablo Persp view (V for Top-Down)'}
             </Tooltip>
           }
         >
@@ -452,7 +457,7 @@ function Map3DControls({
       <ButtonGroup className="Map-control" vertical>
         <OverlayTrigger
           placement="right"
-          overlay={<Tooltip id="map3d-y-up-tooltip">Step Y-plane up (PageUp)</Tooltip>}
+          overlay={<Tooltip id="map3d-y-up-tooltip">Step Y-plane up (E, PageUp)</Tooltip>}
         >
           <Button
             variant="dark"
@@ -481,7 +486,7 @@ function Map3DControls({
         </OverlayTrigger>
         <OverlayTrigger
           placement="right"
-          overlay={<Tooltip id="map3d-y-down-tooltip">Step Y-plane down (PageDown)</Tooltip>}
+          overlay={<Tooltip id="map3d-y-down-tooltip">Step Y-plane down (Q, PageDown)</Tooltip>}
         >
           <Button
             variant="dark"
@@ -498,7 +503,7 @@ function Map3DControls({
         className="Map-control"
         id="map3dColourSelect"
         hidden={!canDoAnything}
-        includeNegative={true}
+        includeNegative={editMode === 'wall' || editMode === 'floor'}
         isVertical={true}
         selectedColour={selectedColour}
         setSelectedColour={setSelectedColour}

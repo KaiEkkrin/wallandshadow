@@ -108,11 +108,20 @@ type DragKind =
   | 'placeToken'
   | 'placeNote';
 
+export const MIN_WALL_HEIGHT = 1;
+export const MAX_WALL_HEIGHT = 6;
+export const MIN_FLOOR_BRUSH_SIZE = 1;
+export const MAX_FLOOR_BRUSH_SIZE = 5;
+
 const ROTATE_YAW_DEG_PER_PX = 0.35;
 const ROTATE_PITCH_DEG_PER_PX = 0.25;
 const ARROW_PAN_PX = 48;
 const WHEEL_ZOOM_SENSITIVITY = 0.001;
 const TOKEN_DRAG_THRESHOLD_PX = 5;
+
+function allowsEraserColour(mode: EditMode3D): boolean {
+  return mode === 'wall' || mode === 'floor';
+}
 
 export function createDefaultMap3DUiState(activeY = 0): Map3DUiState {
   return {
@@ -169,6 +178,7 @@ export class Map3DUi {
   private readonly _scratchNdc = new THREE.Vector2();
 
   private _state: Map3DUiState;
+  private _lastPaintColour = 0;
   private _dragKind: DragKind = 'none';
   private _lastClientX = 0;
   private _lastClientY = 0;
@@ -703,9 +713,11 @@ export class Map3DUi {
     if (e.key === 'Escape') {
       this._cancelActiveDrag();
       this._sm.clearSelection();
+      const safeColour = this._state.selectedColour < 0 ? this._lastPaintColour : this._state.selectedColour;
       this._changeState({
         ...this._state,
         editMode: 'select',
+        selectedColour: safeColour,
         showContextMenu: false,
         isDraggingView: false,
       });
@@ -716,22 +728,67 @@ export class Map3DUi {
       return;
     }
 
-    if (e.key === 'PageUp') {
+    const hasModifier = Boolean(e.ctrlKey || e.metaKey || e.altKey);
+
+    if (e.key === 'PageUp' || (!hasModifier && (e.key === 'e' || e.key === 'E'))) {
       if (this._dragKind !== 'none') return;
       e.preventDefault?.();
-      this._sm.stepActiveY(1);
-      this._changeState({ ...this._state, activeY: this._sm.activeY });
-      this._refreshHoverPreviewAtLastPointer();
+      this.stepActiveY(1);
       return;
     }
 
-    if (e.key === 'PageDown') {
+    if (e.key === 'PageDown' || (!hasModifier && (e.key === 'q' || e.key === 'Q'))) {
       if (this._dragKind !== 'none') return;
       e.preventDefault?.();
-      this._sm.stepActiveY(-1);
-      this._changeState({ ...this._state, activeY: this._sm.activeY });
-      this._refreshHoverPreviewAtLastPointer();
+      this.stepActiveY(-1);
       return;
+    }
+
+    if (!hasModifier && this._dragKind === 'none') {
+      const lower = e.key.toLowerCase();
+
+      if (lower === 'v') {
+        if (!e.repeat) {
+          this._sm.setCameraMode(
+            this._sm.cameraMode === 'top-down' ? 'diablo-persp' : 'top-down'
+          );
+          this._refreshHoverPreviewAtLastPointer();
+        }
+        return;
+      }
+
+      if (this._sm.seeEverything && allowsEraserColour(this._state.editMode)) {
+        if (lower === 'x' || e.key === ']') {
+          e.preventDefault?.();
+          this.stepBrushSize(1);
+          return;
+        }
+        if (lower === 'z' || e.key === '[') {
+          e.preventDefault?.();
+          this.stepBrushSize(-1);
+          return;
+        }
+        if (lower === 'd' || e.key === '`') {
+          if (!e.repeat) {
+            e.preventDefault?.();
+            this.toggleEraser();
+          }
+          return;
+        }
+        if (e.key >= '1' && e.key <= '6') {
+          const n = Number(e.key);
+          if (this._state.editMode === 'wall') {
+            e.preventDefault?.();
+            this.setWallHeight(n);
+            return;
+          }
+          if (this._state.editMode === 'floor' && n <= MAX_FLOOR_BRUSH_SIZE) {
+            e.preventDefault?.();
+            this.setFloorBrushSize(n);
+            return;
+          }
+        }
+      }
     }
 
     let dx = 0;
@@ -804,28 +861,66 @@ export class Map3DUi {
     if (editMode !== 'select') {
       this._sm.clearSelection();
     }
-    this._changeState({ ...this._state, editMode });
+    // Never let the negative "erase" colour fall through into non-paint modes (tokens/notes/select).
+    const nextColour =
+      !allowsEraserColour(editMode) && this._state.selectedColour < 0
+        ? this._lastPaintColour
+        : this._state.selectedColour;
+    this._changeState({ ...this._state, editMode, selectedColour: nextColour });
     this._refreshHoverPreviewAtLastPointer();
   }
 
   setSelectedColour(colour: number): void {
-    if (colour === this._state.selectedColour) return;
-    this._changeState({ ...this._state, selectedColour: colour });
+    const normalized = Math.trunc(colour);
+    if (normalized < 0 && !allowsEraserColour(this._state.editMode)) {
+      // Guard against negative colour leaking into token/note/select modes.
+      const fallback = this._lastPaintColour;
+      if (this._state.selectedColour !== fallback) {
+        this._changeState({ ...this._state, selectedColour: fallback });
+        this._refreshHoverPreviewAtLastPointer();
+      }
+      return;
+    }
+    if (normalized >= 0) {
+      this._lastPaintColour = normalized;
+    }
+    if (normalized === this._state.selectedColour) return;
+    this._changeState({ ...this._state, selectedColour: normalized });
     this._refreshHoverPreviewAtLastPointer();
   }
 
+  toggleEraser(): void {
+    if (!allowsEraserColour(this._state.editMode)) {
+      return;
+    }
+    if (this._state.selectedColour < 0) {
+      this.setSelectedColour(this._lastPaintColour);
+    } else {
+      this._lastPaintColour = this._state.selectedColour;
+      this.setSelectedColour(-1);
+    }
+  }
+
   setWallHeight(height: number): void {
-    const next = Math.max(1, Math.trunc(height));
+    const next = Math.max(MIN_WALL_HEIGHT, Math.min(MAX_WALL_HEIGHT, Math.trunc(height)));
     if (next === this._state.wallHeight) return;
     this._changeState({ ...this._state, wallHeight: next });
     this._refreshHoverPreviewAtLastPointer();
   }
 
   setFloorBrushSize(size: number): void {
-    const next = Math.max(1, Math.trunc(size));
+    const next = Math.max(MIN_FLOOR_BRUSH_SIZE, Math.min(MAX_FLOOR_BRUSH_SIZE, Math.trunc(size)));
     if (next === this._state.floorBrushSize) return;
     this._changeState({ ...this._state, floorBrushSize: next });
     this._refreshHoverPreviewAtLastPointer();
+  }
+
+  stepBrushSize(delta: number): void {
+    if (this._state.editMode === 'wall') {
+      this.setWallHeight(this._state.wallHeight + delta);
+    } else if (this._state.editMode === 'floor') {
+      this.setFloorBrushSize(this._state.floorBrushSize + delta);
+    }
   }
 
   setActiveY(y: number): void {
@@ -947,6 +1042,8 @@ export class Map3DUi {
   }
 
   modalClose(): void {
+    const safeColour =
+      this._state.selectedColour < 0 ? this._lastPaintColour : this._state.selectedColour;
     this._changeState({
       ...this._state,
       showSettingsModal: false,
@@ -960,6 +1057,7 @@ export class Map3DUi {
       noteToEditCell: undefined,
       tokensToDelete: [],
       editMode: 'select',
+      selectedColour: safeColour,
     });
   }
 

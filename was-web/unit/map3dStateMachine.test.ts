@@ -1931,4 +1931,98 @@ describe('Map3DUi — 2D-matched mouse & keyboard bindings', () => {
     expect(resolveSceneBackgroundHex3D('all')).toBe('#0c101a');
     expect(resolveSceneBackgroundHex3D('dim')).toBe('#0c101a');
   });
+
+  it('supports left-hand 3D editing keybindings (Q/E, Z/X, [/], 1-6, D/`, V) and prevents eraser colour fallthrough', () => {
+    const fake = createFakeDrawing();
+    const sm = new Map3DStateMachine({
+      map: makeMap({ ffa: false }),
+      uid: 'owner-1',
+      sendChanges: vi.fn().mockResolvedValue(undefined),
+      drawing: fake.drawing,
+    });
+    let uiState!: Map3DUiState;
+    const ui = new Map3DUi({
+      stateMachine: sm,
+      setState: (s) => {
+        uiState = s;
+      },
+      onError: vi.fn(),
+    });
+    uiState = ui.getState();
+
+    // Q / E step activeY down / up; Ctrl-modified keys are ignored
+    ui.keyDown({ key: 'e' });
+    expect(uiState.activeY).toBe(1);
+    ui.keyDown({ key: 'q' });
+    expect(uiState.activeY).toBe(0);
+    ui.keyDown({ key: 'e', ctrlKey: true });
+    expect(uiState.activeY).toBe(0);
+
+    // V toggles Diablo Persp <-> Top-Down (ignoring key repeat)
+    expect(sm.cameraMode).toBe('diablo-persp');
+    ui.keyDown({ key: 'v' });
+    expect(sm.cameraMode).toBe('top-down');
+    ui.keyDown({ key: 'v', repeat: true });
+    expect(sm.cameraMode).toBe('top-down');
+    ui.keyDown({ key: 'v' });
+    expect(sm.cameraMode).toBe('diablo-persp');
+
+    // Wall mode: Z/X, [/], 1-6 clamp height to 1..6
+    ui.mouseMove({ clientX: 400, clientY: 300, button: 0, shiftKey: false, ctrlKey: false });
+    ui.setEditMode('wall');
+    ui.keyDown({ key: 'x' });
+    expect(uiState.wallHeight).toBe(2);
+    ui.keyDown({ key: ']' });
+    expect(uiState.wallHeight).toBe(3);
+    ui.keyDown({ key: '6' });
+    expect(uiState.wallHeight).toBe(6);
+    ui.keyDown({ key: 'x' });
+    expect(uiState.wallHeight).toBe(6);
+    ui.keyDown({ key: 'z' });
+    expect(uiState.wallHeight).toBe(5);
+    ui.keyDown({ key: '[' });
+    expect(uiState.wallHeight).toBe(4);
+    ui.keyDown({ key: '1' });
+    expect(uiState.wallHeight).toBe(1);
+    ui.keyDown({ key: 'z' });
+    expect(uiState.wallHeight).toBe(1);
+
+    // Eraser toggle (D / `) defaults last paint colour to 0 and toggles cleanly
+    expect(uiState.selectedColour).toBe(0);
+    ui.keyDown({ key: 'd' });
+    expect(uiState.selectedColour).toBe(-1);
+    ui.keyDown({ key: 'd', repeat: true });
+    expect(uiState.selectedColour).toBe(-1);
+    ui.keyDown({ key: '`' });
+    expect(uiState.selectedColour).toBe(0);
+
+    // Selecting a custom colour, toggling eraser, then switching to token mode restores last paint colour (never -1!)
+    ui.setSelectedColour(4);
+    ui.keyDown({ key: 'd' });
+    expect(uiState.selectedColour).toBe(-1);
+    ui.setEditMode('token');
+    expect(uiState.selectedColour).toBe(4);
+    // Directly attempting to set -1 outside wall/floor mode is also rejected
+    ui.setSelectedColour(-1);
+    expect(uiState.selectedColour).toBe(4);
+
+    // Floor mode: shares Z/X, [/], 1-5 (clamped to 1..5; 6 ignored) and Escape exits eraser safely
+    ui.setEditMode('floor');
+    ui.keyDown({ key: 'x' });
+    expect(uiState.floorBrushSize).toBe(2);
+    ui.keyDown({ key: '5' });
+    expect(uiState.floorBrushSize).toBe(5);
+    ui.keyDown({ key: '6' });
+    expect(uiState.floorBrushSize).toBe(5);
+    ui.keyDown({ key: '[' });
+    expect(uiState.floorBrushSize).toBe(4);
+    ui.keyDown({ key: 'd' });
+    expect(uiState.selectedColour).toBe(-1);
+    ui.keyDown({ key: 'Escape' });
+    expect(uiState.editMode).toBe('select');
+    expect(uiState.selectedColour).toBe(4);
+
+    sm.dispose();
+    fake.dispose();
+  });
 });

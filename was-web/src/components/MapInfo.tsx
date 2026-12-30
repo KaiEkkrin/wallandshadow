@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 
-import { IPlayer, ITokenProperties, IMap, PresenceUserState } from '@wallandshadow/shared';
+import { IPlayer, ITokenProperties, IMap, PresenceUserState, is3DMapType } from '@wallandshadow/shared';
 import MapInfoCard from './MapInfoCard';
 import NetworkStatus, { INetworkStatusProps } from './NetworkStatus';
 import PlayerHelp from './PlayerHelp';
@@ -67,7 +67,10 @@ function MapInfo(props: IMapInfoProps) {
       <MapInfoCard title="Help" buttonContent={(
         <FontAwesomeIcon icon={faQuestion} color="white" />
       )}>
-        <PlayerHelp canDoAnything={props.canDoAnything} />
+        <PlayerHelp
+          canDoAnything={props.canDoAnything}
+          is3D={props.map !== undefined && is3DMapType(props.map.ty)}
+        />
       </MapInfoCard>
       <MapInfoCard title="Players" buttonContent={playerInfoButton}>
         <PlayerInfoList ownerUid={ownerUid} showNoTokenWarning={true} {...props} />
