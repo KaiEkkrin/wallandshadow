@@ -46,6 +46,7 @@ import {
 import {
   Map3DUi,
   type Map3DUiState,
+  isEditable3DEventTarget,
 } from '../src/models/three3d/map3dUi';
 
 function makeMap(overrides: Partial<IMap> = {}): IAdventureIdentified<IMap> {
@@ -2024,5 +2025,23 @@ describe('Map3DUi — 2D-matched mouse & keyboard bindings', () => {
 
     sm.dispose();
     fake.dispose();
+  });
+
+  it('does not treat toolbar radio/checkbox ToggleButton inputs as editable text targets', () => {
+    const makeEl = (tagName: string, typeAttr: string | null = null, editable = false) => ({
+      tagName,
+      isContentEditable: editable,
+      getAttribute: (name: string) => (name === 'type' ? typeAttr : null),
+    });
+
+    expect(isEditable3DEventTarget(makeEl('INPUT', 'radio'))).toBe(false);
+    expect(isEditable3DEventTarget(makeEl('INPUT', 'checkbox'))).toBe(false);
+    expect(isEditable3DEventTarget(makeEl('BUTTON'))).toBe(false);
+    expect(isEditable3DEventTarget(makeEl('INPUT', 'text'))).toBe(true);
+    expect(isEditable3DEventTarget(makeEl('INPUT', null))).toBe(true);
+    expect(isEditable3DEventTarget(makeEl('INPUT', 'number'))).toBe(true);
+    expect(isEditable3DEventTarget(makeEl('TEXTAREA'))).toBe(true);
+    expect(isEditable3DEventTarget(makeEl('SELECT'))).toBe(true);
+    expect(isEditable3DEventTarget(makeEl('DIV', null, true))).toBe(true);
   });
 });

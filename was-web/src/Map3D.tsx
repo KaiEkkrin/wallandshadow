@@ -73,6 +73,7 @@ import {
   type Map3DUiState,
   createDefaultMap3DUiState,
   isAny3DEditorOpen,
+  isEditable3DEventTarget,
 } from './models/three3d/map3dUi';
 import { logError } from './services/consoleLogger';
 
@@ -142,19 +143,6 @@ function toPositionedAnnotation(
     clientX: ndcX,
     clientY: ndcY,
   };
-}
-
-function isEditableEventTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) {
-    return false;
-  }
-  const tag = target.tagName;
-  return (
-    tag === 'INPUT' ||
-    tag === 'TEXTAREA' ||
-    tag === 'SELECT' ||
-    target.isContentEditable
-  );
 }
 
 export interface IMap3DProps {
@@ -683,6 +671,14 @@ function Map3D({ map }: IMap3DProps) {
     if (e.button === 1) {
       e.preventDefault();
     }
+    // Blur any previously focused toolbar control (e.g. radio ToggleButton or stepper button)
+    // so clicking back onto the map returns keyboard focus cleanly to map shortcuts.
+    if (
+      document.activeElement instanceof HTMLElement &&
+      document.activeElement !== document.body
+    ) {
+      document.activeElement.blur();
+    }
     const activeUi = uiRef.current;
     if (!activeUi) {
       return;
@@ -785,7 +781,7 @@ function Map3D({ map }: IMap3DProps) {
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (isEditableEventTarget(e.target)) {
+      if (isEditable3DEventTarget(e.target)) {
         return;
       }
       if (e.key === 'Escape') {
@@ -796,7 +792,7 @@ function Map3D({ map }: IMap3DProps) {
     };
 
     const handleKeyUp = (e: KeyboardEvent) => {
-      if (isEditableEventTarget(e.target)) {
+      if (isEditable3DEventTarget(e.target)) {
         return;
       }
       const allowAll = smRef.current?.seeEverything ?? false;

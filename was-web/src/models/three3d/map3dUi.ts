@@ -154,6 +154,43 @@ export function createDefaultMap3DUiState(activeY = 0): Map3DUiState {
   };
 }
 
+const NON_TEXT_INPUT_TYPES = new Set([
+  'button',
+  'checkbox',
+  'color',
+  'file',
+  'hidden',
+  'image',
+  'radio',
+  'reset',
+  'submit',
+]);
+
+export function isEditable3DEventTarget(target: unknown): boolean {
+  if (target === null || typeof target !== 'object') {
+    return false;
+  }
+  if ('isContentEditable' in target && target.isContentEditable === true) {
+    return true;
+  }
+  if (!('tagName' in target) || typeof target.tagName !== 'string') {
+    return false;
+  }
+  const tag = target.tagName.toUpperCase();
+  if (tag === 'TEXTAREA' || tag === 'SELECT') {
+    return true;
+  }
+  if (tag === 'INPUT') {
+    const rawType =
+      'getAttribute' in target && typeof target.getAttribute === 'function'
+        ? target.getAttribute('type')
+        : null;
+    const inputType = typeof rawType === 'string' ? rawType.toLowerCase() : 'text';
+    return !NON_TEXT_INPUT_TYPES.has(inputType);
+  }
+  return false;
+}
+
 export function isAny3DEditorOpen(state: Map3DUiState): boolean {
   return (
     state.showSettingsModal ||
