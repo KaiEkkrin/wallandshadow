@@ -531,9 +531,24 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
   });
 
   // Surface-shading analytical Grid-DDA visibility test for normal-offset surface fragments.
-  // Fragments are already pushed +0.025 along their surface normal into their own open cell,
-  // so using a tight 0.002 pull-back avoids coplanar self-hits while blocking dark-side wall
-  // corners & floor seams with zero light seepage.
+  //
+  // Why separate from `traceDdaVisible`:
+  // - `traceDdaVisible` uses `dist - 0.015` to match CPU `traceRayDda3D` bit-for-bit on cell-center
+  //   semantic parity probes.
+  // - Surface fragments in `makeSwitchableMaterial` are already pushed `+0.025 * normalWorld` into
+  //   their own open cell, whereas visual wall/floor thickness is `WALL_THICKNESS = 0.08`
+  //   (`HALF_THICKNESS = 0.04`). Using a tight `0.002` pull-back avoids coplanar self-hits while
+  //   blocking dark-side wall/floor seams (`0.04` past the zero-thickness DDA plane).
+  //
+  // Future polish note (eliminating the last few awkward-angle / top-down seam pixels):
+  // - `wallBoxJoint` and `floorBoxJoint` corner boxes straddle integer grid planes (`k ± 0.04`),
+  //   so a tiny sliver on the dark half of a corner joint within `0.002` of `k` — or a grazing
+  //   1-pixel T-junction between disjoint panel and joint boxes — can still occasionally leak a
+  //   few pixels in top-down views. Future candidates to make seams 100% airtight:
+  //   1. Clip or bias joint-fragment `samplePos` slightly inward away from the straddled plane,
+  //      or drop the `0.002` pull-back to `0.0` (safe because `+0.025 * n` already clears own plane).
+  //   2. Check diagonal-corner tie-breaking in `traceDdaHitDistEx` when `|tMaxX - tMaxZ| < eps`
+  //      (conservatively test both orthogonal faces on near-simultaneous corner crossings).
   const traceDdaSurfaceVisible = Fn(([rawOrigin, target]: [Vec3Node, Vec3Node]) => {
     const origin = rawOrigin.add(vec3(DDA_ORIGIN_BIAS_X, DDA_ORIGIN_BIAS_Y, DDA_ORIGIN_BIAS_Z));
     const delta = target.sub(origin);
@@ -649,15 +664,65 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
     return vec2(minD, maxD);
   });
 
-  // Hybrid Octahedral-Accelerated Analytical Grid-DDA soft LoS for 1 observer:
-  // - Back-facing surfaces (`dot(n, eye - pos) < -0.01`): immediate 0.0 early-out (0 lookups).
-  // - Deep lit / deep umbra (~95%+ of screen pixels): resolved directly from the cached 512×512
-  //   octahedral atlas using planar depth extrapolation + conservative inner/outer guard probes
-  //   (zero DDA rays, full 60 FPS!).
-  // - Silhouette / penumbra band (~1–5% of pixels, plus any dark-side wall seam): runs exact
-  //   IGN-rotated eye-disk analytical Grid-DDA (`traceDdaSurfaceVisible`) directly against
-  //   `uOccTex`, yielding infinitely crisp/smooth long shadows with zero octahedral staircasing
-  //   and zero light seepage through adjoining wall seams.
+  // ============================================================================
+  // Hybrid Octahedral-Accelerated Analytical Grid-DDA Soft LoS (1 observer)
+  // ============================================================================
+  //
+  // Problem solved:
+  // Pure 512×512 NearestFilter octahedral shadow maps suffer from two classic artifacts:
+  //   1. Jagged long-shadow staircases — octahedral mapping folds at 45° along the `y = 0`
+  //      equator (precisely where long horizontal floor shadows live), so stretched texels
+  //      form sawtooth steps on distant shadows even under PCSS.
+  //   2. Seam seepage — ray-direction perturbation at the receiver + `-0.03` ray-depth bias
+  //      blurs across thin zero-thickness wall planes and pulls dark-side fragments through
+  //      wall/floor corners.
+  //
+  // Why this hybrid works uniquely well here:
+  // Unlike rasterized-mesh engines (which need hardware RT to trace analytical rays), our
+  // occluders already live in `uOccTex` and `traceDdaSurfaceVisible` runs in the same shader.
+  // We therefore use the cached 512×512 octahedral atlas as a *conservative empty/umbra
+  // acceleration structure* and run exact analytical Grid-DDA *only* on silhouette/penumbra
+  // pixels (~1–5% of the viewport), keeping 60 FPS while achieving infinite shadow-edge
+  // resolution at any cast distance:
+  //
+  //   Stage 0 — Back-face early-out (`dot(surfNormal, -dir) <= -0.01`, skipped when
+  //             `useNormalCheck < 0.5` for upper-ledge floor visibility). Zero texture reads.
+  //
+  //   Stage 1 (Fast Path 1 — Unambiguously Lit, 0 DDA rays):
+  //             Check the center 2×2 octahedral texel quad (`sampleOctAtlasQuadMinMax`). If
+  //             all 4 texels clear `dist - 0.008`, verify two conservative probe rings:
+  //               - Inner diagonal ring (`HYBRID_INNER_PROBE_ANG = 0.016 rad`, ~2.5–3 texels)
+  //                 catches mid/distant narrow walls (`width >= 1/b >> R_EYE/b`) that a wide
+  //                 outer probe could skip over.
+  //               - Outer cardinal ring (`HYBRID_OUTER_PROBE_ANG = 0.11 rad >= R_EYE / 0.45`)
+  //                 catches wide penumbrae cast by close doorway jambs (`b ≈ 0.5`).
+  //             Each probe compares against `expectedPlaneDist(pDir)`, which extrapolates
+  //             depth along the receiver's local surface plane (`signedPlane / dot(pDir, n)`,
+  //             clamped to `<= dist`) so grazing floors and walls do not self-flag as blockers.
+  //             If an outer probe spots a blocker at `minBlocker`, we compute the physical
+  //             penumbra half-angle `neededAng = R_EYE * (dist - b) / (b * dist) + margin`:
+  //             when `neededAng <= HYBRID_INNER_PROBE_ANG`, the already-clear inner ring
+  //             proves this pixel is outside the penumbra (immediate `1.0` exit); otherwise
+  //             a tight 4-tap check at `neededAng` prunes pixels outside close-blocker cones.
+  //
+  //   Stage 2 (Fast Path 2 — Unambiguously Umbra, 0 DDA rays):
+  //             When all 4 center quad texels hit `< dist - 0.055`, compute `neededAng` from
+  //             `bMin = quadRange.x` and test an 8-probe octagon (4 cardinal + 4 diagonal)
+  //             at `neededAng`. If all 8 hit `< expectedPlaneDist(pDir) - 0.055`, no eye-disk
+  //             ray can clear the occluder -> immediate `0.0` exit.
+  //
+  //   Stage 3 (Exact Boundary / Penumbra Pass — ~1–5% of pixels):
+  //             Evaluate `HYBRID_DDA_TAP_COUNT` (13) interleaved-gradient-noise (IGN) rotated
+  //             Vogel-disk offsets around the *observer eye* (`radius = HYBRID_EYE_RADIUS = 0.045`,
+  //             strictly inside both 0.50 horizontal and 0.35 vertical cell clearances so no
+  //             ray ever originates across a wall or floor), tracing exact analytical Grid-DDA
+  //             (`traceDdaSurfaceVisible`) to the fragment's normal-offset `targetVar`.
+  //             Perturbing the eye rather than the receiver direction guarantees zero penumbra
+  //             bleed around enclosed wall corners.
+  //
+  // WGSL / WebGL2 portability invariants:
+  // - Every `texture()` / `.sample()` inside non-uniform `If`/`Loop` uses `.level(mipZero)`.
+  // - Outer variables read/written inside `If`/`Loop` are materialized via `.toVar()`.
   const sampleOctahedralViewerSoftLos = Fn(
     ([viewerIdxF, viewerEye, samplePos, surfNormal, useNormalCheck]: [
       FloatNode,

@@ -25,6 +25,7 @@ import { CameraController3D } from '../src/models/three3d/camera3d';
 import { DEFAULT_DISPLAY_SETTINGS_3D, type DisplaySettings3D } from '../src/models/three3d/displaySettings3d';
 import {
   filterVisibleTokensForLos3D,
+  resolveSceneBackgroundHex3D,
   type Drawing3DMarqueeRect,
   type Drawing3DPreviewState,
   type Drawing3DSnapshot,
@@ -1923,5 +1924,11 @@ describe('Map3DUi — 2D-matched mouse & keyboard bindings', () => {
 
     sm.dispose();
     fake.dispose();
+  });
+
+  it('uses pitch-black scene background in strict LoS mode so hidden floor holes never leak', () => {
+    expect(resolveSceneBackgroundHex3D('los')).toBe('#000000');
+    expect(resolveSceneBackgroundHex3D('all')).toBe('#0c101a');
+    expect(resolveSceneBackgroundHex3D('dim')).toBe('#0c101a');
   });
 });

@@ -212,6 +212,21 @@ const DEFAULT_FLOOR_HEX = '#3b4252';
 const INVALID_PREVIEW_HEX = '#f43f5e';
 const SCENE_BG_DEFAULT_HEX = '#0c101a';
 const SCENE_BG_BLACK_HEX = '#000000';
+
+/**
+ * Resolves the 3D scene clear colour for the active LoS mode.
+ *
+ * In strict player LoS (`losMode === 'los'`, including owner/FFA group-vision preview),
+ * unseen geometry renders pitch black (`#000000`). Keeping the void background `#000000`
+ * as well ensures hidden floor holes behind walls and unseen walls/islands on floor-less
+ * maps never leak their silhouette against a lighter navy backdrop.
+ *
+ * In builder modes (`'all'` and `'dim'`), the dark-navy `#0c101a` void stays distinct
+ * from dimmed (`0.25`) out-of-LoS floors so authors can clearly spot holes and map edges.
+ */
+export function resolveSceneBackgroundHex3D(losMode: Drawing3DLosMode): string {
+  return losMode === 'los' ? SCENE_BG_BLACK_HEX : SCENE_BG_DEFAULT_HEX;
+}
 const ERROR_FLASH_DURATION_MS = 480;
 const ERROR_FLASH_HEX = 0xef4444;
 const DEFAULT_FLOOR_SLAB_HEIGHT = WALL_THICKNESS - 0.004;
@@ -1556,14 +1571,11 @@ export class Drawing3D {
       this._octAtlasDirty = true;
     }
 
-    // A player with zero assigned tokens in strict LoS mode sees solid black (#000000),
-    // avoiding any dark-navy background contrast against black unlit geometry.
+    // In strict LoS mode, match the void clear colour to pitch-black umbra (#000000) so
+    // hidden floor holes behind walls and unseen geometry on floor-less maps never leak
+    // against a dark-navy background (and players with zero tokens see solid black).
     if (this._scene && this._scene.background instanceof THREE.Color) {
-      const targetBg =
-        snapshot.losMode === 'los' && activeViewerCount === 0
-          ? SCENE_BG_BLACK_HEX
-          : SCENE_BG_DEFAULT_HEX;
-      this._scene.background.set(targetBg);
+      this._scene.background.set(resolveSceneBackgroundHex3D(snapshot.losMode));
     }
   }
 
