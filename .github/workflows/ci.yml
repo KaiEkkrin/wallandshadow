@@ -26,6 +26,12 @@ on:
         default: false
         type: boolean
 
+# Cancel superseded runs when new commits are pushed to the same PR.
+# Falls back to github.run_id for workflow_call runs so deploys never cancel each other.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 # Least-privilege permissions: only read access to repository contents
 # See: https://docs.github.com/en/actions/security-guides/automatic-token-authentication
 permissions:

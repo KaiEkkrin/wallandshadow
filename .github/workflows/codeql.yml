@@ -23,6 +23,12 @@ on:
     - cron: "17 6 * * 1"   # Mondays 06:17 UTC
   workflow_dispatch:
 
+# Cancel superseded runs when new commits are pushed to the same PR.
+# Falls back to github.run_id for push/schedule/dispatch runs so main scans never cancel each other.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 permissions: {}
 
 jobs:
