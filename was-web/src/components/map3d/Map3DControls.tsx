@@ -12,6 +12,7 @@ import {
   faBezierCurve,
   faCog,
   faCube,
+  faDiamond,
   faDotCircle,
   faEye,
   faLayerGroup,
@@ -226,7 +227,13 @@ function Map3DControls({
           value="floor"
           idPrefix="map3d-mode"
           name="map3d-edit-mode"
-          icon={<FontAwesomeIcon icon={faSquare} color="white" />}
+          icon={
+            <FontAwesomeIcon
+              icon={faDiamond}
+              color="white"
+              style={{ transform: 'scale(1.08, 0.66)' }}
+            />
+          }
           mode={editMode}
           setMode={setEditMode}
         >
