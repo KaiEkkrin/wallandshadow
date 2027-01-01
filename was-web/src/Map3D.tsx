@@ -1036,6 +1036,7 @@ function Map3D({ map }: IMap3DProps) {
         <LightEditor3D
           show={uiState.showLightEditor}
           light={uiState.lightToEdit}
+          defaultColour={Math.max(0, uiState.selectedColour)}
           handleClose={() => ui?.closeLightEditor()}
           handleDelete={() => ui?.deleteLightEdit()}
           handleSave={(colour, radius) => ui?.saveLightEdit(colour, radius)}
@@ -1050,10 +1051,12 @@ function Map3D({ map }: IMap3DProps) {
           tokens={uiState.contextMenuTokens}
           note={uiState.contextMenuNote}
           light={uiState.contextMenuLight}
+          canAddLight={uiState.contextMenuLightAnchor !== undefined}
           canDoAnything={canDoAnything}
           editToken={id => ui?.editToken(id)}
           editCharacterToken={id => ui?.editToken(id, true)}
           editNote={() => ui?.editNote()}
+          addLight={() => ui?.addLight()}
           editLight={light => ui?.openLightEditor(light)}
           targetCameraHere={handleTargetHere}
           setEditMode={mode => ui?.setEditMode(mode)}

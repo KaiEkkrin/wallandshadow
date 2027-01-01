@@ -7,10 +7,10 @@ import ListGroup from 'react-bootstrap/ListGroup';
 import {
   faBezierCurve,
   faCrosshairs,
+  faDiamond,
   faLightbulb,
   faMapMarker,
   faPlus,
-  faSquare,
   faUser,
 } from '@fortawesome/free-solid-svg-icons';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
@@ -45,10 +45,12 @@ export interface IMap3DContextMenuProps {
   tokens: IToken3D[];
   note: IAnnotation3D | undefined;
   light: ILight3D | undefined;
+  canAddLight: boolean;
   canDoAnything: boolean;
   editToken: (id: string | undefined) => void;
   editCharacterToken: (id: string | undefined) => void;
   editNote: () => void;
+  addLight: () => void;
   editLight: (light: ILight3D) => void;
   targetCameraHere: () => void;
   setEditMode: (mode: EditMode3D) => void;
@@ -64,10 +66,12 @@ function Map3DContextMenu({
   tokens,
   note,
   light,
+  canAddLight,
   canDoAnything,
   editToken,
   editCharacterToken,
   editNote,
+  addLight,
   editLight,
   targetCameraHere,
   setEditMode,
@@ -110,6 +114,11 @@ function Map3DContextMenu({
     editNote();
     hide();
   }, [editNote, hide]);
+
+  const handleAddLight = useCallback(() => {
+    addLight();
+    hide();
+  }, [addLight, hide]);
 
   const handleEditLight = useCallback(() => {
     if (light !== undefined) {
@@ -178,6 +187,13 @@ function Map3DContextMenu({
           {noteLabel}
         </Map3DContextMenuItem>
         <Map3DContextMenuItem
+          visible={canDoAnything && light === undefined && canAddLight}
+          onClick={handleAddLight}
+        >
+          <FontAwesomeIcon className="me-2" icon={faLightbulb} color="white" />
+          Add light
+        </Map3DContextMenuItem>
+        <Map3DContextMenuItem
           visible={canDoAnything && light !== undefined}
           onClick={handleEditLight}
         >
@@ -193,7 +209,12 @@ function Map3DContextMenu({
           Paint <u>w</u>alls
         </Map3DContextMenuItem>
         <Map3DContextMenuItem visible={canDoAnything} onClick={handlePaintFloors}>
-          <FontAwesomeIcon className="me-2" icon={faSquare} color="white" />
+          <FontAwesomeIcon
+            className="me-2"
+            icon={faDiamond}
+            color="white"
+            style={{ transform: 'scale(1.08, 0.66)' }}
+          />
           Paint <u>f</u>loors
         </Map3DContextMenuItem>
       </ListGroup>

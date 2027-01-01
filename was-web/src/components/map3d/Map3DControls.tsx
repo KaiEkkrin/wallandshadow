@@ -420,7 +420,9 @@ function Map3DControls({
           placement="right"
           overlay={
             <Tooltip id="map3d-reset-tooltip">
-              Reset the map view to <u>o</u>rigin
+              {canDoAnything
+                ? <>Reset the map view to <u>o</u>rigin</>
+                : <>Centre on next token or reset to <u>o</u>rigin</>}
             </Tooltip>
           }
         >
