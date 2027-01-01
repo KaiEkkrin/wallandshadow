@@ -2880,3 +2880,158 @@ describe('3D placed lights & neutral grey Y=0 floor restore', () => {
     fake.dispose();
   });
 });
+
+describe('Map3DStateMachine — beginBatch / endBatch', () => {
+  it('replaying 10 incremental Changes3D envelopes inside a batch invokes drawing.syncScene() once on endBatch()', () => {
+    const fake = createFakeDrawing();
+    const sm = new Map3DStateMachine({
+      map: makeMap(),
+      uid: 'owner-1',
+      sendChanges: vi.fn().mockResolvedValue(undefined),
+      drawing: fake.drawing,
+    });
+
+    // Clear initial constructor/setDrawing snapshot and record subsequent state$ emissions
+    fake.snapshots.length = 0;
+    const emitted: Map3DStateSnapshot[] = [];
+    const sub = sm.state$.subscribe((s) => emitted.push(s));
+    emitted.length = 0; // discard ReplaySubject initial replay
+
+    sm.beginBatch();
+    for (let i = 0; i < 10; i++) {
+      const inc: Changes3D = {
+        v: CHANGES_3D_VERSION,
+        chs: [
+          createFace3DAdd({
+            position: { x: i, y: 0, z: 0, face: 'f0' },
+            colour: 1,
+            kind: 'solid',
+          }),
+        ],
+        incremental: true,
+        resync: false,
+        user: 'owner-1',
+      };
+      expect(sm.applyIncomingChanges(inc)).toBe(true);
+    }
+
+    // Still inside batch: zero syncScene calls and zero intermediate state$ emissions
+    expect(fake.snapshots).toHaveLength(0);
+    expect(emitted).toHaveLength(0);
+
+    sm.endBatch();
+
+    expect(fake.snapshots).toHaveLength(1);
+    expect(fake.lastSnapshot?.faces).toHaveLength(10);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0].objectCount).toBe(10);
+
+    sub.unsubscribe();
+    sm.dispose();
+    fake.dispose();
+  });
+
+  it('calling beginBatch/endBatch on an empty map retains clean state without extra sync', () => {
+    const fake = createFakeDrawing();
+    const sm = new Map3DStateMachine({
+      map: makeMap(),
+      uid: 'owner-1',
+      sendChanges: vi.fn().mockResolvedValue(undefined),
+      drawing: fake.drawing,
+    });
+
+    // Constructor already emitted empty state and pushed initial snapshot once
+    expect(fake.snapshots).toHaveLength(1);
+    fake.snapshots.length = 0;
+
+    sm.beginBatch();
+    sm.endBatch();
+
+    expect(sm.snapshot.objectCount).toBe(0);
+    expect(sm.snapshot.tokens).toEqual([]);
+    expect(fake.lastSnapshot?.faces).toEqual([]);
+    expect(fake.snapshots).toHaveLength(0);
+
+    // Subsequent changes outside a batch still sync immediately
+    const ok = sm.applyIncomingChanges({
+      v: CHANGES_3D_VERSION,
+      chs: [createToken3DAdd(makeToken('t1', { kind: 'cell', x: 0, y: 0, z: 0 }))],
+      incremental: true,
+      resync: false,
+      user: 'owner-1',
+    });
+    expect(ok).toBe(true);
+    expect(fake.snapshots).toHaveLength(1);
+    expect(fake.lastSnapshot?.tokens).toHaveLength(1);
+
+    sm.dispose();
+    fake.dispose();
+  });
+
+  it('clearTracker() mid-batch defers sync and pushes clean post-reset state on endBatch() even with 0 rows', () => {
+    const fake = createFakeDrawing();
+    const sm = new Map3DStateMachine({
+      map: makeMap(),
+      uid: 'owner-1',
+      sendChanges: vi.fn().mockResolvedValue(undefined),
+      drawing: fake.drawing,
+    });
+
+    sm.applyIncomingChanges(
+      makeBaseChanges([
+        createFace3DAdd({ position: { x: 1, y: 0, z: 0, face: 'f0' }, colour: 2, kind: 'solid' }),
+        createToken3DAdd(makeToken('t1', { kind: 'cell', x: 0, y: 0, z: 0 })),
+      ])
+    );
+    expect(sm.snapshot.objectCount).toBe(2);
+    fake.snapshots.length = 0;
+
+    sm.beginBatch();
+    sm.clearTracker();
+    // Must not push intermediate blank scene before endBatch()
+    expect(fake.snapshots).toHaveLength(0);
+    sm.endBatch();
+
+    expect(fake.snapshots).toHaveLength(1);
+    expect(fake.lastSnapshot?.faces).toEqual([]);
+    expect(fake.lastSnapshot?.tokens).toEqual([]);
+    expect(sm.snapshot.objectCount).toBe(0);
+
+    sm.dispose();
+    fake.dispose();
+  });
+
+  it('nested beginBatch/endBatch only pushes once when outermost batch finishes', () => {
+    const fake = createFakeDrawing();
+    const sm = new Map3DStateMachine({
+      map: makeMap(),
+      uid: 'owner-1',
+      sendChanges: vi.fn().mockResolvedValue(undefined),
+      drawing: fake.drawing,
+    });
+    fake.snapshots.length = 0;
+
+    sm.beginBatch();
+    sm.beginBatch();
+    sm.applyIncomingChanges({
+      v: CHANGES_3D_VERSION,
+      chs: [createToken3DAdd(makeToken('t1', { kind: 'cell', x: 0, y: 0, z: 0 }))],
+      incremental: true,
+      resync: false,
+      user: 'owner-1',
+    });
+    sm.endBatch();
+    expect(fake.snapshots).toHaveLength(0);
+
+    sm.endBatch();
+    expect(fake.snapshots).toHaveLength(1);
+    expect(fake.lastSnapshot?.tokens).toHaveLength(1);
+
+    // Extra unbalanced endBatch() is a safe no-op
+    sm.endBatch();
+    expect(fake.snapshots).toHaveLength(1);
+
+    sm.dispose();
+    fake.dispose();
+  });
+});

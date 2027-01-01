@@ -54,6 +54,8 @@ function setupWatch(
   onNext = vi.fn<(chs: Changes3D) => void>(),
   onError = vi.fn<(err: Error) => void>(),
   onSubscribed = vi.fn<() => void>(),
+  onSnapshotStart = vi.fn<() => void>(),
+  onSnapshotComplete = vi.fn<() => void>(),
 ) {
   let handlers: SubscriptionHandlers | undefined;
   subscribeMock.mockImplementation((_scope: string, _id: string, h: SubscriptionHandlers) => {
@@ -62,9 +64,16 @@ function setupWatch(
   });
 
   const live = new HonoLiveData(makeApiClient(), vi.fn());
-  const stop = live.watchMapChanges3D('map-1', onNext, onError, onSubscribed);
+  const stop = live.watchMapChanges3D(
+    'map-1',
+    onNext,
+    onError,
+    onSubscribed,
+    onSnapshotStart,
+    onSnapshotComplete,
+  );
   if (!handlers) throw new Error('expected subscribe handlers to be captured');
-  return { live, stop, handlers, onNext, onError, onSubscribed };
+  return { live, stop, handlers, onNext, onError, onSubscribed, onSnapshotStart, onSnapshotComplete };
 }
 
 beforeEach(() => {
@@ -195,5 +204,65 @@ describe('HonoLiveData 3D methods', () => {
 
     expect(sendMapChangeMock).toHaveBeenCalledTimes(1);
     expect(sendMapChangeMock).toHaveBeenCalledWith('adv-1', 'map-1', changes);
+  });
+
+  test('watchMapChanges3D calls onSnapshotStart before replaying data.changes and onSnapshotComplete after', () => {
+    const ctx = setupWatch();
+    const base = makeChanges3D({ incremental: false });
+    const inc = makeChanges3D({ incremental: true, user: 'user-2' });
+
+    ctx.handlers.onSnapshot({ changes: [base, inc], lastSeq: '2', full: true });
+
+    expect(ctx.onSnapshotStart).toHaveBeenCalledTimes(1);
+    expect(ctx.onSnapshotComplete).toHaveBeenCalledTimes(1);
+    expect(ctx.onSnapshotStart.mock.invocationCallOrder[0])
+      .toBeLessThan(ctx.onNext.mock.invocationCallOrder[0]);
+    expect(ctx.onNext.mock.invocationCallOrder[1])
+      .toBeLessThan(ctx.onSnapshotComplete.mock.invocationCallOrder[0]);
+  });
+
+  test('watchMapChanges3D calls onSnapshotStart and onSnapshotComplete when snapshot data.changes is empty', () => {
+    const ctx = setupWatch();
+
+    ctx.handlers.onSnapshot({ changes: [], lastSeq: null, full: true });
+
+    expect(ctx.onNext).not.toHaveBeenCalled();
+    expect(ctx.onSnapshotStart).toHaveBeenCalledTimes(1);
+    expect(ctx.onSnapshotComplete).toHaveBeenCalledTimes(1);
+    expect(ctx.onSnapshotStart.mock.invocationCallOrder[0])
+      .toBeLessThan(ctx.onSnapshotComplete.mock.invocationCallOrder[0]);
+  });
+
+  test('watchMapChanges3D calls onSnapshotStart and onSnapshotComplete when snapshot contains only incremental rows', () => {
+    const ctx = setupWatch();
+    const inc1 = makeChanges3D({ incremental: true, user: 'user-1' });
+    const inc2 = makeChanges3D({ incremental: true, user: 'user-2' });
+
+    ctx.handlers.onSnapshot({ changes: [inc1, inc2], lastSeq: '2', full: false });
+
+    expect(ctx.onSnapshotStart).toHaveBeenCalledTimes(1);
+    expect(ctx.onNext).toHaveBeenCalledTimes(2);
+    expect(ctx.onSnapshotComplete).toHaveBeenCalledTimes(1);
+    expect(ctx.onSnapshotStart.mock.invocationCallOrder[0])
+      .toBeLessThan(ctx.onNext.mock.invocationCallOrder[0]);
+    expect(ctx.onNext.mock.invocationCallOrder[1])
+      .toBeLessThan(ctx.onSnapshotComplete.mock.invocationCallOrder[0]);
+  });
+
+  test('watchMapChanges3D skips snapshot hooks on malformed frame and still fires onSnapshotComplete if onNext throws', () => {
+    const ctx = setupWatch();
+
+    ctx.handlers.onSnapshot({ notChanges: [] });
+    expect(ctx.onSnapshotStart).not.toHaveBeenCalled();
+    expect(ctx.onSnapshotComplete).not.toHaveBeenCalled();
+
+    ctx.onNext.mockImplementationOnce(() => {
+      throw new Error('replay boom');
+    });
+    expect(() =>
+      ctx.handlers.onSnapshot({ changes: [makeChanges3D()], lastSeq: '1', full: true })
+    ).toThrow('replay boom');
+    expect(ctx.onSnapshotStart).toHaveBeenCalledTimes(1);
+    expect(ctx.onSnapshotComplete).toHaveBeenCalledTimes(1);
   });
 });

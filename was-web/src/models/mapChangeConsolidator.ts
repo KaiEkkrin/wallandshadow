@@ -126,10 +126,13 @@ export function watchChanges3DAndConsolidate(
   onNext: (chs: Changes3D) => boolean,
   onReset: () => void,
   onError?: ((message: string, ...params: unknown[]) => void) | undefined,
-  resyncIntervalMillis?: number | undefined
+  resyncIntervalMillis?: number | undefined,
+  onSnapshotStart?: () => void,
+  onSnapshotComplete?: () => void,
 ): (() => void) | undefined {
   return watchChangesGeneric(
-    (l, id, next, err, subscribed) => l.watchMapChanges3D(id, next, err, subscribed),
+    (l, id, next, err, subscribed) =>
+      l.watchMapChanges3D(id, next, err, subscribed, onSnapshotStart, onSnapshotComplete),
     live, api, adventureId, mapId, onNext, onReset, onError, resyncIntervalMillis,
   );
 }

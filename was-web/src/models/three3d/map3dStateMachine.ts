@@ -138,6 +138,7 @@ export interface IDrawing3DLike {
   ): void;
   getViewportRect(): DOMRect | null;
   applyDisplaySettings?(settings: DisplaySettings3D): void;
+  warmupAndRenderFirstFrame?(): Promise<void>;
 }
 
 export interface Map3DStateMachineOptions {
@@ -373,6 +374,8 @@ export class Map3DStateMachine {
 
   private _snapshot: Map3DStateSnapshot;
   private _isDisposed = false;
+  private _batchDepth = 0;
+  private _batchDirty = false;
 
   constructor(options: Map3DStateMachineOptions) {
     if (!is3DMapType(options.map.record.ty)) {
@@ -661,6 +664,29 @@ export class Map3DStateMachine {
     return this._computeLosSelection().losMode === 'los';
   }
 
+  beginBatch(): void {
+    this._batchDepth += 1;
+  }
+
+  endBatch(): void {
+    if (this._batchDepth <= 0) {
+      this._batchDepth = 0;
+      return;
+    }
+    this._batchDepth -= 1;
+    if (this._batchDepth > 0) {
+      return;
+    }
+    if (this._batchDirty) {
+      this._batchDirty = false;
+      if (!this._isDisposed) {
+        this._pruneSelection();
+        this._resolveSpritesForCurrentTokens();
+        this._emitStateAndSync();
+      }
+    }
+  }
+
   applyIncomingChanges(chs: Changes3D): boolean {
     const prevPolicy = this._userPolicy;
     const isBase = !chs.incremental;
@@ -683,6 +709,11 @@ export class Map3DStateMachine {
       return false;
     }
 
+    if (this._batchDepth > 0) {
+      this._batchDirty = true;
+      return true;
+    }
+
     this._pruneSelection();
     this._resolveSpritesForCurrentTokens();
     this._emitStateAndSync();
@@ -694,6 +725,10 @@ export class Map3DStateMachine {
     this._selectedTokenIds = [];
     this._lastOriginTokenId = undefined;
     this._dragInProgress = false;
+    if (this._batchDepth > 0) {
+      this._batchDirty = true;
+      return;
+    }
     this._emitStateAndSync();
   }
 

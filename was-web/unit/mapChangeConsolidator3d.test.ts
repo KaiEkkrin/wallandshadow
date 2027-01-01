@@ -22,6 +22,8 @@ const created: Array<(() => void) | undefined> = [];
 function setup(opts: {
   onNextResult?: (chs: Changes3D) => boolean;
   resyncIntervalMillis?: number;
+  onSnapshotStart?: () => void;
+  onSnapshotComplete?: () => void;
 } = {}) {
   const onNextResult = opts.onNextResult ?? (() => true);
 
@@ -31,6 +33,8 @@ function setup(opts: {
 
   let feed: (chs: Changes3D) => void = () => { throw new Error('not subscribed'); };
   let feedSubscribed: () => void = () => {};
+  let capturedSnapshotStart: (() => void) | undefined;
+  let capturedSnapshotComplete: (() => void) | undefined;
   const stopWatching = vi.fn();
 
   const watchMapChanges = vi.fn();
@@ -39,9 +43,13 @@ function setup(opts: {
     next: (chs: Changes3D) => void,
     _err?: (e: Error) => void,
     subscribed?: () => void,
+    snapshotStart?: () => void,
+    snapshotComplete?: () => void,
   ) => {
     feed = next;
     feedSubscribed = subscribed ?? (() => {});
+    capturedSnapshotStart = snapshotStart;
+    capturedSnapshotComplete = snapshotComplete;
     return stopWatching;
   });
 
@@ -54,7 +62,16 @@ function setup(opts: {
   const api = { consolidateMap } as unknown as IApi;
 
   const stop = watchChanges3DAndConsolidate(
-    live, api, adventureId, mapId, onNext, onReset, onError, opts.resyncIntervalMillis,
+    live,
+    api,
+    adventureId,
+    mapId,
+    onNext,
+    onReset,
+    onError,
+    opts.resyncIntervalMillis,
+    opts.onSnapshotStart,
+    opts.onSnapshotComplete,
   );
 
   created.push(stop);
@@ -63,6 +80,8 @@ function setup(opts: {
     watchMapChanges, watchMapChanges3D,
     feed: (chs: Changes3D) => feed(chs),
     feedSubscribed: () => feedSubscribed(),
+    triggerSnapshotStart: () => capturedSnapshotStart?.(),
+    triggerSnapshotComplete: () => capturedSnapshotComplete?.(),
   };
 }
 
@@ -187,5 +206,25 @@ describe('watchChanges3DAndConsolidate', () => {
     expect(ctx.stop).toBeDefined();
     ctx.stop?.();
     expect(ctx.stopWatching).toHaveBeenCalledTimes(1);
+  });
+
+  test('forwards onSnapshotStart and onSnapshotComplete through to live.watchMapChanges3D', () => {
+    const onSnapshotStart = vi.fn();
+    const onSnapshotComplete = vi.fn();
+    const ctx = setup({ onSnapshotStart, onSnapshotComplete });
+
+    expect(ctx.watchMapChanges3D).toHaveBeenCalledWith(
+      mapId,
+      expect.any(Function),
+      expect.any(Function),
+      expect.any(Function),
+      onSnapshotStart,
+      onSnapshotComplete,
+    );
+
+    ctx.triggerSnapshotStart();
+    ctx.triggerSnapshotComplete();
+    expect(onSnapshotStart).toHaveBeenCalledTimes(1);
+    expect(onSnapshotComplete).toHaveBeenCalledTimes(1);
   });
 });

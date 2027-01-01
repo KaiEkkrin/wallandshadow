@@ -59,6 +59,8 @@ export interface ILiveData {
     onNext: (changes: Changes3D) => void,
     onError?: (error: Error) => void,
     onSubscribed?: () => void,
+    onSnapshotStart?: () => void,
+    onSnapshotComplete?: () => void,
   ): () => void;
 
   watchPlayers(
