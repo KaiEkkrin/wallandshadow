@@ -16,6 +16,7 @@ import {
   faDotCircle,
   faEye,
   faLayerGroup,
+  faLightbulb,
   faMapMarker,
   faMinus,
   faMousePointer,
@@ -238,6 +239,17 @@ function Map3DControls({
           setMode={setEditMode}
         >
           Paint <u>f</u>loors. Shift-drag to paint a rectangle.
+        </ModeButton3D>,
+        <ModeButton3D
+          key="light"
+          value="light"
+          idPrefix="map3d-mode"
+          name="map3d-edit-mode"
+          icon={<FontAwesomeIcon icon={faLightbulb} color="white" />}
+          mode={editMode}
+          setMode={setEditMode}
+        >
+          Place and edit <u>l</u>ights (Shift to flip side)
         </ModeButton3D>
       );
     }
@@ -510,7 +522,7 @@ function Map3DControls({
         className="Map-control"
         id="map3dColourSelect"
         hidden={!canDoAnything}
-        includeNegative={editMode === 'wall' || editMode === 'floor'}
+        includeNegative={editMode === 'wall' || editMode === 'floor' || editMode === 'light'}
         isVertical={true}
         selectedColour={selectedColour}
         setSelectedColour={setSelectedColour}

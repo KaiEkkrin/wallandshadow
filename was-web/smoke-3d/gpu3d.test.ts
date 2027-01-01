@@ -185,7 +185,8 @@ test.describe('3D Maps GPU functional & parity verification (#442)', () => {
       ).toBe(0);
     }
 
-    // Exercise See All + Lights, Luminous Rim, Top-Down + Y-Slice, and FSR 1 -> Bilinear teardown
+    // Exercise See All + Lights with both shadowMapSize 256 and 512, Luminous Rim,
+    // Top-Down + Y-Slice, and FSR 1 -> Bilinear teardown
     await page.evaluate(() =>
       window.__sandbox3d!.updateConfig({
         scene: 'square-rooms',
@@ -196,24 +197,107 @@ test.describe('3D Maps GPU functional & parity verification (#442)', () => {
         stipple: 'y-slice',
         renderScale: '75',
         upscaler: 'fsr1',
+        shadowMapSize: 256,
       })
     );
     await waitAnimationFrames(page, 2);
 
     await page.evaluate(() =>
       window.__sandbox3d!.updateConfig({
+        scene: 'square-rooms',
         style: 'diorama',
-        lighting: 'los-and-lights',
+        lighting: 'see-everything-lights',
         losMethod: 'hybrid',
         camera: 'diablo-persp',
         stipple: 'corridor',
         renderScale: '50',
         upscaler: 'bilinear',
+        shadowMapSize: 512,
+      })
+    );
+    await waitAnimationFrames(page, 2);
+
+    await page.evaluate(() =>
+      window.__sandbox3d!.updateConfig({
+        lighting: 'los-and-lights',
+        losMethod: 'hybrid',
       })
     );
     await waitAnimationFrames(page, 2);
 
     // Ensure the sandbox canvas is mounted and sized cleanly with zero errors
+    const canvasBox = await page.locator('canvas[data-sandbox-canvas="true"]').boundingBox();
+    expect(canvasBox).not.toBeNull();
+    expect(canvasBox!.width).toBeGreaterThan(400);
+    expect(canvasBox!.height).toBeGreaterThan(250);
+
+    expect(errors).toEqual([]);
+  });
+
+  test('verifies Hybrid los-and-lights parity and shadowMapSize 256/512 on WebGPU', async ({ page }) => {
+    const errors: string[] = [];
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') errors.push(`console.error: ${msg.text()}`);
+    });
+    page.on('pageerror', (err) => {
+      errors.push(`pageerror: ${String(err)}`);
+    });
+
+    await page.goto(
+      '/dev/3d-sandbox?scene=occlusion-gauntlet&style=diorama&lighting=los-and-lights&losMethod=hybrid&soft=octahedral-pcss&scale=50&shadowSize=512&lights=4&viewers=2&hud=0',
+      { waitUntil: 'domcontentloaded' }
+    );
+    await page.waitForSelector('[data-sandbox-ready="true"]', { timeout: 30000 });
+
+    const diag = await page.evaluate(() => window.__sandbox3d!.getDiagnostics());
+    expect(['webgpu', 'webgl2']).toContain(diag.activeBackend);
+    console.log(`[3d-gpu] Hybrid lights activeBackend=${diag.activeBackend} vendor=${diag.gpuVendor}`);
+
+    for (const c of [
+      { scene: 'occlusion-gauntlet', viewerCount: 2, shadowMapSize: 512 },
+      { scene: 'square-rooms', viewerCount: 4, shadowMapSize: 512 },
+      { scene: 'square-rooms', viewerCount: 4, shadowMapSize: 256 },
+    ]) {
+      const t0 = Date.now();
+      await page.evaluate((cfg) => window.__sandbox3d!.updateConfig(cfg), {
+        scene: c.scene,
+        viewerCount: c.viewerCount,
+        lighting: 'los-and-lights',
+        losMethod: 'hybrid',
+        softLosMode: 'octahedral-pcss',
+        shadowMapSize: c.shadowMapSize,
+        lightCount: 4,
+      });
+      const report = await page.evaluate(() => window.__sandbox3d!.verifyParity());
+      console.log(
+        `[3d-gpu] ${diag.activeBackend} hybrid los-and-lights ${c.scene} v=${c.viewerCount} shadow=${c.shadowMapSize}: ${report.matchedCells}/${report.checkedCells} (${Date.now() - t0}ms)`
+      );
+      expect(report.checkedCells).toBeGreaterThan(0);
+      expect(
+        report.mismatchedCells,
+        `${c.scene} (v=${c.viewerCount}, shadow=${c.shadowMapSize}) mismatches: ${JSON.stringify(report.mismatchCoords)}`
+      ).toBe(0);
+    }
+
+    // Exercise see-everything-lights at both 512px and 256px cached shadow map sizes
+    for (const shadowMapSize of [512, 256] as const) {
+      await page.evaluate((sz) =>
+        window.__sandbox3d!.updateConfig({
+          scene: 'square-rooms',
+          style: 'diorama',
+          lighting: 'see-everything-lights',
+          losMethod: 'hybrid',
+          shadowMapSize: sz,
+          lightCount: 4,
+        }),
+        shadowMapSize
+      );
+      await waitAnimationFrames(page, 2);
+      console.log(
+        `[3d-gpu] ${diag.activeBackend} hybrid see-everything-lights shadow=${shadowMapSize} ok`
+      );
+    }
+
     const canvasBox = await page.locator('canvas[data-sandbox-canvas="true"]').boundingBox();
     expect(canvasBox).not.toBeNull();
     expect(canvasBox!.width).toBeGreaterThan(400);
