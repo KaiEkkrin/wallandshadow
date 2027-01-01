@@ -1,11 +1,13 @@
 import {
   type Change3D,
   type Changes3D,
+  DEFAULT_LIGHT_RADIUS_3D,
   type GridCoord3D,
   type GridFace3D,
   type IAdventureIdentified,
   type IAnnotation3D,
   type ICharacter,
+  type ILight3D,
   type IMap,
   type IMapOptions3D,
   type IPlayer,
@@ -14,6 +16,7 @@ import {
   type IToken3D,
   type ITokenProperties,
   type IUserPolicy,
+  type LightAnchor3D,
   type MapType3D,
   SimpleChangeTracker3D,
   type TokenAnchor3D,
@@ -21,6 +24,8 @@ import {
   coord3DString,
   createFace3DAdd,
   createFace3DRemove,
+  createLight3DAdd,
+  createLight3DRemove,
   createNote3DAdd,
   createNote3DRemove,
   createToken3DAdd,
@@ -42,6 +47,7 @@ import { take } from 'rxjs/operators';
 import type * as THREE from 'three';
 import { v7 as uuidv7 } from 'uuid';
 
+import { NEUTRAL_GREY_COLOUR_INDEX } from '../featureColour';
 import {
   DEFAULT_DISPLAY_SETTINGS_3D,
   type DisplaySettings3D,
@@ -78,7 +84,8 @@ export type EditMode3D =
   | 'characterToken'
   | 'notes'
   | 'wall'
-  | 'floor';
+  | 'floor'
+  | 'light';
 
 export type VisionMode3D = 'all' | 'groupVision';
 
@@ -154,6 +161,18 @@ export interface Map3DStateMachineOptions {
 
 function normalizeZero(n: number): number {
   return n === 0 ? 0 : n;
+}
+
+function normalizeLightAnchor3D(anchor: LightAnchor3D): LightAnchor3D {
+  return {
+    face: {
+      x: normalizeZero(Math.trunc(anchor.face.x)),
+      y: normalizeZero(Math.trunc(anchor.face.y)),
+      z: normalizeZero(Math.trunc(anchor.face.z)),
+      face: anchor.face.face,
+    },
+    side: anchor.side,
+  };
 }
 
 function setsEqual<T>(a: ReadonlySet<T>, b: ReadonlySet<T>): boolean {
@@ -332,6 +351,7 @@ export class Map3DStateMachine {
   private _cameraMode: CameraMode3D = 'diablo-persp';
   private _visionMode: VisionMode3D = 'all';
   private _groupVisionColours: ReadonlySet<number> = new Set([0]);
+  private _showLightXray = false;
   private _selectedTokenIds: string[] = [];
   private _dragInProgress = false;
 
@@ -478,7 +498,8 @@ export class Map3DStateMachine {
         this._userPolicy,
         this._tracker.faces.clone(),
         this._tracker.tokens.clone(),
-        this._tracker.notes.clone()
+        this._tracker.notes.clone(),
+        this._tracker.lights.clone()
       );
     }
     this._pruneSelection();
@@ -549,6 +570,82 @@ export class Map3DStateMachine {
 
   getNoteAtCell(cell: GridCoord3D): IAnnotation3D | undefined {
     return this._tracker.notes.get(cell);
+  }
+
+  getLights(): readonly ILight3D[] {
+    return Array.from(this._tracker.lights);
+  }
+
+  getLight(anchor: LightAnchor3D): ILight3D | undefined {
+    return this._tracker.getLight(normalizeLightAnchor3D(anchor));
+  }
+
+  setShowLightXray(show: boolean): void {
+    if (this._showLightXray === show) {
+      return;
+    }
+    this._showLightXray = show;
+    this._pushDrawingSnapshot();
+  }
+
+  placeLight(
+    anchor: LightAnchor3D,
+    colour: number,
+    radius: number = DEFAULT_LIGHT_RADIUS_3D
+  ): void {
+    const nextColour = Math.trunc(colour);
+    if (!this.seeEverything || nextColour < 0) {
+      return;
+    }
+    const pos = normalizeLightAnchor3D(anchor);
+    const candidate: Change3D[] = [
+      createLight3DAdd({ position: pos, colour: nextColour, radius }),
+    ];
+    const scratch = this._cloneTracker();
+    if (!trackChanges3D(this._map.record, scratch, candidate, this._uid)) {
+      return;
+    }
+    void this.submitChanges(candidate);
+  }
+
+  updateLight(anchor: LightAnchor3D, colour: number, radius: number): void {
+    const nextColour = Math.trunc(colour);
+    if (!this.seeEverything || nextColour < 0) {
+      return;
+    }
+    const pos = normalizeLightAnchor3D(anchor);
+    const existing = this._tracker.getLight(pos);
+    if (!existing) {
+      return;
+    }
+    if (existing.colour === nextColour && existing.radius === radius) {
+      return;
+    }
+    const candidate: Change3D[] = [
+      createLight3DRemove(pos),
+      createLight3DAdd({ position: pos, colour: nextColour, radius }),
+    ];
+    const scratch = this._cloneTracker();
+    if (!trackChanges3D(this._map.record, scratch, candidate, this._uid)) {
+      return;
+    }
+    void this.submitChanges(candidate);
+  }
+
+  removeLight(anchor: LightAnchor3D): void {
+    if (!this.seeEverything) {
+      return;
+    }
+    const pos = normalizeLightAnchor3D(anchor);
+    if (!this._tracker.getLight(pos)) {
+      return;
+    }
+    const candidate: Change3D[] = [createLight3DRemove(pos)];
+    const scratch = this._cloneTracker();
+    if (!trackChanges3D(this._map.record, scratch, candidate, this._uid)) {
+      return;
+    }
+    void this.submitChanges(candidate);
   }
 
   hasTokenInteriorFace(face: GridFace3D): boolean {
@@ -859,7 +956,10 @@ export class Map3DStateMachine {
       let candidate: Change3D[];
       if (colour < 0) {
         if (!existing) continue;
-        candidate = [createFace3DRemove(face)];
+        const lightRemovals = scratch
+          .getLightsOnFace(face)
+          .map((l) => createLight3DRemove(l.position));
+        candidate = [...lightRemovals, createFace3DRemove(face)];
       } else {
         if (existing?.kind === 'solid' && existing.colour === colour) continue;
         if (scratch.tokens.hasInteriorFace(face)) continue;
@@ -902,17 +1002,30 @@ export class Map3DStateMachine {
       if (colour < 0) {
         if (isDefaultY0) {
           if (existing?.kind === 'absent') continue;
+          const lightRemovals = scratch
+            .getLightsOnFace(face)
+            .map((l) => createLight3DRemove(l.position));
           candidate =
             existing?.kind === 'solid'
               ? [
+                  ...lightRemovals,
                   createFace3DRemove(face),
                   createFace3DAdd({ position: face, colour: 0, kind: 'absent' }),
                 ]
-              : [createFace3DAdd({ position: face, colour: 0, kind: 'absent' })];
+              : [
+                  ...lightRemovals,
+                  createFace3DAdd({ position: face, colour: 0, kind: 'absent' }),
+                ];
         } else {
           if (!existing) continue;
-          candidate = [createFace3DRemove(face)];
+          const lightRemovals = scratch
+            .getLightsOnFace(face)
+            .map((l) => createLight3DRemove(l.position));
+          candidate = [...lightRemovals, createFace3DRemove(face)];
         }
+      } else if (isDefaultY0 && colour === NEUTRAL_GREY_COLOUR_INDEX) {
+        if (existing === undefined) continue;
+        candidate = [createFace3DRemove(face)];
       } else {
         if (existing?.kind === 'solid' && existing.colour === colour) continue;
         candidate = existing
@@ -1184,7 +1297,8 @@ export class Map3DStateMachine {
       undefined,
       this._tracker.faces.clone(),
       this._tracker.tokens.clone(),
-      this._tracker.notes.clone()
+      this._tracker.notes.clone(),
+      this._tracker.lights.clone()
     );
   }
 
@@ -1424,6 +1538,11 @@ export class Map3DStateMachine {
       gridType: this._gridType,
       options3d: this._options3d,
       faces: Array.from(this._tracker.faces),
+      lights: Array.from(this._tracker.lights),
+      showLightXray:
+        this._showLightXray &&
+        this.seeEverything &&
+        this._visionMode !== 'groupVision',
       tokens,
       notes,
       activeY: this._activeY,
