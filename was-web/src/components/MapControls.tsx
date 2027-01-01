@@ -288,14 +288,18 @@ function MapControls({
           </Button>
         </OverlayTrigger>
         <OverlayTrigger placement="right" overlay={
-          <Tooltip id="zoomin-tooltip">Zoom out</Tooltip>
+          <Tooltip id="zoomout-tooltip">Zoom out</Tooltip>
         }>
           <Button variant="dark" onClick={zoomOut} disabled={zoomOutDisabled}>
             <FontAwesomeIcon icon={faSearchMinus} color="white" />
           </Button>
         </OverlayTrigger>
         <OverlayTrigger placement="right" overlay={
-          <Tooltip id="reset-tooltip">Reset the map view to <u>o</u>rigin</Tooltip>
+          <Tooltip id="reset-tooltip">
+            {canDoAnything
+              ? <>Reset the map view to <u>o</u>rigin</>
+              : <>Centre on next token or reset to <u>o</u>rigin</>}
+          </Tooltip>
         }>
           <Button variant="dark" onClick={handleResetView}>
             <FontAwesomeIcon icon={faDotCircle} color="white" />

@@ -2722,4 +2722,161 @@ describe('3D placed lights & neutral grey Y=0 floor restore', () => {
     sm.dispose();
     fake.dispose();
   });
+
+  it('contextMenu exposes Add light anchor on solid faces and saves a new light via addLight + saveLightEdit (#476)', async () => {
+    const { sm, fake, submitted } = createEchoingSm({
+      map: makeMap({ ffa: false, options3d: { defaultFloor: true } }),
+      uid: 'owner-1',
+    });
+    fake.cameraController.applyConfig({
+      mode: 'diablo-persp',
+      fov: 32,
+      pitchDeg: 45,
+      yawDeg: 45,
+      zoom: 12,
+      target: { x: 0.5, y: 0.5, z: 0.5 },
+    });
+    const rect = fake.drawing.getViewportRect()!;
+    const cam = fake.cameraController.activeCamera;
+
+    let uiState!: Map3DUiState;
+    const ui = new Map3DUi({
+      stateMachine: sm,
+      setState: (s) => {
+        uiState = s;
+      },
+    });
+    uiState = ui.getState();
+
+    // Right-click on the Y=0 default floor at (0, 0, 0)
+    const floorPx = projectWorldToClient(cam, rect, { x: 0.5, y: 0, z: 0.5 });
+    ui.contextMenu({ clientX: floorPx.clientX, clientY: floorPx.clientY, button: 2, shiftKey: false, ctrlKey: false });
+    expect(uiState.showContextMenu).toBe(true);
+    expect(uiState.contextMenuLight).toBeUndefined();
+    expect(uiState.contextMenuLightAnchor).toEqual({
+      face: { x: 0, y: 0, z: 0, face: 'floor' },
+      side: 1,
+    });
+
+    // Clicking "Add light" opens LightEditor3D for a new light and saves it at that anchor
+    ui.addLight();
+    expect(uiState.showContextMenu).toBe(false);
+    expect(uiState.showLightEditor).toBe(true);
+    expect(uiState.lightToEdit).toBeUndefined();
+
+    ui.saveLightEdit(4, 12);
+    await Promise.resolve();
+    expect(uiState.showLightEditor).toBe(false);
+    expect(submitted).toEqual([
+      [
+        createLight3DAdd({
+          position: { face: { x: 0, y: 0, z: 0, face: 'floor' }, side: 1 },
+          colour: 4,
+          radius: 12,
+        }),
+      ],
+    ]);
+
+    // Right-clicking the same floor cell now resolves the existing light (Edit light, not Add light)
+    ui.contextMenu({ clientX: floorPx.clientX, clientY: floorPx.clientY, button: 2, shiftKey: false, ctrlKey: false });
+    expect(uiState.contextMenuLight).toEqual({
+      position: { face: { x: 0, y: 0, z: 0, face: 'floor' }, side: 1 },
+      colour: 4,
+      radius: 12,
+    });
+    expect(uiState.contextMenuLightAnchor).toBeUndefined();
+
+    // When defaultFloor is disabled and there is no solid face under the cursor, neither Add nor Edit light is offered
+    sm.setMap(makeMap({ ffa: false, options3d: { defaultFloor: false } }));
+    const emptyFloorPx = projectWorldToClient(cam, rect, { x: 2.5, y: 0, z: 2.5 });
+    ui.contextMenu({ clientX: emptyFloorPx.clientX, clientY: emptyFloorPx.clientY, button: 2, shiftKey: false, ctrlKey: false });
+    expect(uiState.contextMenuLight).toBeUndefined();
+    expect(uiState.contextMenuLightAnchor).toBeUndefined();
+
+    sm.dispose();
+    fake.dispose();
+  });
+
+  it('resetView cycles through all assigned tokens for a player across Y levels and updates selection when active (#478)', () => {
+    const fake = createFakeDrawing();
+    const sm = new Map3DStateMachine({
+      map: makeMap({ ffa: false, options3d: { defaultFloor: true } }),
+      uid: 'player-1',
+      sendChanges: vi.fn().mockResolvedValue(undefined),
+      drawing: fake.drawing,
+    });
+    const tokA = makeToken('tok-a', { kind: 'cell', x: 1, y: 0, z: 1 }, { players: ['player-1'] });
+    const tokB = makeToken('tok-b', { kind: 'cell', x: 12, y: 2, z: -5 }, { players: ['player-1'] });
+    const tokC = makeToken('tok-c', { kind: 'cell', x: -8, y: 0, z: 7 }, { players: ['player-1'] });
+    const other = makeToken('tok-other', { kind: 'cell', x: 4, y: 0, z: 4 }, { players: ['player-2'] });
+
+    sm.applyIncomingChanges(
+      makeBaseChanges([
+        createFace3DAdd({ position: { x: 12, y: 2, z: -5, face: 'floor' }, colour: 0, kind: 'solid' }),
+        createToken3DAdd(tokC),
+        createToken3DAdd(other),
+        createToken3DAdd(tokA),
+        createToken3DAdd(tokB),
+      ])
+    );
+
+    // Clicking Origin repeatedly cycles tok-a -> tok-b -> tok-c -> tok-a
+    sm.resetView();
+    expect(fake.cameraController.target.x).toBeCloseTo(1.5, 5);
+    expect(fake.cameraController.target.z).toBeCloseTo(1.5, 5);
+    expect(sm.activeY).toBe(0);
+    expect(sm.selectedTokenIds).toEqual([]);
+
+    sm.resetView();
+    expect(fake.cameraController.target.x).toBeCloseTo(12.5, 5);
+    expect(fake.cameraController.target.y).toBeCloseTo(2.5, 5);
+    expect(fake.cameraController.target.z).toBeCloseTo(-4.5, 5);
+    expect(sm.activeY).toBe(2);
+
+    sm.resetView();
+    expect(fake.cameraController.target.x).toBeCloseTo(-7.5, 5);
+    expect(fake.cameraController.target.z).toBeCloseTo(7.5, 5);
+    expect(sm.activeY).toBe(0);
+
+    // Wraps back to tok-a
+    sm.resetView();
+    expect(fake.cameraController.target.x).toBeCloseTo(1.5, 5);
+    expect(fake.cameraController.target.z).toBeCloseTo(1.5, 5);
+
+    // If player currently has tok-a selected, cycling to tok-b switches selection to tok-b so LoS follows
+    sm.selectTokens(['tok-a']);
+    expect(sm.selectedTokenIds).toEqual(['tok-a']);
+    sm.resetView();
+    expect(fake.cameraController.target.x).toBeCloseTo(12.5, 5);
+    expect(sm.activeY).toBe(2);
+    expect(sm.selectedTokenIds).toEqual(['tok-b']);
+
+    // Explicit resetView('tok-a') centres on tok-a and advances the cycle from tok-a to tok-b on next Origin press
+    sm.resetView('tok-a');
+    expect(fake.cameraController.target.x).toBeCloseTo(1.5, 5);
+    expect(sm.selectedTokenIds).toEqual(['tok-a']);
+    sm.resetView();
+    expect(fake.cameraController.target.x).toBeCloseTo(12.5, 5);
+
+    // Player with zero assigned tokens resets to map origin (0, 0, 0)
+    const noTokFake = createFakeDrawing();
+    const noTokSm = new Map3DStateMachine({
+      map: makeMap({ ffa: false, options3d: { defaultFloor: true } }),
+      uid: 'player-no-tokens',
+      sendChanges: vi.fn().mockResolvedValue(undefined),
+      drawing: noTokFake.drawing,
+    });
+    noTokSm.applyIncomingChanges(makeBaseChanges([createToken3DAdd(other)]));
+    noTokSm.setActiveY(3);
+    noTokSm.resetView();
+    expect(noTokSm.activeY).toBe(0);
+    expect(noTokFake.cameraController.target.x).toBeCloseTo(0.5, 5);
+    expect(noTokFake.cameraController.target.y).toBeCloseTo(0.5, 5);
+    expect(noTokFake.cameraController.target.z).toBeCloseTo(0.5, 5);
+
+    noTokSm.dispose();
+    noTokFake.dispose();
+    sm.dispose();
+    fake.dispose();
+  });
 });

@@ -15,6 +15,7 @@ import { buildScribbleStyles } from './scribbleStyles';
 import { ScribbleStyle } from './scribbleTypes';
 import { TokensWithObservableText } from '../data/tokenTexts';
 import { chooseLoSSourceTokens } from './groupVision';
+import { resolveOriginResetTarget } from './originCycle';
 import { MapColourVisualisationMode } from './displayMode';
 import { createDrawing } from './three/drawing';
 import { DrawingOrtho } from './three/drawingOrtho';
@@ -159,6 +160,7 @@ export class MapStateMachine {
   private _displayMode: MapColourVisualisationMode = MapColourVisualisationMode.Areas;
   private _groupVisionColours: ReadonlySet<number> = new Set([0]);
   private _myCharacterIds: ReadonlySet<string> = new Set();
+  private _lastOriginTokenId: string | undefined;
 
   constructor(
     sendChanges: (adventureId: string, mapId: string, changes: Change[]) => Promise<void>,
@@ -550,7 +552,17 @@ export class MapStateMachine {
     };
   }
 
-  private getLoSPositions(): LoSPosition[] | undefined {
+  private getAllTokens(): IToken[] {
+    const tokenMap = new Map<string, IToken>();
+    for (const token of fluent(this._tokens).concat(this._outlineTokens)) {
+      if (!tokenMap.has(token.id)) {
+        tokenMap.set(token.id, token);
+      }
+    }
+    return Array.from(tokenMap.values());
+  }
+
+  private getLoSSourceTokens(): readonly IToken[] | undefined {
     const selectedTokenIds = new Set<string>();
     for (const t of fluent(this._drawing.selection.faces).concat(this._drawing.outlineSelection.faces)) {
       selectedTokenIds.add(t.id);
@@ -571,7 +583,7 @@ export class MapStateMachine {
     }
     const allTokens = Array.from(tokenMap.values());
 
-    const sources = chooseLoSSourceTokens({
+    return chooseLoSSourceTokens({
       uid: this._uid,
       owner: this._map.record.owner,
       ffa: this._map.record.ffa === true,
@@ -583,7 +595,10 @@ export class MapStateMachine {
       selectedTokenIds,
       dragInProgress: this._tokenMoveDragStart !== undefined,
     });
+  }
 
+  private getLoSPositions(): LoSPosition[] | undefined {
+    const sources = this.getLoSSourceTokens();
     if (sources === undefined) {
       return undefined;
     }
@@ -1145,6 +1160,7 @@ export class MapStateMachine {
 
     // Make sure changes are loaded *after* we do this, otherwise an empty map
     // will be shown!
+    this._lastOriginTokenId = undefined;
     this._faceHighlighter.clear();
     this._playerFaceHighlighter.clear();
     this._wallHighlighter.clear();
@@ -1420,26 +1436,51 @@ export class MapStateMachine {
     this._panLast = cp;
   }
 
-  // Resets the view, centreing on a token with the given id.
+  // Resets the view, centreing on a token with the given id, or cycling through
+  // the player's assigned tokens (#478).
   resetView(tokenId?: string | undefined, newMapState?: MapState | undefined) {
     this._cameraTranslation.set(0, 0, 0);
     this._cameraRotation.copy(this._defaultRotation);
     this._cameraScaling.set(zoomDefault, zoomDefault, 1);
     this._drawing.resize(this._cameraTranslation, this._cameraRotation, this._cameraScaling);
 
-    let centreOn = tokenId === undefined ? undefined :
-      this._tokens.ofId(tokenId)?.position ?? this._outlineTokens.ofId(tokenId)?.position;
+    const allTokens = this.getAllTokens();
+    const fallbackCandidates = this.seeEverything ? (this.getLoSSourceTokens() ?? []) : [];
+    const { token: chosenToken, nextOriginTokenId } = resolveOriginResetTarget({
+      uid: this._uid,
+      seeEverything: this.seeEverything,
+      allTokens,
+      fallbackCandidates,
+      explicitTokenId: tokenId,
+      lastOriginTokenId: this._lastOriginTokenId,
+    });
+    this._lastOriginTokenId = nextOriginTokenId;
 
-    // If we have LoS positions, it would be more helpful to centre on the first of
-    // those than on the grid origin:
-    if (centreOn === undefined) {
-      const losPositions = this.getLoSPositions();
-      if (losPositions !== undefined && losPositions.length > 0) {
-        centreOn = losPositions[0];
+    if (chosenToken !== undefined) {
+      // If the player has a different token selected, move selection onto the
+      // newly centred assigned token so LoS follows the camera instead of
+      // leaving the destination area dark.
+      if (!this.seeEverything && this.canSelectToken(chosenToken)) {
+        const hasSelection = fluent(this._selection).concat(this._outlineSelection).any();
+        const alreadySelected =
+          this._selection.ofId(chosenToken.id) !== undefined ||
+          this._outlineSelection.ofId(chosenToken.id) !== undefined;
+        if (hasSelection && !alreadySelected) {
+          this._selection.clear();
+          this._outlineSelection.clear();
+          if (chosenToken.outline) {
+            this._outlineSelection.add(chosenToken);
+          } else {
+            this._selection.add(chosenToken);
+          }
+          this.buildLoS();
+        }
       }
-    }
 
-    if (centreOn !== undefined) {
+      const centreOn = tokenId !== undefined
+        ? chosenToken.position
+        : getTokenLoSPosition(chosenToken, this._tokenGeometry, this._gridGeometry.faceSize);
+
       console.debug("resetView: centre on " + centreOn.x + ", " + centreOn.y);
       const worldToClient = getWorldToClient(this._scratchMatrix1, this._drawing);
       const zeroCentre = this._gridGeometry.createCoordCentre(this._scratchVector2, { x: 0, y: 0 }, 0)

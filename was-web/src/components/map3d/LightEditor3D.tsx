@@ -16,28 +16,33 @@ import ColourSelection from '../ColourSelection';
 export interface ILightEditor3DProps {
   show: boolean;
   light: ILight3D | undefined;
+  defaultColour?: number;
   handleClose: () => void;
   handleDelete: () => void;
   handleSave: (colour: number, radius: number) => void;
 }
 
-function LightEditor3D({
-  show,
-  light,
+export interface ILightEditor3DContentProps {
+  isEditing: boolean;
+  colour: number;
+  setColour: (colour: number) => void;
+  radiusInput: string;
+  setRadiusInput: (value: string) => void;
+  handleClose: () => void;
+  handleDelete: () => void;
+  handleSave: (colour: number, radius: number) => void;
+}
+
+export function LightEditor3DContent({
+  isEditing,
+  colour,
+  setColour,
+  radiusInput,
+  setRadiusInput,
   handleClose,
   handleDelete,
   handleSave,
-}: ILightEditor3DProps) {
-  const [colour, setColour] = useState(0);
-  const [radiusInput, setRadiusInput] = useState(String(DEFAULT_LIGHT_RADIUS_3D));
-
-  useEffect(() => {
-    if (show) {
-      setColour(light?.colour ?? 0);
-      setRadiusInput(String(light?.radius ?? DEFAULT_LIGHT_RADIUS_3D));
-    }
-  }, [show, light]);
-
+}: ILightEditor3DContentProps) {
   const parsedRadius = radiusInput.trim() === '' ? Number.NaN : Number(radiusInput);
   const isRadiusValid =
     Number.isInteger(parsedRadius) &&
@@ -54,9 +59,9 @@ function LightEditor3D({
   };
 
   return (
-    <Modal show={show} onHide={handleClose}>
+    <>
       <Modal.Header closeButton>
-        <Modal.Title>Edit light</Modal.Title>
+        <Modal.Title>{isEditing ? 'Edit light' : 'Add light'}</Modal.Title>
       </Modal.Header>
       <Modal.Body>
         <Form
@@ -110,10 +115,44 @@ function LightEditor3D({
         </Form>
       </Modal.Body>
       <Modal.Footer>
-        <Button variant="danger" onClick={handleDelete}>Delete</Button>
+        {isEditing && <Button variant="danger" onClick={handleDelete}>Delete</Button>}
         <Button variant="secondary" onClick={handleClose}>Cancel</Button>
         <Button variant="primary" disabled={!isRadiusValid} onClick={submitSave}>Save</Button>
       </Modal.Footer>
+    </>
+  );
+}
+
+function LightEditor3D({
+  show,
+  light,
+  defaultColour = 0,
+  handleClose,
+  handleDelete,
+  handleSave,
+}: ILightEditor3DProps) {
+  const [colour, setColour] = useState(defaultColour);
+  const [radiusInput, setRadiusInput] = useState(String(DEFAULT_LIGHT_RADIUS_3D));
+
+  useEffect(() => {
+    if (show) {
+      setColour(light?.colour ?? defaultColour);
+      setRadiusInput(String(light?.radius ?? DEFAULT_LIGHT_RADIUS_3D));
+    }
+  }, [show, light, defaultColour]);
+
+  return (
+    <Modal show={show} onHide={handleClose}>
+      <LightEditor3DContent
+        isEditing={light !== undefined}
+        colour={colour}
+        setColour={setColour}
+        radiusInput={radiusInput}
+        setRadiusInput={setRadiusInput}
+        handleClose={handleClose}
+        handleDelete={handleDelete}
+        handleSave={handleSave}
+      />
     </Modal>
   );
 }

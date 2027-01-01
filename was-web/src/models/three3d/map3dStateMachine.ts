@@ -52,6 +52,7 @@ import {
   DEFAULT_DISPLAY_SETTINGS_3D,
   type DisplaySettings3D,
 } from './displaySettings3d';
+import { resolveOriginResetTarget } from '../originCycle';
 import type {
   Drawing3DLosMode,
   Drawing3DMarqueeRect,
@@ -353,6 +354,7 @@ export class Map3DStateMachine {
   private _groupVisionColours: ReadonlySet<number> = new Set([0]);
   private _showLightXray = false;
   private _selectedTokenIds: string[] = [];
+  private _lastOriginTokenId: string | undefined;
   private _dragInProgress = false;
 
   private _hoverPreview: Drawing3DPreviewState | null = null;
@@ -690,6 +692,7 @@ export class Map3DStateMachine {
   clearTracker(): void {
     this._tracker.clear();
     this._selectedTokenIds = [];
+    this._lastOriginTokenId = undefined;
     this._dragInProgress = false;
     this._emitStateAndSync();
   }
@@ -763,31 +766,47 @@ export class Map3DStateMachine {
   }
 
   resetView(tokenId?: string): void {
+    const allTokens = this._getAllTokens();
+    const fallbackCandidates =
+      this.seeEverything && this._visionMode === 'groupVision'
+        ? this._computeLosSelection().sourceTokens
+        : [];
+    const { token: chosenToken, nextOriginTokenId } = resolveOriginResetTarget({
+      uid: this._uid,
+      seeEverything: this.seeEverything,
+      allTokens,
+      fallbackCandidates,
+      explicitTokenId: tokenId,
+      lastOriginTokenId: this._lastOriginTokenId,
+    });
+    this._lastOriginTokenId = nextOriginTokenId;
+
     let target: WorldPoint3D;
     let nextActiveY: number;
-    const explicitTok = tokenId ? this._tracker.tokens.ofId(tokenId) : undefined;
-    if (explicitTok) {
-      nextActiveY = normalizeZero(Math.trunc(explicitTok.anchor.y));
+    let selectionChanged = false;
+    if (chosenToken !== undefined) {
+      nextActiveY = normalizeZero(Math.trunc(chosenToken.anchor.y));
       const base = tokenAnchor3DToWorldBase(
         this._gridType,
-        explicitTok.anchor,
-        explicitTok.size
+        chosenToken.anchor,
+        chosenToken.size
       );
       target = { x: base.x, y: base.y + 0.5, z: base.z };
-    } else {
-      const viewers = this._selectActiveViewerTokens();
-      if (viewers.length > 0 && (!this.seeEverything || this._visionMode === 'groupVision')) {
-        nextActiveY = normalizeZero(Math.trunc(viewers[0].anchor.y));
-        const base = tokenAnchor3DToWorldBase(
-          this._gridType,
-          viewers[0].anchor,
-          viewers[0].size
-        );
-        target = { x: base.x, y: base.y + 0.5, z: base.z };
-      } else {
-        nextActiveY = 0;
-        target = cellCenterToWorld(this._gridType, { x: 0, y: 0, z: 0 });
+      // If the player has a different token selected, move selection onto the
+      // newly centred assigned token so LoS follows the camera instead of
+      // leaving the destination room dark.
+      if (
+        !this.seeEverything &&
+        this._selectedTokenIds.length > 0 &&
+        !this._selectedTokenIds.includes(chosenToken.id) &&
+        chosenToken.players.includes(this._uid)
+      ) {
+        this._selectedTokenIds = [chosenToken.id];
+        selectionChanged = true;
       }
+    } else {
+      nextActiveY = 0;
+      target = cellCenterToWorld(this._gridType, { x: 0, y: 0, z: 0 });
     }
     const activeYChanged = nextActiveY !== this._activeY;
     if (activeYChanged) {
@@ -795,7 +814,7 @@ export class Map3DStateMachine {
       this._drawing?.setActiveY(nextActiveY);
     }
     this._drawing?.resetView(target);
-    if (activeYChanged) {
+    if (activeYChanged || selectionChanged) {
       this._pushDrawingSnapshot();
     } else {
       this._syncViewersIfChanged();

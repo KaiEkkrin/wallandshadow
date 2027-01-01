@@ -55,6 +55,7 @@ export interface Map3DUiState {
   contextMenuCell: GridCoord3D | undefined;
   contextMenuNote: IAnnotation3D | undefined;
   contextMenuLight: ILight3D | undefined;
+  contextMenuLightAnchor: LightAnchor3D | undefined;
 
   showSettingsModal: boolean;
   showTokenEditor: boolean;
@@ -68,6 +69,7 @@ export interface Map3DUiState {
   noteToEdit: IAnnotation3D | undefined;
   noteToEditCell: GridCoord3D | undefined;
   lightToEdit: ILight3D | undefined;
+  lightToAddAnchor: LightAnchor3D | undefined;
   tokensToDelete: IToken3D[];
 
   isDraggingView: boolean;
@@ -146,6 +148,7 @@ export function createDefaultMap3DUiState(activeY = 0): Map3DUiState {
     contextMenuCell: undefined,
     contextMenuNote: undefined,
     contextMenuLight: undefined,
+    contextMenuLightAnchor: undefined,
 
     showSettingsModal: false,
     showTokenEditor: false,
@@ -159,6 +162,7 @@ export function createDefaultMap3DUiState(activeY = 0): Map3DUiState {
     noteToEdit: undefined,
     noteToEditCell: undefined,
     lightToEdit: undefined,
+    lightToAddAnchor: undefined,
     tokensToDelete: [],
 
     isDraggingView: false,
@@ -794,13 +798,25 @@ export class Map3DUi {
       }
     }
 
-    const contextMenuLight =
+    let contextMenuLight =
       picked && this._sm.seeEverything
         ? this._pickLight(
             picked,
             this._state.editMode === 'light' && this._allowOccludedLightPick()
           )
         : undefined;
+    let contextMenuLightAnchor: LightAnchor3D | undefined;
+    if (!contextMenuLight && picked && this._sm.seeEverything) {
+      const placement = this._pickLightPlacement(picked.ray, e.shiftKey);
+      if (placement) {
+        const existingAtPlacement = this._sm.getLight(placement.anchor);
+        if (existingAtPlacement) {
+          contextMenuLight = existingAtPlacement;
+        } else {
+          contextMenuLightAnchor = placement.anchor;
+        }
+      }
+    }
 
     this._changeState({
       ...this._state,
@@ -812,6 +828,7 @@ export class Map3DUi {
       contextMenuCell: cell,
       contextMenuNote: cell ? this._sm.getNoteAtCell(cell) : undefined,
       contextMenuLight,
+      contextMenuLightAnchor,
     });
   }
 
@@ -1178,6 +1195,21 @@ export class Map3DUi {
     this.modalClose();
   }
 
+  addLight(): void {
+    const anchor = this._state.contextMenuLightAnchor;
+    if (!this._sm.seeEverything || !anchor) {
+      return;
+    }
+    this._cancelActiveDrag();
+    this._changeState({
+      ...this._state,
+      showContextMenu: false,
+      showLightEditor: true,
+      lightToEdit: undefined,
+      lightToAddAnchor: anchor,
+    });
+  }
+
   openLightEditor(light: ILight3D): void {
     if (!this._sm.seeEverything) {
       return;
@@ -1188,6 +1220,7 @@ export class Map3DUi {
       showContextMenu: false,
       showLightEditor: true,
       lightToEdit: light,
+      lightToAddAnchor: undefined,
     });
   }
 
@@ -1196,6 +1229,7 @@ export class Map3DUi {
       ...this._state,
       showLightEditor: false,
       lightToEdit: undefined,
+      lightToAddAnchor: undefined,
     });
     this._refreshHoverPreviewAtLastPointer();
   }
@@ -1204,6 +1238,8 @@ export class Map3DUi {
     const light = this._state.lightToEdit;
     if (light) {
       this._sm.updateLight(light.position, colour, radius);
+    } else if (this._state.lightToAddAnchor) {
+      this._sm.placeLight(this._state.lightToAddAnchor, colour, radius);
     }
     this.closeLightEditor();
   }
@@ -1232,6 +1268,7 @@ export class Map3DUi {
       noteToEdit: undefined,
       noteToEditCell: undefined,
       lightToEdit: undefined,
+      lightToAddAnchor: undefined,
       tokensToDelete: [],
       editMode: 'select',
       selectedColour: safeColour,

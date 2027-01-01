@@ -48,7 +48,7 @@ const playerHelpBody = (
     <b>Shift-drag</b> to select one or more tokens.<br />
     <b>Arrow keys</b> move the currently selected token(s).<br />
     <b>Ctrl-drag</b> an empty space to rotate the map.<br />
-    <b>O</b> to move to the currently selected token or map origin.<br />
+    <b>O</b> to cycle through your assigned tokens or reset to the map origin.<br />
     <b>Esc</b> to cancel.<br />
       Double-click a note marker <FontAwesomeIcon icon={faMapMarker} color="white" /> to toggle it on or off.
   </div>
@@ -111,7 +111,7 @@ const playerHelp3DBody = (
     <b>Ctrl-drag</b> or <b>middle-drag</b> to rotate the camera.<br />
     <b>Q / E</b> (or <b>PageDown / PageUp</b>) to step the active Y-plane down / up.<br />
     <b>V</b> to toggle between 3D Perspective and Top-Down view.<br />
-    <b>O</b> to centre on the currently selected token or map origin.<br />
+    <b>O</b> to cycle through your assigned tokens or reset to the map origin.<br />
     <b>Esc</b> to cancel or return to Select mode.<br />
       Double-click a note marker <FontAwesomeIcon icon={faMapMarker} color="white" /> to toggle it on or off.
   </div>
@@ -129,7 +129,7 @@ const ownerHelp3D = [
     {playerHelp3DBody}
   </ExpandingHelpItem>),
   (<ExpandingHelpItem key="o1-3d" eventKey="1" summary={(<div><b>Right-click</b> to bring up the context menu.</div>)}>
-    The context menu enables you to create and edit tokens and notes, target the camera at a cell, and switch paint modes.
+    The context menu enables you to create and edit tokens, notes, and lights, target the camera at a cell, and switch paint modes.
     Edit a token to assign it to a player.
   </ExpandingHelpItem>),
   (<ExpandingHelpItem key="o2-3d" eventKey="2" summary={(<div><b>S</b> to select and move tokens.</div>)}>
@@ -152,6 +152,10 @@ const ownerHelp3D = [
   (<ExpandingHelpItem key="o7-3d" eventKey="7" summary={(<div><b>F</b> to start painting floors.</div>)}>
     Paints horizontal floor tiles on the active Y-plane (<b>drag</b> freehand or <b>Shift-drag</b> a rectangle).
     Use <b>Z / X</b> (or <b>[ / ]</b>) or <b>1–5</b> to change brush size, <b>Q / E</b> (or <b>PageDown / PageUp</b>) to change Y-plane, and <b>D</b> (or <b>`</b>) to toggle Eraser (punching holes in the Y=0 default floor).
+  </ExpandingHelpItem>),
+  (<ExpandingHelpItem key="o8-3d-lights" eventKey="8" summary={(<div><b>L</b> to place and edit lights.</div>)}>
+    Click a solid wall or floor face to place a light in the selected colour, or click an existing light to edit its colour and radius.
+    Hold <b>Shift</b> to flip the light onto the opposite side of a wall or floor, or press <b>D</b> (or <b>`</b>) to toggle Eraser.
   </ExpandingHelpItem>),
   (<HelpItem key="o8-3d">
     <b>Del</b> to delete the currently selected token(s).
