@@ -3,6 +3,7 @@ export * from './data/adventure';
 export * from './data/admin';
 export * from './data/annotation';
 export * from './data/change';
+export * from './data/change2dValidation';
 export * from './data/change3d';
 export * from './data/changeTracking';
 export * from './data/changeTracking3d';
@@ -17,6 +18,7 @@ export * from './data/image';
 export * from './data/invite';
 export * from './data/losPosition';
 export * from './data/map';
+export * from './data/mapTransfer';
 export * from './data/overlay';
 export * from './data/policy';
 export * from './data/presence';
@@ -26,6 +28,7 @@ export * from './data/tokenGeometry';
 export * from './data/tokenGeometry3d';
 export * from './data/tokens';
 export * from './data/tokens3d';
+export * from './data/validation';
 
 // Models
 export * from './models/gridGeometry';

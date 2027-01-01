@@ -1,6 +1,6 @@
 import type {
-  IAdminUserDetail, IAdminUserSummary, ICharacter, IInviteExpiryPolicy, IMapOptions3D, IMe, MapType,
-  UserLevel,
+  IAdminUserDetail, IAdminUserSummary, ICharacter, IInviteExpiryPolicy, IMapExportFile, IMapOptions3D,
+  IMe, MapType, UserLevel,
 } from '@wallandshadow/shared';
 
 // ── Wire-format response types (server JSON shape) ───────────────────────────
@@ -264,6 +264,23 @@ export class HonoApiClient {
 
   cloneMap(adventureId: string, mapId: string, name: string, description: string): Promise<{ id: string }> {
     return this.request('POST', `/api/adventures/${adventureId}/maps/${mapId}/clone`, { name, description });
+  }
+
+  exportMap(adventureId: string, mapId: string): Promise<IMapExportFile> {
+    return this.request('GET', `/api/adventures/${adventureId}/maps/${mapId}/export`);
+  }
+
+  importMap(
+    adventureId: string,
+    file: unknown,
+    name: string,
+    description: string,
+  ): Promise<{ id: string; skipped: number }> {
+    return this.request('POST', `/api/adventures/${adventureId}/maps/import`, {
+      file,
+      name,
+      description,
+    });
   }
 
   consolidateMapChanges(adventureId: string, mapId: string, resync: boolean): Promise<void> {

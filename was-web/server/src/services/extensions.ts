@@ -7,39 +7,37 @@ import {
   Changes3D,
   CHANGES_3D_VERSION,
   MAX_CHANGES_3D_BATCH,
-  SimpleChangeTracker,
   SimpleChangeTracker3D,
+  createChangeTracker2D,
   trackChanges,
   trackChanges3D,
   validateChanges3D,
   validateChanges3DArray,
-  GridCoord,
-  GridEdge,
-  coordString,
-  edgeString,
-  FeatureDictionary,
-  IFeature,
   ITokenDictionary,
-  StripedArea,
-  IdDictionary,
-  IMapImage,
-  IAnnotation,
   IMap,
   IMapOptions3D,
   MapType,
   MapType3D,
   defaultMapOptions3D,
   is3DMapType,
+  isChanges3D,
   isValidMapType,
+  MAP_EXPORT_FORMAT,
+  MAP_EXPORT_VERSION,
+  MAX_MAP_DESCRIPTION_LENGTH,
+  MAX_MAP_NAME_LENGTH,
+  IMapExportFile,
+  prepareMapImport,
+  stripChangesForExport,
+  stripChanges3DForExport,
+  isBoundedString,
+  isNonEmptyString,
   normalizeMapOptions3D,
   validateMapOptions3D,
   validateMapOptions3DPatch,
   getUserPolicy,
   IInviteExpiryPolicy,
   defaultInviteExpiryPolicy,
-  getTokenGeometry,
-  Tokens,
-  SimpleTokenDrawing,
   createChangesConverter,
   createTokenAdd,
   createTokenRemove,
@@ -86,19 +84,10 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 // ─── Shared query helpers ────────────────────────────────────────────────────
 
 function buildMapChangeTracker(m: IMap, ownerPolicy: IUserPolicy | undefined) {
-  const tokens = new Tokens(getTokenGeometry(m.ty), new SimpleTokenDrawing());
-  const outlineTokens = new Tokens(getTokenGeometry(m.ty), new SimpleTokenDrawing());
-  const tracker = new SimpleChangeTracker(
-    new FeatureDictionary<GridCoord, StripedArea>(coordString),
-    new FeatureDictionary<GridCoord, StripedArea>(coordString),
-    tokens,
-    outlineTokens,
-    new FeatureDictionary<GridEdge, IFeature<GridEdge>>(edgeString),
-    new FeatureDictionary<GridCoord, IAnnotation>(coordString),
-    new IdDictionary<IMapImage>(),
-    ownerPolicy,
-  );
-  return { tracker, tokens };
+  if (is3DMapType(m.ty)) {
+    throwApiError('internal', `Expected 2D map type, got ${m.ty}`);
+  }
+  return createChangeTracker2D(m.ty, ownerPolicy);
 }
 
 async function reconcileTokenSprites(
@@ -740,11 +729,236 @@ export async function cloneMap(
   return id;
 }
 
+function toUserLevel(level: string): UserLevel {
+  if (level === UserLevel.Higher) return UserLevel.Higher;
+  if (level === UserLevel.Admin) return UserLevel.Admin;
+  if (level !== UserLevel.Basic) {
+    serverLogger.logWarning(`Unknown user level "${level}"; falling back to basic`);
+  }
+  return UserLevel.Basic;
+}
+
+export async function exportMap(
+  db: Db,
+  uid: string,
+  adventureId: string,
+  mapId: string,
+): Promise<IMapExportFile> {
+  if (!UUID_RE.test(adventureId) || !UUID_RE.test(mapId)) {
+    throwApiError('not-found', 'Map not found');
+  }
+
+  const [mapResult, adventureResult] = await Promise.all([
+    db.select().from(maps)
+      .where(and(
+        eq(maps.id, mapId),
+        eq(maps.adventureId, adventureId),
+        isNull(maps.deletedAt),
+      )).limit(1),
+    db.select({ name: adventures.name, ownerId: adventures.ownerId })
+      .from(adventures)
+      .where(and(eq(adventures.id, adventureId), isNull(adventures.deletedAt)))
+      .limit(1),
+  ]);
+
+  const [existingMap] = mapResult;
+  if (!existingMap) {
+    throwApiError('not-found', 'Map not found');
+  }
+
+  const [adventure] = adventureResult;
+  // Authorise BEFORE consolidating: consolidateMapChanges writes a base row and
+  // broadcasts NOTIFY, so the owner check must precede it.
+  if (!adventure || adventure.ownerId !== uid) {
+    throwApiError('not-found', 'Adventure not found');
+  }
+
+  if (!isValidMapType(existingMap.ty)) {
+    serverLogger.logError(`Map ${mapId} has invalid map type "${existingMap.ty}"`);
+    throwApiError('internal', 'Invalid map type');
+  }
+
+  const is3D = is3DMapType(existingMap.ty);
+  const options3d: IMapOptions3D | undefined = is3D
+    ? normalizeMapOptions3D(existingMap.options3d)
+    : undefined;
+
+  const mapRecord: IMap = {
+    adventureName: adventure.name,
+    name: existingMap.name,
+    description: existingMap.description,
+    ty: existingMap.ty,
+    ffa: existingMap.ffa,
+    enableGroupVision: existingMap.enableGroupVision,
+    imagePath: existingMap.imagePath,
+    owner: adventure.ownerId,
+    ...(options3d ? { options3d } : {}),
+  };
+
+  const baseChange = await consolidateMapChanges(db, uid, adventureId, mapId, mapRecord, false, undefined, true);
+
+  let chs: Change[] | Change3D[];
+  if (baseChange === undefined) {
+    chs = [];
+  } else if (isChanges3D(baseChange)) {
+    chs = stripChanges3DForExport(baseChange.chs).chs;
+  } else {
+    chs = stripChangesForExport(baseChange.chs).chs;
+  }
+
+  return {
+    format: MAP_EXPORT_FORMAT,
+    version: MAP_EXPORT_VERSION,
+    exportedAt: new Date().toISOString(),
+    map: {
+      name: existingMap.name,
+      description: existingMap.description,
+      ty: existingMap.ty,
+      ffa: existingMap.ffa,
+      enableGroupVision: existingMap.enableGroupVision,
+      ...(options3d ? { options3d } : {}),
+    },
+    chs,
+  };
+}
+
+export async function importMap(
+  db: Db,
+  uid: string,
+  adventureId: string,
+  file: unknown,
+  name: string | undefined,
+  description: string | undefined,
+): Promise<{ id: string; skipped: number }> {
+  if (!UUID_RE.test(adventureId)) {
+    throwApiError('not-found', 'Adventure not found');
+  }
+
+  const [adventure] = await db.select({ ownerId: adventures.ownerId })
+    .from(adventures)
+    .where(and(eq(adventures.id, adventureId), isNull(adventures.deletedAt)))
+    .limit(1);
+  if (!adventure || adventure.ownerId !== uid) {
+    throwApiError('not-found', 'Adventure not found');
+  }
+
+  const [user] = await db.select({ level: users.level })
+    .from(users)
+    .where(eq(users.id, uid))
+    .limit(1);
+  if (!user) {
+    throwApiError('permission-denied', 'No profile available');
+  }
+
+  const policy = getUserPolicy(toUserLevel(user.level));
+  const prepared = prepareMapImport(file, policy, uid);
+  if (!prepared.ok) {
+    throwApiError('invalid-argument', prepared.error);
+  }
+
+  const imported = prepared.value;
+  const finalName = name !== undefined ? name : imported.map.name;
+  const finalDescription = description !== undefined ? description : imported.map.description;
+
+  if (!isNonEmptyString(finalName, MAX_MAP_NAME_LENGTH)) {
+    throwApiError('invalid-argument', `Map name must be a non-empty string of at most ${MAX_MAP_NAME_LENGTH} characters`);
+  }
+  if (!isBoundedString(finalDescription, MAX_MAP_DESCRIPTION_LENGTH)) {
+    throwApiError('invalid-argument', `Map description must be a string of at most ${MAX_MAP_DESCRIPTION_LENGTH} characters`);
+  }
+
+  const id = uuidv7();
+  const options3d: IMapOptions3D | null = imported.kind === '3d'
+    ? (imported.map.options3d ?? { ...defaultMapOptions3D })
+    : null;
+
+  await db.transaction(async (tx) => {
+    const [txAdventure] = await tx.select({ ownerId: adventures.ownerId })
+      .from(adventures)
+      .where(and(eq(adventures.id, adventureId), isNull(adventures.deletedAt)))
+      .limit(1);
+    if (!txAdventure || txAdventure.ownerId !== uid) {
+      throwApiError('not-found', 'Adventure not found');
+    }
+
+    const [txUser] = await tx.select({ level: users.level })
+      .from(users)
+      .where(eq(users.id, uid))
+      .limit(1);
+    if (!txUser) {
+      throwApiError('permission-denied', 'No profile available');
+    }
+
+    const [{ mapCount }] = await tx
+      .select({ mapCount: count() })
+      .from(maps)
+      .where(and(eq(maps.adventureId, adventureId), isNull(maps.deletedAt)));
+
+    const txPolicy = getUserPolicy(toUserLevel(txUser.level));
+    if (imported.chs.length > txPolicy.objects) {
+      throwApiError('invalid-argument', `Map exceeds object limit (${txPolicy.objects})`);
+    }
+    if (Number(mapCount) >= txPolicy.maps) {
+      throwApiError('permission-denied', 'You already have the maximum number of maps in this adventure.');
+    }
+
+    await tx.insert(maps).values({
+      id,
+      adventureId,
+      name: finalName,
+      description: finalDescription,
+      ty: imported.map.ty,
+      ffa: imported.map.ffa,
+      enableGroupVision: imported.map.enableGroupVision,
+      imagePath: '',
+      options3d,
+    });
+
+    if (imported.kind === '3d') {
+      const baseChange: Changes3D = {
+        v: CHANGES_3D_VERSION,
+        chs: imported.chs,
+        incremental: false,
+        resync: false,
+        user: uid,
+      };
+      await tx.insert(mapChanges).values({
+        id: uuidv7(),
+        mapId: id,
+        changes: baseChange,
+        isBase: true,
+        resync: false,
+        userId: uid,
+      });
+    } else {
+      const baseChange: Changes = {
+        chs: imported.chs,
+        incremental: false,
+        resync: false,
+        user: uid,
+      };
+      await tx.insert(mapChanges).values({
+        id: uuidv7(),
+        mapId: id,
+        changes: baseChange,
+        isBase: true,
+        resync: false,
+        userId: uid,
+      });
+      await syncMapImagesFromChanges(tx, id, imported.chs);
+    }
+  });
+
+  await notifySafe(notifyAdventureDetail(adventureId));
+  return { id, skipped: imported.skipped };
+}
+
 // ─── Consolidation ───────────────────────────────────────────────────────────
 
 interface ConsolidateResult {
   baseChange: Changes | Changes3D | undefined;
   isNew: boolean;
+  lockContended?: boolean;
 }
 
 async function tryConsolidateMapChanges3D(
@@ -760,7 +974,7 @@ async function tryConsolidateMapChanges3D(
       sql`SELECT pg_try_advisory_xact_lock(hashtext(${mapId})) AS acquired`,
     );
     const acquired = (lockRows.rows[0] as { acquired: boolean }).acquired;
-    if (!acquired) return { baseChange: undefined, isNew: false };
+    if (!acquired) return { baseChange: undefined, isNew: false, lockContended: true };
 
     // Read options3d inside the locked transaction so consolidation always uses
     // the authoritative committed map options.
@@ -877,12 +1091,12 @@ async function tryConsolidateMapChanges3D(
     return { baseChange: newBaseChange, isNew: true, notifyInfo: { id: returnedRow.id, seq: returnedRow.seq.toString() } };
   });
 
-  const { notifyInfo, baseChange, isNew } = txResult;
+  const { notifyInfo, baseChange, isNew, lockContended } = txResult;
   if (notifyInfo) {
     await notifySafe(notifyMapChange(mapId, notifyInfo.id, notifyInfo.seq));
   }
 
-  return { baseChange, isNew };
+  return { baseChange, isNew, lockContended };
 }
 
 async function tryConsolidateMapChanges(
@@ -907,7 +1121,7 @@ async function tryConsolidateMapChanges(
       sql`SELECT pg_try_advisory_xact_lock(hashtext(${mapId})) AS acquired`,
     );
     const acquired = (lockRows.rows[0] as { acquired: boolean }).acquired;
-    if (!acquired) return { baseChange: undefined, isNew: false };
+    if (!acquired) return { baseChange: undefined, isNew: false, lockContended: true };
 
     const baseRows = await tx.select({ id: mapChanges.id, seq: mapChanges.seq, changes: mapChanges.changes })
       .from(mapChanges)
@@ -1007,12 +1221,12 @@ async function tryConsolidateMapChanges(
     return { baseChange: newBaseChange, isNew: true, notifyInfo: { id: returnedRow.id, seq: returnedRow.seq.toString() } };
   });
 
-  const { notifyInfo, baseChange, isNew } = txResult;
+  const { notifyInfo, baseChange, isNew, lockContended } = txResult;
   if (notifyInfo) {
     await notifySafe(notifyMapChange(mapId, notifyInfo.id, notifyInfo.seq));
   }
 
-  return { baseChange, isNew };
+  return { baseChange, isNew, lockContended };
 }
 
 export async function consolidateMapChanges(
@@ -1023,10 +1237,17 @@ export async function consolidateMapChanges(
   m: IMap,
   resync: boolean,
   syncChanges?: (tokenDict: ITokenDictionary) => void,
+  throwOnLockContention = false,
 ): Promise<Changes | Changes3D | undefined> {
   const maxIterations = 20;
   for (let i = 0; i < maxIterations; ++i) {
     const result = await tryConsolidateMapChanges(db, uid, mapId, m, resync, syncChanges);
+    if (result.lockContended) {
+      if (throwOnLockContention) {
+        throwApiError('resource-exhausted', 'Map is currently being consolidated; please try again');
+      }
+      return undefined;
+    }
     if (!result.isNew) {
       return result.baseChange;
     }

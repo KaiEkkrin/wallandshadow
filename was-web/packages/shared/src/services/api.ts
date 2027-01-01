@@ -5,6 +5,7 @@ import { IIdentified } from '../data/identified';
 import { IImage } from '../data/image';
 import { IInvite } from '../data/invite';
 import { IMap, IMapOptions3D, MapType } from '../data/map';
+import { IMapExportFile } from '../data/mapTransfer';
 import { IInviteExpiryPolicy } from '../data/policy';
 import { UserLevel } from '../data/policy';
 import { IAdventureSummary } from '../data/profile';
@@ -70,6 +71,13 @@ export interface IApi {
     name: string,
     description: string,
   ): Promise<string>;
+  exportMap(adventureId: string, mapId: string): Promise<IMapExportFile>;
+  importMap(
+    adventureId: string,
+    file: unknown,
+    name: string,
+    description: string,
+  ): Promise<{ id: string; skipped: number }>;
   updateMap(
     adventureId: string,
     mapId: string,
