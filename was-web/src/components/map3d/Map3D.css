@@ -71,3 +71,31 @@
   align-items: center;
   justify-content: center;
 }
+
+.Map3D-debug-overlay {
+  position: fixed;
+  left: 4.25rem;
+  bottom: 0.75rem;
+  z-index: 1500;
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.375rem;
+  background-color: rgba(12, 16, 26, 0.86);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  color: #e2e8f0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.72rem;
+  line-height: 1.4;
+  max-width: min(36rem, calc(100vw - 5.5rem));
+  pointer-events: auto;
+  user-select: text;
+}
+
+.Map3D-debug-overlay-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.25rem;
+  font-weight: 600;
+  color: #38bdf8;
+}

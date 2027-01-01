@@ -44,6 +44,7 @@ describe('displaySettings3d', () => {
       stippleMode: 'corridor',
       stippleCorridorWidth: 1.0,
       shadowMapSize: 512,
+      showDebugOverlay: false,
     });
     expect(loadDisplaySettings3D(storage)).toEqual({
       renderScale: '100',
@@ -51,6 +52,7 @@ describe('displaySettings3d', () => {
       stippleMode: 'corridor',
       stippleCorridorWidth: 1.0,
       shadowMapSize: 512,
+      showDebugOverlay: false,
     });
   });
 
@@ -62,6 +64,7 @@ describe('displaySettings3d', () => {
       stippleMode: 'y-slice',
       stippleCorridorWidth: 1.55,
       shadowMapSize: 256,
+      showDebugOverlay: true,
     };
 
     saveDisplaySettings3D(settings, storage);
@@ -73,6 +76,7 @@ describe('displaySettings3d', () => {
       stippleMode: 'off',
       stippleCorridorWidth: 0.5,
       shadowMapSize: 256,
+      showDebugOverlay: false,
     };
     saveDisplaySettings3D(boundaryLow, storage);
     expect(loadDisplaySettings3D(storage)).toEqual(boundaryLow);
@@ -83,6 +87,7 @@ describe('displaySettings3d', () => {
       stippleMode: 'corridor',
       stippleCorridorWidth: 2.0,
       shadowMapSize: 512,
+      showDebugOverlay: true,
     };
     saveDisplaySettings3D(boundaryHigh, storage);
     expect(loadDisplaySettings3D(storage)).toEqual(boundaryHigh);
@@ -122,6 +127,7 @@ describe('displaySettings3d', () => {
         stippleMode: 'corridor-50',
         stippleCorridorWidth: 1.25,
         shadowMapSize: 1024,
+        showDebugOverlay: 'yes',
       })
     );
 
@@ -131,6 +137,7 @@ describe('displaySettings3d', () => {
       stippleMode: 'corridor',
       stippleCorridorWidth: 1.25,
       shadowMapSize: 512,
+      showDebugOverlay: false,
     });
 
     storage.setItem(key, JSON.stringify({ shadowMapSize: 'big' }));

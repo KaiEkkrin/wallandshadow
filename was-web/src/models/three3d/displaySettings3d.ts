@@ -9,6 +9,7 @@ export interface DisplaySettings3D {
   stippleMode: StippleMode3D;
   stippleCorridorWidth: number;
   shadowMapSize: ShadowMapSize3D;
+  showDebugOverlay: boolean;
 }
 
 export const MIN_STIPPLE_CORRIDOR_WIDTH = 0.5;
@@ -20,6 +21,7 @@ export const DEFAULT_DISPLAY_SETTINGS_3D: DisplaySettings3D = {
   stippleMode: 'corridor',
   stippleCorridorWidth: 1.0,
   shadowMapSize: 512,
+  showDebugOverlay: false,
 };
 
 const DISPLAY_SETTINGS_3D_STORAGE_KEY = 'wallandshadow.displaySettings3d';
@@ -82,6 +84,10 @@ function normalizeDisplaySettings3D(raw: unknown): DisplaySettings3D {
     shadowMapSize: isShadowMapSize3D(obj.shadowMapSize)
       ? obj.shadowMapSize
       : DEFAULT_DISPLAY_SETTINGS_3D.shadowMapSize,
+    showDebugOverlay:
+      typeof obj.showDebugOverlay === 'boolean'
+        ? obj.showDebugOverlay
+        : DEFAULT_DISPLAY_SETTINGS_3D.showDebugOverlay,
   };
 }
 
