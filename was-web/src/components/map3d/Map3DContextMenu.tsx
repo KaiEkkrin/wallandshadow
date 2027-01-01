@@ -7,6 +7,7 @@ import ListGroup from 'react-bootstrap/ListGroup';
 import {
   faBezierCurve,
   faCrosshairs,
+  faLightbulb,
   faMapMarker,
   faPlus,
   faSquare,
@@ -14,7 +15,7 @@ import {
 } from '@fortawesome/free-solid-svg-icons';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 
-import type { IAnnotation3D, IToken3D } from '@wallandshadow/shared';
+import type { IAnnotation3D, ILight3D, IToken3D } from '@wallandshadow/shared';
 import type { EditMode3D } from '../../models/three3d/map3dStateMachine';
 
 interface IMap3DContextMenuItemProps {
@@ -43,10 +44,12 @@ export interface IMap3DContextMenuProps {
   pageBottom: number;
   tokens: IToken3D[];
   note: IAnnotation3D | undefined;
+  light: ILight3D | undefined;
   canDoAnything: boolean;
   editToken: (id: string | undefined) => void;
   editCharacterToken: (id: string | undefined) => void;
   editNote: () => void;
+  editLight: (light: ILight3D) => void;
   targetCameraHere: () => void;
   setEditMode: (mode: EditMode3D) => void;
 }
@@ -60,10 +63,12 @@ function Map3DContextMenu({
   pageBottom,
   tokens,
   note,
+  light,
   canDoAnything,
   editToken,
   editCharacterToken,
   editNote,
+  editLight,
   targetCameraHere,
   setEditMode,
 }: IMap3DContextMenuProps) {
@@ -105,6 +110,13 @@ function Map3DContextMenu({
     editNote();
     hide();
   }, [editNote, hide]);
+
+  const handleEditLight = useCallback(() => {
+    if (light !== undefined) {
+      editLight(light);
+    }
+    hide();
+  }, [light, editLight, hide]);
 
   const handleTargetHere = useCallback(() => {
     targetCameraHere();
@@ -164,6 +176,13 @@ function Map3DContextMenu({
         <Map3DContextMenuItem visible={canDoAnything} onClick={handleEditNote}>
           <FontAwesomeIcon className="me-2" icon={faMapMarker} color="white" />
           {noteLabel}
+        </Map3DContextMenuItem>
+        <Map3DContextMenuItem
+          visible={canDoAnything && light !== undefined}
+          onClick={handleEditLight}
+        >
+          <FontAwesomeIcon className="me-2" icon={faLightbulb} color="white" />
+          Edit light
         </Map3DContextMenuItem>
         <Map3DContextMenuItem onClick={handleTargetHere}>
           <FontAwesomeIcon className="me-2" icon={faCrosshairs} color="white" />

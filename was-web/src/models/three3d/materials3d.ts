@@ -1449,19 +1449,18 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
         })
           // Mode 3: LoS + Placed Colored Lights (semantic umbra vs dim cool penumbra vs lit colored light)
           .Else(() => {
-            If(losVis.lessThan(0.001), () => {
-              finalColor.assign(vec3(0.0));
-            }).Else(() => {
-              const penumbra = stylized.mul(vec3(0.19, 0.23, 0.32));
+            const effectiveVis = mix(uLosDimFloor, float(1.0), losVis);
+            const penumbra = stylized.mul(vec3(0.19, 0.23, 0.32));
 
-              // In pure Grid-DDA mode (uLosMethod == 0), accumulate soft Grid-DDA colored lights here.
-              // In Hybrid mode (uLosMethod == 2), hardware cubemap PointLights supply the smooth
-              // colored lighting & light bleed (strictly masked by `losVis` in `colorNode` below),
-              // while `emissiveNode` supplies the crisp non-semantic cool penumbra!
-              If(uLosMethod.lessThan(0.5), () => {
-                const lightAccum = vec3(0.0).toVar();
-                const lCount = int(uLightCount);
+            // In pure Grid-DDA mode (uLosMethod == 0), accumulate soft Grid-DDA colored lights here.
+            // In Hybrid mode (uLosMethod == 2), hardware cubemap PointLights supply the smooth
+            // colored lighting & light bleed (strictly masked by `losVis` in `colorNode` below),
+            // while `emissiveNode` supplies the crisp non-semantic cool penumbra!
+            If(uLosMethod.lessThan(0.5), () => {
+              const lightAccum = vec3(0.0).toVar();
+              const lCount = int(uLightCount);
 
+              If(losVis.greaterThan(0.001), () => {
                 Loop(MAX_LIGHTS, ({ i }) => {
                   If(i.greaterThanEqual(lCount), () => {
                     Break();
@@ -1482,13 +1481,13 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
                     });
                   });
                 });
-
-                const litByPlaced = stylized.mul(lightAccum);
-                finalColor.assign(penumbra.add(litByPlaced).mul(losVis));
-              }).Else(() => {
-                // Hybrid mode: soft non-semantic cool penumbra gated strictly by soft observer LoS
-                finalColor.assign(penumbra.mul(losVis));
               });
+
+              finalColor.assign(penumbra.mul(effectiveVis).add(stylized.mul(lightAccum).mul(losVis)));
+            }).Else(() => {
+              // Hybrid mode: soft non-semantic cool penumbra scaled by effectiveVis
+              // (exact 0.0 in strict 'los', 0.25 * penumbra in owner 'dim')
+              finalColor.assign(penumbra.mul(effectiveVis));
             });
           });
       });
@@ -1578,18 +1577,19 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
   const translucentWallMaterial = makeSwitchableMaterial(instanceColor, false, false, true, false);
 
   // Visual light-source fixture material:
-  // Hides out-of-LoS light bulbs in LoS modes (Grid-DDA and Hybrid), while showing ALL light bulbs
-  // in `see-everything-lights` builder mode (uLightingMode == 1).
+  // Hides out-of-LoS light bulbs in strict 'los' mode, dims them in owner 'dim' preview,
+  // and shows all light bulbs at full brightness in `see-everything-lights` mode (uLightingMode == 1).
+  // NodeMaterial automatically multiplies colorNode by instanceColor on InstancedMesh.
   const lightFixtureMaterial = new MeshBasicNodeMaterial();
   lightFixtureMaterial.colorNode = Fn(() => {
-    const outCol = instanceColor.toVar();
+    const gain = float(1.0).toVar();
     const useDdaGate = uLightingMode.greaterThan(1.5).and(abs(uLosMethod.sub(1.0)).greaterThan(0.25));
     If(useDdaGate, () => {
       const vis = computeMultiViewerSoftLos(positionWorld, vec3(0.0, 1.0, 0.0), float(0.0), float(0.0));
-      Discard(vis.lessThan(0.001));
-      outCol.assign(instanceColor.mul(vis));
+      Discard(vis.lessThan(0.001).and(uLosDimFloor.lessThan(0.001)));
+      gain.assign(mix(uLosDimFloor, float(1.0), vis));
     });
-    return outCol;
+    return vec3(gain);
   })();
 
   // Exact semantic cell visibility check used by parity overlay & offscreen readback:
@@ -1717,4 +1717,29 @@ export function createSandboxMaterialBundle(uniforms: SandboxShaderUniforms): {
       createdTokenMaterials.length = 0;
     },
   };
+}
+
+/**
+ * X-ray reveal material for occluded placed lights and Shift-flipped light previews.
+ * Renders only fragments behind existing geometry (`THREE.GreaterDepth`) with a Fresnel rim.
+ * `NodeMaterial` auto-multiplies `colorNode` by `instanceColor` on `InstancedMesh`.
+ */
+export function createLightXrayMaterial(): MeshBasicNodeMaterial {
+  const mat = new MeshBasicNodeMaterial({
+    depthTest: true,
+    depthFunc: THREE.GreaterDepth,
+    depthWrite: false,
+    transparent: true,
+  });
+  const rimNode = Fn(() => {
+    const n = normalize(normalWorld);
+    const v = normalize(cameraPosition.sub(positionWorld));
+    return pow(clamp(float(1.0).sub(abs(dot(n, v))), 0.0, 1.0), 2.0);
+  });
+  mat.colorNode = vec3(1.0);
+  mat.opacityNode = Fn(() => {
+    const rim = rimNode();
+    return clamp(float(0.18).add(rim.mul(0.54)), 0.0, 0.72);
+  })();
+  return mat;
 }

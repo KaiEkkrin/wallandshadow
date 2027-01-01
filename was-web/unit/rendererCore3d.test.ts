@@ -455,4 +455,76 @@ describe('RendererCore3D async init/dispose fencing', () => {
     );
     core.dispose();
   });
+
+  test('maxShadowCastingLights returns 16 on WebGPU with >=24 stage bindings and caps at 8 on WebGL2 or strict-16 WebGPU', async () => {
+    vi.stubGlobal('navigator', {
+      gpu: {
+        requestAdapter: async () => ({
+          limits: {
+            maxSampledTexturesPerShaderStage: 24,
+            maxSamplersPerShaderStage: 24,
+            maxTextureDimension2D: 8192,
+          },
+          info: { vendor: 'v', architecture: '', device: '', description: '' },
+        }),
+      },
+    });
+    const gpu24Fake = createFakeRenderer({ isWebGPUBackend: true });
+    const core = new RendererCore3D({
+      container: createMockContainer(),
+      createRenderer: () => gpu24Fake.renderer,
+    });
+    await core.init({
+      backend: 'webgpu',
+      renderScale: '100',
+      upscaler: 'bilinear',
+      scene: new THREE.Scene(),
+      camera: new THREE.PerspectiveCamera(),
+    });
+    expect(core.maxShadowCastingLights).toBe(16);
+
+    vi.stubGlobal('navigator', {
+      gpu: {
+        requestAdapter: async () => ({
+          limits: {
+            maxSampledTexturesPerShaderStage: 16,
+            maxSamplersPerShaderStage: 16,
+            maxTextureDimension2D: 8192,
+          },
+          info: { vendor: 'v', architecture: '', device: '', description: '' },
+        }),
+      },
+    });
+    const gpu16Fake = createFakeRenderer({ isWebGPUBackend: true });
+    const core16 = new RendererCore3D({
+      container: createMockContainer(),
+      createRenderer: () => gpu16Fake.renderer,
+    });
+    await core16.init({
+      backend: 'webgpu',
+      renderScale: '100',
+      upscaler: 'bilinear',
+      scene: new THREE.Scene(),
+      camera: new THREE.PerspectiveCamera(),
+    });
+    expect(core16.maxShadowCastingLights).toBe(8);
+
+    const glFake = createFakeRenderer({ isWebGLBackend: true });
+    const coreGl = new RendererCore3D({
+      container: createMockContainer(),
+      createRenderer: () => glFake.renderer,
+    });
+    await coreGl.init({
+      backend: 'webgl2',
+      renderScale: '100',
+      upscaler: 'bilinear',
+      scene: new THREE.Scene(),
+      camera: new THREE.PerspectiveCamera(),
+    });
+    expect(coreGl.maxShadowCastingLights).toBe(8);
+
+    core.dispose();
+    core16.dispose();
+    coreGl.dispose();
+  });
 });

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import {
   DEFAULT_DISPLAY_SETTINGS_3D,
+  isShadowMapSize3D,
   loadDisplaySettings3D,
   saveDisplaySettings3D,
   type DisplaySettings3D,
@@ -42,12 +43,16 @@ describe('displaySettings3d', () => {
       upscaler: 'fsr1',
       stippleMode: 'corridor',
       stippleCorridorWidth: 1.0,
+      shadowMapSize: 512,
+      showDebugOverlay: false,
     });
     expect(loadDisplaySettings3D(storage)).toEqual({
       renderScale: '100',
       upscaler: 'fsr1',
       stippleMode: 'corridor',
       stippleCorridorWidth: 1.0,
+      shadowMapSize: 512,
+      showDebugOverlay: false,
     });
   });
 
@@ -58,6 +63,8 @@ describe('displaySettings3d', () => {
       upscaler: 'bilinear',
       stippleMode: 'y-slice',
       stippleCorridorWidth: 1.55,
+      shadowMapSize: 256,
+      showDebugOverlay: true,
     };
 
     saveDisplaySettings3D(settings, storage);
@@ -68,6 +75,8 @@ describe('displaySettings3d', () => {
       upscaler: 'fsr1',
       stippleMode: 'off',
       stippleCorridorWidth: 0.5,
+      shadowMapSize: 256,
+      showDebugOverlay: false,
     };
     saveDisplaySettings3D(boundaryLow, storage);
     expect(loadDisplaySettings3D(storage)).toEqual(boundaryLow);
@@ -77,6 +86,8 @@ describe('displaySettings3d', () => {
       upscaler: 'fsr1',
       stippleMode: 'corridor',
       stippleCorridorWidth: 2.0,
+      shadowMapSize: 512,
+      showDebugOverlay: true,
     };
     saveDisplaySettings3D(boundaryHigh, storage);
     expect(loadDisplaySettings3D(storage)).toEqual(boundaryHigh);
@@ -115,6 +126,8 @@ describe('displaySettings3d', () => {
         upscaler: 'dlss',
         stippleMode: 'corridor-50',
         stippleCorridorWidth: 1.25,
+        shadowMapSize: 1024,
+        showDebugOverlay: 'yes',
       })
     );
 
@@ -123,7 +136,17 @@ describe('displaySettings3d', () => {
       upscaler: 'fsr1',
       stippleMode: 'corridor',
       stippleCorridorWidth: 1.25,
+      shadowMapSize: 512,
+      showDebugOverlay: false,
     });
+
+    storage.setItem(key, JSON.stringify({ shadowMapSize: 'big' }));
+    expect(loadDisplaySettings3D(storage).shadowMapSize).toBe(512);
+
+    expect(isShadowMapSize3D(512)).toBe(true);
+    expect(isShadowMapSize3D(256)).toBe(true);
+    expect(isShadowMapSize3D(1024)).toBe(false);
+    expect(isShadowMapSize3D('big')).toBe(false);
   });
 
   test('falls back on NaN/non-finite and clamps out-of-range stippleCorridorWidth to [0.5, 2.0]', () => {

@@ -32,8 +32,10 @@ import { addToast } from './components/extensions';
 import ImageDeletionModal from './components/ImageDeletionModal';
 import MapAnnotations from './components/MapAnnotations';
 import { ShowAnnotationFlags } from './components/MapAnnotations.types';
+import LightEditor3D from './components/map3d/LightEditor3D';
 import Map3DContextMenu from './components/map3d/Map3DContextMenu';
 import Map3DControls from './components/map3d/Map3DControls';
+import Map3DDebugOverlay from './components/map3d/Map3DDebugOverlay';
 import Map3DSettingsModal from './components/map3d/Map3DSettingsModal';
 import Map3DTokenOverlays from './components/map3d/Map3DTokenOverlays';
 import Unsupported3DBrowser from './components/map3d/Unsupported3DBrowser';
@@ -878,6 +880,7 @@ function Map3D({ map }: IMap3DProps) {
   }, [marqueeRect]);
 
   const alwaysCanSaveToken = useCallback(() => true, []);
+  const getDebugInfo = useCallback(() => drawingRef.current?.getDebugInfo() ?? null, []);
 
   if (unsupported !== null) {
     return (
@@ -963,6 +966,10 @@ function Map3D({ map }: IMap3DProps) {
           onContextMenu={handleCanvasContextMenu}
         />
         <Map3DTokenOverlays overlays={tokenOverlays} />
+        <Map3DDebugOverlay
+          enabled={displaySettings.showDebugOverlay}
+          getDebugInfo={getDebugInfo}
+        />
         {marqueeStyle && <div className="Map3D-marquee" style={marqueeStyle} />}
         {isInitializing && <Throbber />}
         <MapAnnotations
@@ -1026,6 +1033,13 @@ function Map3D({ map }: IMap3DProps) {
             ui?.saveNote(id, colour, text, visibleToPlayers)
           }
         />
+        <LightEditor3D
+          show={uiState.showLightEditor}
+          light={uiState.lightToEdit}
+          handleClose={() => ui?.closeLightEditor()}
+          handleDelete={() => ui?.deleteLightEdit()}
+          handleSave={(colour, radius) => ui?.saveLightEdit(colour, radius)}
+        />
         <Map3DContextMenu
           show={uiState.showContextMenu}
           hide={() => ui?.hideContextMenu()}
@@ -1035,10 +1049,12 @@ function Map3D({ map }: IMap3DProps) {
           pageBottom={viewportSize.height}
           tokens={uiState.contextMenuTokens}
           note={uiState.contextMenuNote}
+          light={uiState.contextMenuLight}
           canDoAnything={canDoAnything}
           editToken={id => ui?.editToken(id)}
           editCharacterToken={id => ui?.editToken(id, true)}
           editNote={() => ui?.editNote()}
+          editLight={light => ui?.openLightEditor(light)}
           targetCameraHere={handleTargetHere}
           setEditMode={mode => ui?.setEditMode(mode)}
         />

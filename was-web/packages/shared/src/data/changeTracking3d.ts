@@ -3,12 +3,15 @@ import {
   Change3D,
   Face3DAdd,
   Face3DRemove,
+  Light3DAdd,
+  Light3DRemove,
   Note3DAdd,
   Note3DRemove,
   Token3DAdd,
   Token3DMove,
   Token3DRemove,
   createFace3DAdd,
+  createLight3DAdd,
   createNote3DAdd,
   createToken3DAdd,
 } from './change3d';
@@ -25,12 +28,18 @@ import {
   IAnnotation3D,
   IFace3D,
   IFeatureDictionary3D,
+  ILight3D,
   IToken3D,
+  LightAnchor3D,
+  MAX_LIGHT_RADIUS_3D,
+  MIN_LIGHT_RADIUS_3D,
   TokenAnchor3D,
   TokenSize3D,
   isFaceSolid3D,
   isImplicitDefaultFloor3D,
+  isValidLightSide3D,
   isValidTokenAnchorForSize3D,
+  lightAnchor3DString,
 } from './feature3d';
 import { IMap, IMapOptions3D, MapType3D, defaultMapOptions3D } from './map';
 import { IUserPolicy } from './policy';
@@ -41,12 +50,17 @@ export interface IChangeTracker3D {
   readonly objectCount: number;
 
   getFace: (position: GridFace3D) => IFace3D | undefined;
+  isFaceSolid: (position: GridFace3D) => boolean;
   faceAdd: (feature: IFace3D) => boolean;
   faceRemove: (position: GridFace3D) => IFace3D | undefined;
   tokenAdd: (map: IMap, user: string, feature: IToken3D, oldAnchor: TokenAnchor3D | undefined) => boolean;
   tokenRemove: (map: IMap, user: string, anchor: TokenAnchor3D, tokenId: string) => IToken3D | undefined;
   noteAdd: (feature: IAnnotation3D) => boolean;
   noteRemove: (position: GridCoord3D) => IAnnotation3D | undefined;
+  getLight: (position: LightAnchor3D) => ILight3D | undefined;
+  getLightsOnFace: (face: GridFace3D) => ILight3D[];
+  lightAdd: (feature: ILight3D) => boolean;
+  lightRemove: (position: LightAnchor3D) => ILight3D | undefined;
 
   changesApplied(): void;
   changesAborted(): void;
@@ -60,6 +74,7 @@ export class SimpleChangeTracker3D implements IChangeTracker3D {
   private readonly _faces: IFeatureDictionary3D<GridFace3D, IFace3D>;
   private readonly _tokens: ITokenDictionary3D;
   private readonly _notes: IFeatureDictionary3D<GridCoord3D, IAnnotation3D>;
+  private readonly _lights: IFeatureDictionary3D<LightAnchor3D, ILight3D>;
   private _userPolicy: IUserPolicy | undefined;
 
   private _objectCount = 0;
@@ -71,14 +86,16 @@ export class SimpleChangeTracker3D implements IChangeTracker3D {
     faces?: IFeatureDictionary3D<GridFace3D, IFace3D>,
     tokens?: ITokenDictionary3D,
     notes?: IFeatureDictionary3D<GridCoord3D, IAnnotation3D>,
+    lights?: IFeatureDictionary3D<LightAnchor3D, ILight3D>,
   ) {
     this._ty = ty;
     this._options = options ?? defaultMapOptions3D;
     this._faces = faces ?? new FeatureDictionary3D<GridFace3D, IFace3D>(face3DString);
     this._tokens = tokens ?? new Tokens3D(ty);
     this._notes = notes ?? new FeatureDictionary3D<GridCoord3D, IAnnotation3D>(coord3DString);
+    this._lights = lights ?? new FeatureDictionary3D<LightAnchor3D, ILight3D>(lightAnchor3DString);
     this._userPolicy = userPolicy;
-    this._objectCount = this._faces.size + this._tokens.size + this._notes.size;
+    this._objectCount = this._faces.size + this._tokens.size + this._notes.size + this._lights.size;
   }
 
   /**
@@ -108,6 +125,10 @@ export class SimpleChangeTracker3D implements IChangeTracker3D {
 
   get notes(): IFeatureDictionary3D<GridCoord3D, IAnnotation3D> {
     return this._notes;
+  }
+
+  get lights(): IFeatureDictionary3D<LightAnchor3D, ILight3D> {
+    return this._lights;
   }
 
   get options(): IMapOptions3D {
@@ -165,6 +186,7 @@ export class SimpleChangeTracker3D implements IChangeTracker3D {
     this._faces.clear();
     this._tokens.clear();
     this._notes.clear();
+    this._lights.clear();
     this._objectCount = 0;
   }
 
@@ -281,6 +303,51 @@ export class SimpleChangeTracker3D implements IChangeTracker3D {
     return this.policyRemove(() => this._notes.remove(position));
   }
 
+  getLight(position: LightAnchor3D): ILight3D | undefined {
+    return this._lights.get(position);
+  }
+
+  getLightsOnFace(face: GridFace3D): ILight3D[] {
+    const out: ILight3D[] = [];
+    const pos = this._lights.get({ face, side: 1 });
+    if (pos !== undefined) {
+      out.push(pos);
+    }
+    const neg = this._lights.get({ face, side: -1 });
+    if (neg !== undefined) {
+      out.push(neg);
+    }
+    return out;
+  }
+
+  lightAdd(feature: ILight3D): boolean {
+    if (
+      !isValidFaceChannel3D(this._ty, feature.position.face.face) ||
+      !isValidLightSide3D(feature.position.side) ||
+      !Number.isFinite(feature.radius) ||
+      feature.radius < MIN_LIGHT_RADIUS_3D ||
+      feature.radius > MAX_LIGHT_RADIUS_3D ||
+      !this.isFaceSolid(feature.position.face)
+    ) {
+      return false;
+    }
+
+    return this.policyAdd(
+      () => this._lights.add(feature),
+      () => this._lights.remove(feature.position),
+    );
+  }
+
+  lightRemove(position: LightAnchor3D): ILight3D | undefined {
+    if (
+      !isValidFaceChannel3D(this._ty, position.face.face) ||
+      !isValidLightSide3D(position.side)
+    ) {
+      return undefined;
+    }
+    return this.policyRemove(() => this._lights.remove(position));
+  }
+
   changesApplied(): void {
     return;
   }
@@ -292,7 +359,8 @@ export class SimpleChangeTracker3D implements IChangeTracker3D {
   /**
    * Produces a minimal consolidated list of `Change3D` entries that reproduces
    * the current state. Emits faces FIRST (so Y=0 `absent` holes are applied
-   * before tokens spanning vertically through them), then tokens, then notes.
+   * before tokens spanning vertically through them and solid hosts exist before
+   * placed lights), then tokens, then notes, then lights.
    */
   getConsolidated(): Change3D[] {
     const all: Change3D[] = [];
@@ -302,6 +370,7 @@ export class SimpleChangeTracker3D implements IChangeTracker3D {
       all.push(createToken3DAdd(token));
     });
     this._notes.forEach(n => all.push(createNote3DAdd(n)));
+    this._lights.forEach(l => all.push(createLight3DAdd(l)));
     return all;
   }
 }
@@ -313,11 +382,13 @@ export function netObjectCount3D(chs: Iterable<Change3D>): number {
       case 'faceAdd':
       case 'tokenAdd':
       case 'noteAdd':
+      case 'lightAdd':
         delta += 1;
         break;
       case 'faceRemove':
       case 'tokenRemove':
       case 'noteRemove':
+      case 'lightRemove':
         delta -= 1;
         break;
       case 'tokenMove':
@@ -355,15 +426,39 @@ function revertChanges(revertFunctions: IRevert[]): void {
   }
 }
 
-function continueApplications(applications: IChangeApplication3D[]): boolean {
+function continueApplications(applications: IChangeApplication3D[]): IRevert[] | undefined {
   const revertFunctions: IRevert[] = [];
   for (const a of applications) {
     const revert = a.continue();
     if (revert === undefined) {
       revertChanges(revertFunctions);
-      return false;
+      return undefined;
     }
     revertFunctions.push(revert);
+  }
+  return revertFunctions;
+}
+
+function checkTouchedHostFaces(tracker: IChangeTracker3D, ordered: Change3D[]): boolean {
+  const checked = new Set<string>();
+  for (const ch of ordered) {
+    let face: GridFace3D | undefined;
+    if (ch.kind === 'faceRemove') {
+      face = ch.position;
+    } else if (ch.kind === 'faceAdd' && ch.feature.kind === 'absent') {
+      face = ch.feature.position;
+    }
+    if (face === undefined) {
+      continue;
+    }
+    const key = face3DString(face);
+    if (checked.has(key)) {
+      continue;
+    }
+    checked.add(key);
+    if (tracker.getLightsOnFace(face).length > 0 && !tracker.isFaceSolid(face)) {
+      return false;
+    }
   }
   return true;
 }
@@ -373,12 +468,14 @@ function continueApplications(applications: IChangeApplication3D[]): boolean {
  * succeeds (calling `changesApplied()`) or the entire batch is rolled back
  * in exact LIFO order (calling `changesAborted()`).
  *
- * Execution is ordered into four sub-phases so batches are order-independent
- * even when combining `defaultFloor` `absent` holes with tall tokens:
- *  - Phase 1a: non-hole removals (solid `faceRemove`, `tokenRemove`, `tokenMove` lift, `noteRemove`)
- *  - Phase 1b: `faceRemove` of `absent` Y=0 floor holes (restoring solid floor after lifted tokens)
+ * Execution is ordered into six sub-phases so batches are order-independent
+ * even when combining `defaultFloor` `absent` holes, tall tokens, and placed lights:
+ *  - Phase 1a: `lightRemove` (reverted last, after host faces are restored)
+ *  - Phase 1b: non-hole removals (solid `faceRemove`, `tokenRemove`, `tokenMove` lift, `noteRemove`)
+ *  - Phase 1c: `faceRemove` of `absent` Y=0 floor holes (restoring solid floor after lifted tokens)
  *  - Phase 2a: `faceAdd` of `absent` Y=0 floor holes (opening pits before tokens enter)
  *  - Phase 2b: solid `faceAdd`, `tokenAdd`, `tokenMove` placement, `noteAdd`
+ *  - Phase 2c: `lightAdd` (after solid host faces are in place)
  */
 export function trackChanges3D(
   map: IMap,
@@ -388,19 +485,29 @@ export function trackChanges3D(
 ): boolean {
   const ordered = Array.from(chs);
 
-  // Partition into Phase 1a (general removals + phase-2 deferred adds) and
-  // Phase 1b (absent-hole removals that restore solid floor).
-  const phase1a: Change3D[] = [];
-  const phase1b: Face3DRemove[] = [];
+  // Partition Phase 1 so LIFO rollback restores host faces before lights
+  // and keeps absent-hole refills after non-hole removals.
+  const phase1a: Light3DRemove[] = [];
+  const phase1b: Change3D[] = [];
+  const phase1c: Face3DRemove[] = [];
   for (const ch of ordered) {
-    if (ch.kind === 'faceRemove' && tracker.getFace(ch.position)?.kind === 'absent') {
-      phase1b.push(ch);
-    } else {
+    if (ch.kind === 'lightRemove') {
       phase1a.push(ch);
+    } else if (ch.kind === 'faceRemove' && tracker.getFace(ch.position)?.kind === 'absent') {
+      phase1c.push(ch);
+    } else {
+      phase1b.push(ch);
     }
   }
 
+  // Run Phase 2a (absent hole additions), then Phase 2b (solid faces, tokens, notes),
+  // then Phase 2c (lights) so opening a Y=0 pit + tall token and adding a wall + light
+  // both work in any array order.
   const phase1Applications: IChangeApplication3D[] = [];
+  const phase2a: IChangeApplication3D[] = [];
+  const phase2b: IChangeApplication3D[] = [];
+  const phase2c: IChangeApplication3D[] = [];
+
   for (const ch of phase1a) {
     const app = trackChange3D(map, tracker, ch, user);
     if (app === undefined) {
@@ -419,25 +526,32 @@ export function trackChanges3D(
       return false;
     }
     phase1Applications.push(app);
-  }
-
-  // Run Phase 2a (absent hole additions) before Phase 2b (all other additions/moves)
-  // so opening a Y=0 pit and placing/moving a tall token into it works in any array order.
-  const phase2a: IChangeApplication3D[] = [];
-  const phase2b: IChangeApplication3D[] = [];
-  for (let i = 0; i < phase1a.length; i++) {
-    const ch = phase1a[i];
-    const app = phase1Applications[i];
     if (ch.kind === 'faceAdd' && ch.feature.kind === 'absent') {
       phase2a.push(app);
+    } else if (ch.kind === 'lightAdd') {
+      phase2c.push(app);
     } else {
       phase2b.push(app);
     }
   }
 
-  if (continueApplications([...phase2a, ...phase2b])) {
-    tracker.changesApplied();
-    return true;
+  for (const ch of phase1c) {
+    const app = trackChange3D(map, tracker, ch, user);
+    if (app === undefined) {
+      revertChanges(phase1Applications);
+      tracker.changesAborted();
+      return false;
+    }
+    phase1Applications.push(app);
+  }
+
+  const phase2Reverts = continueApplications([...phase2a, ...phase2b, ...phase2c]);
+  if (phase2Reverts !== undefined) {
+    if (checkTouchedHostFaces(tracker, ordered)) {
+      tracker.changesApplied();
+      return true;
+    }
+    revertChanges(phase2Reverts);
   }
 
   revertChanges(phase1Applications);
@@ -466,6 +580,10 @@ function trackChange3D(
       return canDoAnything(map, user) ? trackNote3DAdd(tracker, ch) : undefined;
     case 'noteRemove':
       return canDoAnything(map, user) ? trackNote3DRemove(tracker, ch) : undefined;
+    case 'lightAdd':
+      return canDoAnything(map, user) ? trackLight3DAdd(tracker, ch) : undefined;
+    case 'lightRemove':
+      return canDoAnything(map, user) ? trackLight3DRemove(tracker, ch) : undefined;
     default: {
       const exhaustive: never = ch;
       return exhaustive;
@@ -575,6 +693,30 @@ function trackNote3DRemove(
   }
   return {
     revert: () => { tracker.noteAdd(removed); },
+    continue: () => doNothing,
+  };
+}
+
+function trackLight3DAdd(tracker: IChangeTracker3D, ch: Light3DAdd): IChangeApplication3D {
+  return {
+    revert: () => undefined,
+    continue: () => {
+      const added = tracker.lightAdd(ch.feature);
+      return added ? { revert: () => { tracker.lightRemove(ch.feature.position); } } : undefined;
+    },
+  };
+}
+
+function trackLight3DRemove(
+  tracker: IChangeTracker3D,
+  ch: Light3DRemove,
+): IChangeApplication3D | undefined {
+  const removed = tracker.lightRemove(ch.position);
+  if (removed === undefined) {
+    return undefined;
+  }
+  return {
+    revert: () => { tracker.lightAdd(removed); },
     continue: () => doNothing,
   };
 }

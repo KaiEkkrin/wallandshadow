@@ -1,12 +1,15 @@
 import type { RenderScaleMode, UpscalerMode } from './types';
 
 export type StippleMode3D = 'corridor' | 'y-slice' | 'off';
+export type ShadowMapSize3D = 512 | 256;
 
 export interface DisplaySettings3D {
   renderScale: RenderScaleMode;
   upscaler: UpscalerMode;
   stippleMode: StippleMode3D;
   stippleCorridorWidth: number;
+  shadowMapSize: ShadowMapSize3D;
+  showDebugOverlay: boolean;
 }
 
 export const MIN_STIPPLE_CORRIDOR_WIDTH = 0.5;
@@ -17,6 +20,8 @@ export const DEFAULT_DISPLAY_SETTINGS_3D: DisplaySettings3D = {
   upscaler: 'fsr1',
   stippleMode: 'corridor',
   stippleCorridorWidth: 1.0,
+  shadowMapSize: 512,
+  showDebugOverlay: false,
 };
 
 const DISPLAY_SETTINGS_3D_STORAGE_KEY = 'wallandshadow.displaySettings3d';
@@ -49,6 +54,10 @@ export function isStippleMode3D(value: unknown): value is StippleMode3D {
   return typeof value === 'string' && VALID_STIPPLE_MODES.has(value);
 }
 
+export function isShadowMapSize3D(value: unknown): value is ShadowMapSize3D {
+  return value === 512 || value === 256;
+}
+
 export function clampStippleCorridorWidth(value: unknown): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
     return DEFAULT_DISPLAY_SETTINGS_3D.stippleCorridorWidth;
@@ -72,6 +81,13 @@ function normalizeDisplaySettings3D(raw: unknown): DisplaySettings3D {
       ? obj.stippleMode
       : DEFAULT_DISPLAY_SETTINGS_3D.stippleMode,
     stippleCorridorWidth: clampStippleCorridorWidth(obj.stippleCorridorWidth),
+    shadowMapSize: isShadowMapSize3D(obj.shadowMapSize)
+      ? obj.shadowMapSize
+      : DEFAULT_DISPLAY_SETTINGS_3D.shadowMapSize,
+    showDebugOverlay:
+      typeof obj.showDebugOverlay === 'boolean'
+        ? obj.showDebugOverlay
+        : DEFAULT_DISPLAY_SETTINGS_3D.showDebugOverlay,
   };
 }
 

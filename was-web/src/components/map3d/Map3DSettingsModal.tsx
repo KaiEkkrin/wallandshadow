@@ -12,6 +12,7 @@ import {
   clampStippleCorridorWidth,
   type DisplaySettings3D,
   isRenderScaleMode,
+  isShadowMapSize3D,
   isStippleMode3D,
   isUpscalerMode,
   MAX_STIPPLE_CORRIDOR_WIDTH,
@@ -270,7 +271,23 @@ function Map3DSettingsModal({
                   <option value="off">Off</option>
                 </Form.Control>
               </Form.Group>
-              <Form.Group>
+              <Form.Group className="mb-3">
+                <Form.Label htmlFor="map3dShadowMapSize">Shadow map size</Form.Label>
+                <Form.Select
+                  id="map3dShadowMapSize"
+                  value={displaySettings.shadowMapSize}
+                  onChange={e => {
+                    const value = Number(e.target.value);
+                    if (isShadowMapSize3D(value)) {
+                      updateDisplaySettings({ ...displaySettings, shadowMapSize: value });
+                    }
+                  }}
+                >
+                  <option value={512}>512px (Sharp)</option>
+                  <option value={256}>256px (Fast)</option>
+                </Form.Select>
+              </Form.Group>
+              <Form.Group className="mb-3">
                 <Form.Label htmlFor="map3dStippleCorridorWidth">
                   Stipple Corridor Width ({displaySettings.stippleCorridorWidth.toFixed(2)})
                 </Form.Label>
@@ -284,6 +301,20 @@ function Map3DSettingsModal({
                   onChange={e => {
                     const width = clampStippleCorridorWidth(Number(e.target.value));
                     updateDisplaySettings({ ...displaySettings, stippleCorridorWidth: width });
+                  }}
+                />
+              </Form.Group>
+              <Form.Group>
+                <Form.Check
+                  type="switch"
+                  id="map3dShowDebugOverlay"
+                  label="Show 3D debug overlay"
+                  checked={displaySettings.showDebugOverlay}
+                  onChange={e => {
+                    updateDisplaySettings({
+                      ...displaySettings,
+                      showDebugOverlay: e.currentTarget.checked,
+                    });
                   }}
                 />
                 <Form.Text muted>

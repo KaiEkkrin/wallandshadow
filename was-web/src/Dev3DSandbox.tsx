@@ -169,6 +169,11 @@ interface SandboxWindowHandle {
   getConfig: () => SandboxConfig;
   updateConfig: (partial: Partial<SandboxConfig>) => Promise<void>;
   verifyParity: () => Promise<ParityReport>;
+  projectWorldToCanvas: (
+    x: number,
+    y: number,
+    z: number
+  ) => { x: number; y: number; inBounds: boolean } | null;
   runBenchmarkSuite: () => Promise<BenchmarkSuiteReport>;
 }
 
@@ -234,6 +239,7 @@ function Dev3DSandbox() {
         }
       },
       verifyParity: () => engine.verifyParityAsync(),
+      projectWorldToCanvas: (x, y, z) => engine.projectWorldToCanvas(x, y, z),
       runBenchmarkSuite: () => engine.runBenchmarkSuite(),
     };
 

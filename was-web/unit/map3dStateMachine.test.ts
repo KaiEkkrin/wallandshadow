@@ -3,24 +3,31 @@ import { EMPTY, of } from 'rxjs';
 import { describe, expect, it, vi } from 'vitest';
 import {
   CHANGES_3D_VERSION,
+  DEFAULT_LIGHT_RADIUS_3D,
   MapType,
   createFace3DAdd,
+  createFace3DRemove,
+  createLight3DAdd,
+  createLight3DRemove,
   createNote3DAdd,
   createToken3DAdd,
   type Change3D,
   type Changes3D,
   type IAdventureIdentified,
   type IFace3D,
+  type ILight3D,
   type IMap,
   type IPlayer,
   type ISpriteManager,
   type IToken3D,
   type ITokenProperties,
   type IUserPolicy,
+  type LightAnchor3D,
   type TokenAnchor3D,
   type TokenSize3D,
 } from '@wallandshadow/shared';
 
+import { NEUTRAL_GREY_COLOUR_INDEX } from '../src/models/featureColour';
 import { CameraController3D } from '../src/models/three3d/camera3d';
 import { DEFAULT_DISPLAY_SETTINGS_3D, type DisplaySettings3D } from '../src/models/three3d/displaySettings3d';
 import {
@@ -33,7 +40,12 @@ import {
   type ProjectedNote3D,
   type ProjectedTokenOverlay3D,
 } from '../src/models/three3d/drawing3d';
-import { cellCenterToWorld, getToken3DEyeWorldPosition, type WorldPoint3D } from '../src/models/three3d/grid3d';
+import {
+  cellCenterToWorld,
+  getLight3DWorldPosition,
+  getToken3DEyeWorldPosition,
+  type WorldPoint3D,
+} from '../src/models/three3d/grid3d';
 import { ENABLE_UPPER_LEDGE_FLOOR_VISIBILITY } from '../src/models/three3d/gridDda3d';
 import { OccupancyGrid3D } from '../src/models/three3d/occupancyGrid3d';
 import type { FacePlacement3D } from '../src/models/three3d/types';
@@ -2043,5 +2055,671 @@ describe('Map3DUi — 2D-matched mouse & keyboard bindings', () => {
     expect(isEditable3DEventTarget(makeEl('TEXTAREA'))).toBe(true);
     expect(isEditable3DEventTarget(makeEl('SELECT'))).toBe(true);
     expect(isEditable3DEventTarget(makeEl('DIV', null, true))).toBe(true);
+  });
+});
+
+describe('3D placed lights & neutral grey Y=0 floor restore', () => {
+  function makeLight(anchor: LightAnchor3D, colour = 2, radius = DEFAULT_LIGHT_RADIUS_3D): ILight3D {
+    return { position: anchor, colour, radius };
+  }
+
+  function createEchoingSm(options: {
+    map?: IAdventureIdentified<IMap>;
+    uid?: string;
+    fake?: FakeDrawingHandle;
+  } = {}) {
+    const fake = options.fake ?? createFakeDrawing();
+    const uid = options.uid ?? 'owner-1';
+    const submitted: Change3D[][] = [];
+    let sm!: Map3DStateMachine;
+    const sendChanges = vi.fn(async (_advId: string, _mapId: string, chs: Change3D[]) => {
+      submitted.push(chs);
+      sm.applyIncomingChanges({
+        v: CHANGES_3D_VERSION,
+        chs,
+        incremental: true,
+        resync: false,
+        user: uid,
+      });
+    });
+    sm = new Map3DStateMachine({
+      map: options.map ?? makeMap({ options3d: { defaultFloor: true } }),
+      uid,
+      sendChanges,
+      drawing: fake.drawing,
+    });
+    return { sm, fake, sendChanges, submitted };
+  }
+
+  it('placeLight, updateLight, and removeLight submit exact Change3D batches and sync Drawing3DSnapshot.lights', async () => {
+    const { sm, fake, sendChanges, submitted } = createEchoingSm({
+      map: makeMap({ options3d: { defaultFloor: true } }),
+    });
+    const wallFace = { x: 2, y: 0, z: 0, face: 'f0' as const };
+    const anchor: LightAnchor3D = { face: wallFace, side: 1 };
+
+    sm.applyIncomingChanges(
+      makeBaseChanges([createFace3DAdd({ position: wallFace, colour: 1, kind: 'solid' })])
+    );
+    expect(sm.getLights()).toEqual([]);
+    expect(fake.lastSnapshot?.lights).toEqual([]);
+
+    // Default radius = DEFAULT_LIGHT_RADIUS_3D (8)
+    sm.placeLight(anchor, 3);
+    await Promise.resolve();
+    expect(submitted[0]).toEqual([createLight3DAdd({ position: anchor, colour: 3, radius: DEFAULT_LIGHT_RADIUS_3D })]);
+    expect(sm.getLight(anchor)).toEqual({ position: anchor, colour: 3, radius: DEFAULT_LIGHT_RADIUS_3D });
+    expect(sm.getLights()).toEqual([{ position: anchor, colour: 3, radius: DEFAULT_LIGHT_RADIUS_3D }]);
+    expect(fake.lastSnapshot?.lights).toEqual([{ position: anchor, colour: 3, radius: DEFAULT_LIGHT_RADIUS_3D }]);
+
+    // Unchanged updateLight is a no-op
+    sm.updateLight(anchor, 3, DEFAULT_LIGHT_RADIUS_3D);
+    await Promise.resolve();
+    expect(sendChanges).toHaveBeenCalledTimes(1);
+
+    // Changed updateLight submits atomic [lightRemove, lightAdd]
+    sm.updateLight(anchor, 5, 14);
+    await Promise.resolve();
+    expect(submitted[1]).toEqual([
+      createLight3DRemove(anchor),
+      createLight3DAdd({ position: anchor, colour: 5, radius: 14 }),
+    ]);
+    expect(sm.getLight(anchor)).toEqual({ position: anchor, colour: 5, radius: 14 });
+    expect(fake.lastSnapshot?.lights).toEqual([{ position: anchor, colour: 5, radius: 14 }]);
+
+    // setMap changing options3d preserves placed lights
+    sm.setMap(makeMap({ options3d: { defaultFloor: false } }));
+    expect(sm.getLight(anchor)).toEqual({ position: anchor, colour: 5, radius: 14 });
+    sm.setMap(makeMap({ options3d: { defaultFloor: true } }));
+
+    // removeLight submits [lightRemove] and clears snapshot
+    sm.removeLight(anchor);
+    await Promise.resolve();
+    expect(submitted[2]).toEqual([createLight3DRemove(anchor)]);
+    expect(sm.getLight(anchor)).toBeUndefined();
+    expect(sm.getLights()).toEqual([]);
+    expect(fake.lastSnapshot?.lights).toEqual([]);
+
+    // Non-owner cannot place lights
+    const player = createEchoingSm({
+      map: makeMap({ ffa: false, options3d: { defaultFloor: true } }),
+      uid: 'player-1',
+    });
+    player.sm.applyIncomingChanges(
+      makeBaseChanges([createFace3DAdd({ position: wallFace, colour: 1, kind: 'solid' })])
+    );
+    player.sm.placeLight(anchor, 2);
+    await Promise.resolve();
+    expect(player.sendChanges).not.toHaveBeenCalled();
+
+    player.sm.dispose();
+    player.fake.dispose();
+    sm.dispose();
+    fake.dispose();
+  });
+
+  it('repainting a wall or floor that hosts lights preserves attached lights without emitting lightRemove (Review Focus #1)', () => {
+    const fake = createFakeDrawing();
+    const sm = new Map3DStateMachine({
+      map: makeMap({ options3d: { defaultFloor: true } }),
+      uid: 'owner-1',
+      sendChanges: vi.fn().mockResolvedValue(undefined),
+      drawing: fake.drawing,
+    });
+    const wallFace = { x: 2, y: 0, z: 0, face: 'f0' as const };
+    const floorFace = { x: 1, y: 0, z: 0, face: 'floor' as const };
+    const wallLightA = makeLight({ face: wallFace, side: 1 }, 1, 8);
+    const wallLightB = makeLight({ face: wallFace, side: -1 }, 4, 12);
+    const floorLight = makeLight({ face: floorFace, side: 1 }, 6, 10);
+
+    sm.applyIncomingChanges(
+      makeBaseChanges([
+        createFace3DAdd({ position: wallFace, colour: 1, kind: 'solid' }),
+        createFace3DAdd({ position: floorFace, colour: 2, kind: 'solid' }),
+        createLight3DAdd(wallLightA),
+        createLight3DAdd(wallLightB),
+        createLight3DAdd(floorLight),
+      ])
+    );
+
+    const wallRepaint = sm.buildWallChanges([wallFace], 4);
+    expect(wallRepaint).toEqual([
+      createFace3DRemove(wallFace),
+      createFace3DAdd({ position: wallFace, colour: 4, kind: 'solid' }),
+    ]);
+
+    const floorRepaint = sm.buildFloorChanges([{ x: 1, y: 0, z: 0 }], 5);
+    expect(floorRepaint).toEqual([
+      createFace3DRemove(floorFace),
+      createFace3DAdd({ position: floorFace, colour: 5, kind: 'solid' }),
+    ]);
+
+    // Restoring Y=0 coloured floor to implicit default via NEUTRAL_GREY_COLOUR_INDEX also keeps floor light intact
+    const floorRestore = sm.buildFloorChanges([{ x: 1, y: 0, z: 0 }], NEUTRAL_GREY_COLOUR_INDEX);
+    expect(floorRestore).toEqual([createFace3DRemove(floorFace)]);
+
+    sm.applyIncomingChanges({
+      v: CHANGES_3D_VERSION,
+      chs: [...wallRepaint, ...floorRestore],
+      incremental: true,
+      resync: false,
+      user: 'owner-1',
+    });
+    expect(sm.getLights()).toHaveLength(3);
+
+    sm.dispose();
+    fake.dispose();
+  });
+
+  it('erasing walls, Y=1 floors, or punching Y=0 holes prepends lightRemove for all attached lights atomically', () => {
+    const fake = createFakeDrawing();
+    const sm = new Map3DStateMachine({
+      map: makeMap({ options3d: { defaultFloor: true } }),
+      uid: 'owner-1',
+      sendChanges: vi.fn().mockResolvedValue(undefined),
+      drawing: fake.drawing,
+    });
+    const wallFace = { x: 2, y: 0, z: 0, face: 'f0' as const };
+    const y0Floor = { x: 1, y: 0, z: 0, face: 'floor' as const };
+    const y0Tinted = { x: 3, y: 0, z: 0, face: 'floor' as const };
+    const y0Stranded = { x: 4, y: 0, z: 0, face: 'floor' as const };
+    const y1Floor = { x: 1, y: 1, z: 0, face: 'floor' as const };
+
+    sm.applyIncomingChanges(
+      makeBaseChanges([
+        createFace3DAdd({ position: wallFace, colour: 1, kind: 'solid' }),
+        createFace3DAdd({ position: y0Tinted, colour: 2, kind: 'solid' }),
+        createFace3DAdd({ position: y1Floor, colour: 3, kind: 'solid' }),
+        createToken3DAdd(makeToken('guard', { kind: 'cell', x: 4, y: 0, z: 0 })),
+        createLight3DAdd(makeLight({ face: wallFace, side: 1 }, 0, 8)),
+        createLight3DAdd(makeLight({ face: wallFace, side: -1 }, 2, 6)),
+        createLight3DAdd(makeLight({ face: y0Floor, side: 1 }, 3, 8)),
+        createLight3DAdd(makeLight({ face: y0Tinted, side: 1 }, 4, 8)),
+        createLight3DAdd(makeLight({ face: y0Stranded, side: 1 }, 5, 8)),
+        createLight3DAdd(makeLight({ face: y1Floor, side: 1 }, 1, 8)),
+        createLight3DAdd(makeLight({ face: y1Floor, side: -1 }, 6, 8)),
+      ])
+    );
+
+    const wallErase = sm.buildWallChanges([wallFace], -1);
+    expect(wallErase).toEqual([
+      createLight3DRemove({ face: wallFace, side: 1 }),
+      createLight3DRemove({ face: wallFace, side: -1 }),
+      createFace3DRemove(wallFace),
+    ]);
+
+    const y0Hole = sm.buildFloorChanges([{ x: 1, y: 0, z: 0 }], -1);
+    expect(y0Hole).toEqual([
+      createLight3DRemove({ face: y0Floor, side: 1 }),
+      createFace3DAdd({ position: y0Floor, colour: 0, kind: 'absent' }),
+    ]);
+
+    const y0TintedHole = sm.buildFloorChanges([{ x: 3, y: 0, z: 0 }], -1);
+    expect(y0TintedHole).toEqual([
+      createLight3DRemove({ face: y0Tinted, side: 1 }),
+      createFace3DRemove(y0Tinted),
+      createFace3DAdd({ position: y0Tinted, colour: 0, kind: 'absent' }),
+    ]);
+
+    const y1Erase = sm.buildFloorChanges([{ x: 1, y: 1, z: 0 }], -1);
+    expect(y1Erase).toEqual([
+      createLight3DRemove({ face: y1Floor, side: 1 }),
+      createLight3DRemove({ face: y1Floor, side: -1 }),
+      createFace3DRemove(y1Floor),
+    ]);
+
+    // Stranding a token rejects the whole floor erase including lightRemove
+    expect(sm.buildFloorChanges([{ x: 4, y: 0, z: 0 }], -1)).toEqual([]);
+
+    expect(
+      sm.applyIncomingChanges({
+        v: CHANGES_3D_VERSION,
+        chs: [...wallErase, ...y0Hole, ...y0TintedHole, ...y1Erase],
+        incremental: true,
+        resync: false,
+        user: 'owner-1',
+      })
+    ).toBe(true);
+    // Only the light on y0Stranded remains (zero orphaned lights)
+    expect(sm.getLights()).toEqual([makeLight({ face: y0Stranded, side: 1 }, 5, 8)]);
+
+    sm.dispose();
+    fake.dispose();
+  });
+
+  it('painting NEUTRAL_GREY_COLOUR_INDEX (6) restores Y=0 default floor on defaultFloor:true and paints solid elsewhere', () => {
+    const fakeDefault = createFakeDrawing();
+    const smDefault = new Map3DStateMachine({
+      map: makeMap({ options3d: { defaultFloor: true } }),
+      uid: 'owner-1',
+      sendChanges: vi.fn().mockResolvedValue(undefined),
+      drawing: fakeDefault.drawing,
+    });
+    const holeFace = { x: 1, y: 0, z: 0, face: 'floor' as const };
+    const tintedFace = { x: 2, y: 0, z: 0, face: 'floor' as const };
+
+    smDefault.applyIncomingChanges(
+      makeBaseChanges([
+        createFace3DAdd({ position: holeFace, colour: 0, kind: 'absent' }),
+        createFace3DAdd({ position: tintedFace, colour: 4, kind: 'solid' }),
+      ])
+    );
+
+    expect(NEUTRAL_GREY_COLOUR_INDEX).toBe(6);
+    // Y=0 hole -> faceRemove restores default floor
+    expect(smDefault.buildFloorChanges([{ x: 1, y: 0, z: 0 }], NEUTRAL_GREY_COLOUR_INDEX)).toEqual([
+      createFace3DRemove(holeFace),
+    ]);
+    // Y=0 coloured tile -> faceRemove restores default floor
+    expect(smDefault.buildFloorChanges([{ x: 2, y: 0, z: 0 }], NEUTRAL_GREY_COLOUR_INDEX)).toEqual([
+      createFace3DRemove(tintedFace),
+    ]);
+    // Already implicit default Y=0 -> no-op
+    expect(smDefault.buildFloorChanges([{ x: 5, y: 0, z: 0 }], NEUTRAL_GREY_COLOUR_INDEX)).toEqual([]);
+    // Y=1 -> emits solid colour 6 tile
+    expect(smDefault.buildFloorChanges([{ x: 1, y: 1, z: 0 }], NEUTRAL_GREY_COLOUR_INDEX)).toEqual([
+      createFace3DAdd({
+        position: { x: 1, y: 1, z: 0, face: 'floor' },
+        colour: NEUTRAL_GREY_COLOUR_INDEX,
+        kind: 'solid',
+      }),
+    ]);
+
+    // On defaultFloor: false, Y=0 emits solid colour 6 tile
+    const fakeNoDefault = createFakeDrawing();
+    const smNoDefault = new Map3DStateMachine({
+      map: makeMap({ options3d: { defaultFloor: false } }),
+      uid: 'owner-1',
+      sendChanges: vi.fn().mockResolvedValue(undefined),
+      drawing: fakeNoDefault.drawing,
+    });
+    expect(smNoDefault.buildFloorChanges([{ x: 0, y: 0, z: 0 }], NEUTRAL_GREY_COLOUR_INDEX)).toEqual([
+      createFace3DAdd({
+        position: { x: 0, y: 0, z: 0, face: 'floor' },
+        colour: NEUTRAL_GREY_COLOUR_INDEX,
+        kind: 'solid',
+      }),
+    ]);
+
+    smDefault.dispose();
+    fakeDefault.dispose();
+    smNoDefault.dispose();
+    fakeNoDefault.dispose();
+  });
+
+  it('showLightXray is true only when seeEverything && editMode === light && visionMode !== groupVision (Review Focus #4)', () => {
+    const owner = createEchoingSm({ map: makeMap({ ffa: false, options3d: { defaultFloor: true } }), uid: 'owner-1' });
+    let ownerUiState!: Map3DUiState;
+    const ownerUi = new Map3DUi({
+      stateMachine: owner.sm,
+      setState: (s) => {
+        ownerUiState = s;
+      },
+    });
+    ownerUiState = ownerUi.getState();
+
+    expect(owner.fake.lastSnapshot?.showLightXray).toBe(false);
+
+    // Owner enters 'light' mode -> true
+    ownerUi.keyDown({ key: 'L' });
+    expect(ownerUiState.editMode).toBe('light');
+    expect(owner.fake.lastSnapshot?.showLightXray).toBe(true);
+
+    // Switching into owner Group Vision mode -> strictly false
+    owner.sm.setVisionMode('groupVision', new Set([0]));
+    expect(owner.fake.lastSnapshot?.showLightXray).toBe(false);
+
+    // Switching back to Show whole map while still in 'light' mode -> true
+    owner.sm.setVisionMode('all', new Set([0]));
+    expect(owner.fake.lastSnapshot?.showLightXray).toBe(true);
+
+    // Switching away via setEditMode -> false
+    ownerUi.setEditMode('wall');
+    expect(owner.fake.lastSnapshot?.showLightXray).toBe(false);
+
+    // Escape from 'light' mode -> false
+    ownerUi.keyDown({ key: 'l' });
+    expect(owner.fake.lastSnapshot?.showLightXray).toBe(true);
+    ownerUi.keyDown({ key: 'Escape' });
+    expect(ownerUiState.editMode).toBe('select');
+    expect(owner.fake.lastSnapshot?.showLightXray).toBe(false);
+
+    // Non-owner player: strictly false even if setShowLightXray(true) is called directly
+    const player = createEchoingSm({ map: makeMap({ ffa: false, options3d: { defaultFloor: true } }), uid: 'player-1' });
+    const playerUi = new Map3DUi({
+      stateMachine: player.sm,
+      setState: vi.fn(),
+    });
+    playerUi.keyDown({ key: 'L' });
+    expect(playerUi.getState().editMode).toBe('select');
+    expect(player.fake.lastSnapshot?.showLightXray).toBe(false);
+    player.sm.setShowLightXray(true);
+    expect(player.fake.lastSnapshot?.showLightXray).toBe(false);
+
+    player.sm.dispose();
+    player.fake.dispose();
+    owner.sm.dispose();
+    owner.fake.dispose();
+  });
+
+  it('Map3DUi light tool handles L hotkey, Shift live side flip, placement, edit modal, eraser, contextMenuLight, and select mode', async () => {
+    const { sm, fake, submitted } = createEchoingSm({
+      map: makeMap({ ffa: false, options3d: { defaultFloor: true } }),
+      uid: 'owner-1',
+    });
+    // Place camera at a clear view of a solid floor at (0,0,0) and vertical wall at (0,0,0):f0 (x=0)
+    fake.cameraController.applyConfig({
+      mode: 'diablo-persp',
+      fov: 32,
+      pitchDeg: 45,
+      yawDeg: 45,
+      zoom: 12,
+      target: { x: 0.5, y: 0.5, z: 0.5 },
+    });
+    const rect = fake.drawing.getViewportRect()!;
+    const cam = fake.cameraController.activeCamera;
+
+    const wallFace = { x: 0, y: 0, z: 0, face: 'f0' as const };
+    sm.applyIncomingChanges(
+      makeBaseChanges([createFace3DAdd({ position: wallFace, colour: 1, kind: 'solid' })])
+    );
+
+    let uiState!: Map3DUiState;
+    const ui = new Map3DUi({
+      stateMachine: sm,
+      setState: (s) => {
+        uiState = s;
+      },
+    });
+    uiState = ui.getState();
+
+    // Enter light mode with L and hover the front side of wall (0,0,0):f0
+    const wallPx = projectWorldToClient(cam, rect, { x: 0, y: 0.5, z: 0.5 });
+    ui.keyDown({ key: 'L' });
+    expect(uiState.editMode).toBe('light');
+
+    ui.setSelectedColour(3);
+    ui.mouseMove({ clientX: wallPx.clientX, clientY: wallPx.clientY, button: 0, shiftKey: false, ctrlKey: false });
+    const unflippedPreview = fake.lastSnapshot?.hoverPreview?.lights?.[0];
+    expect(unflippedPreview).toBeDefined();
+    expect(unflippedPreview?.anchor).toEqual({ face: wallFace, side: 1 });
+    expect(unflippedPreview?.colour).toBe(3);
+
+    // Pressing Shift immediately flips preview side; releasing Shift flips it back
+    ui.keyDown({ key: 'Shift', shiftKey: true });
+    expect(fake.lastSnapshot?.hoverPreview?.lights?.[0].anchor).toEqual({ face: wallFace, side: -1 });
+    ui.keyUp({ key: 'Shift', shiftKey: false }, true);
+    expect(fake.lastSnapshot?.hoverPreview?.lights?.[0].anchor).toEqual({ face: wallFace, side: 1 });
+
+    // Click empty wall face -> places light with DEFAULT_LIGHT_RADIUS_3D (8)
+    ui.mouseDown({ clientX: wallPx.clientX, clientY: wallPx.clientY, button: 0, shiftKey: false, ctrlKey: false });
+    ui.mouseUp({ clientX: wallPx.clientX, clientY: wallPx.clientY, button: 0, shiftKey: false, ctrlKey: false });
+    await Promise.resolve();
+    const expectedAnchor: LightAnchor3D = { face: wallFace, side: 1 };
+    expect(submitted[0]).toEqual([
+      createLight3DAdd({ position: expectedAnchor, colour: 3, radius: DEFAULT_LIGHT_RADIUS_3D }),
+    ]);
+
+    // Click existing light in 'light' mode -> opens LightEditor3D with lightToEdit
+    const lightWorld = getLight3DWorldPosition('square3d', expectedAnchor);
+    const lightPx = projectWorldToClient(cam, rect, lightWorld);
+    ui.mouseDown({ clientX: lightPx.clientX, clientY: lightPx.clientY, button: 0, shiftKey: false, ctrlKey: false });
+    ui.mouseUp({ clientX: lightPx.clientX, clientY: lightPx.clientY, button: 0, shiftKey: false, ctrlKey: false });
+    expect(uiState.showLightEditor).toBe(true);
+    expect(uiState.lightToEdit).toEqual({ position: expectedAnchor, colour: 3, radius: DEFAULT_LIGHT_RADIUS_3D });
+
+    // saveLightEdit updates the light and closes the editor while staying in 'light' mode
+    ui.saveLightEdit(5, 16);
+    await Promise.resolve();
+    expect(uiState.showLightEditor).toBe(false);
+    expect(uiState.lightToEdit).toBeUndefined();
+    expect(uiState.editMode).toBe('light');
+    expect(sm.getLight(expectedAnchor)).toEqual({ position: expectedAnchor, colour: 5, radius: 16 });
+
+    // Right-click on existing light sets contextMenuLight
+    ui.contextMenu({ clientX: lightPx.clientX, clientY: lightPx.clientY, button: 2, shiftKey: false, ctrlKey: false });
+    expect(uiState.showContextMenu).toBe(true);
+    expect(uiState.contextMenuLight).toEqual({ position: expectedAnchor, colour: 5, radius: 16 });
+
+    // Switching to 'select' mode and clicking the light opens LightEditor3D for owner
+    ui.setEditMode('select');
+    ui.mouseDown({ clientX: lightPx.clientX, clientY: lightPx.clientY, button: 0, shiftKey: false, ctrlKey: false });
+    ui.mouseUp({ clientX: lightPx.clientX, clientY: lightPx.clientY, button: 0, shiftKey: false, ctrlKey: false });
+    expect(uiState.showLightEditor).toBe(true);
+    expect(uiState.lightToEdit).toEqual({ position: expectedAnchor, colour: 5, radius: 16 });
+
+    // deleteLightEdit removes the light and closes editor
+    ui.deleteLightEdit();
+    await Promise.resolve();
+    expect(uiState.showLightEditor).toBe(false);
+    expect(sm.getLight(expectedAnchor)).toBeUndefined();
+
+    // Eraser in 'light' mode deletes existing light immediately on click, and eraser does not leak to 'select'
+    sm.placeLight(expectedAnchor, 2, 9);
+    await Promise.resolve();
+    ui.setEditMode('light');
+    ui.setSelectedColour(-1);
+    expect(uiState.selectedColour).toBe(-1);
+    ui.mouseDown({ clientX: lightPx.clientX, clientY: lightPx.clientY, button: 0, shiftKey: false, ctrlKey: false });
+    await Promise.resolve();
+    expect(sm.getLight(expectedAnchor)).toBeUndefined();
+    expect(uiState.showLightEditor).toBe(false);
+    ui.setEditMode('select');
+    expect(uiState.selectedColour).toBeGreaterThanOrEqual(0);
+
+    // Non-owner clicking an existing light in 'select' mode does NOT open LightEditor3D or populate contextMenuLight
+    const player = createEchoingSm({
+      map: makeMap({ ffa: false, options3d: { defaultFloor: true } }),
+      uid: 'player-1',
+    });
+    player.fake.cameraController.applyConfig({
+      mode: 'diablo-persp',
+      fov: 32,
+      pitchDeg: 45,
+      yawDeg: 45,
+      zoom: 12,
+      target: { x: 0.5, y: 0.5, z: 0.5 },
+    });
+    player.sm.applyIncomingChanges(
+      makeBaseChanges([
+        createFace3DAdd({ position: wallFace, colour: 1, kind: 'solid' }),
+        createLight3DAdd({ position: expectedAnchor, colour: 2, radius: 8 }),
+      ])
+    );
+    let playerUiState!: Map3DUiState;
+    const playerUi = new Map3DUi({
+      stateMachine: player.sm,
+      setState: (s) => {
+        playerUiState = s;
+      },
+    });
+    playerUiState = playerUi.getState();
+    const pLightPx = projectWorldToClient(
+      player.fake.cameraController.activeCamera,
+      player.fake.drawing.getViewportRect()!,
+      lightWorld
+    );
+    playerUi.mouseDown({ clientX: pLightPx.clientX, clientY: pLightPx.clientY, button: 0, shiftKey: false, ctrlKey: false });
+    expect(playerUiState.showLightEditor).toBe(false);
+    expect(playerUiState.lightToEdit).toBeUndefined();
+    playerUi.contextMenu({ clientX: pLightPx.clientX, clientY: pLightPx.clientY, button: 2, shiftKey: false, ctrlKey: false });
+    expect(playerUiState.contextMenuLight).toBeUndefined();
+
+    player.sm.dispose();
+    player.fake.dispose();
+    sm.dispose();
+    fake.dispose();
+  });
+
+  it('allows Shift-hover/Shift-click to target opposite wall side past a near-side light and opens editor on occupied anchors', async () => {
+    const { sm, fake, submitted } = createEchoingSm({
+      map: makeMap({ ffa: false, options3d: { defaultFloor: true } }),
+      uid: 'owner-1',
+    });
+    fake.cameraController.applyConfig({
+      mode: 'diablo-persp',
+      fov: 32,
+      pitchDeg: 45,
+      yawDeg: 45,
+      zoom: 12,
+      target: { x: 0.5, y: 0.5, z: 0.5 },
+    });
+    const rect = fake.drawing.getViewportRect()!;
+    const cam = fake.cameraController.activeCamera;
+    const wallFace = { x: 0, y: 0, z: 0, face: 'f0' as const };
+    const nearAnchor: LightAnchor3D = { face: wallFace, side: 1 };
+    const farAnchor: LightAnchor3D = { face: wallFace, side: -1 };
+
+    sm.applyIncomingChanges(
+      makeBaseChanges([
+        createFace3DAdd({ position: wallFace, colour: 1, kind: 'solid' }),
+        createLight3DAdd({ position: nearAnchor, colour: 2, radius: DEFAULT_LIGHT_RADIUS_3D }),
+      ])
+    );
+
+    let uiState!: Map3DUiState;
+    const ui = new Map3DUi({
+      stateMachine: sm,
+      setState: (s) => {
+        uiState = s;
+      },
+    });
+    uiState = ui.getState();
+    ui.setEditMode('light');
+    ui.setSelectedColour(4);
+
+    const nearLightPx = projectWorldToClient(
+      cam,
+      rect,
+      getLight3DWorldPosition('square3d', nearAnchor)
+    );
+
+    // Without Shift, hovering the near-side light highlights the existing light
+    ui.mouseMove({ clientX: nearLightPx.clientX, clientY: nearLightPx.clientY, button: 0, shiftKey: false, ctrlKey: false });
+    expect(fake.lastSnapshot?.hoverPreview?.lights?.[0]).toEqual({
+      anchor: nearAnchor,
+      colour: 2,
+      valid: true,
+    });
+
+    // Holding Shift bypasses the near-side light and previews placement on the opposite side
+    ui.keyDown({ key: 'Shift', shiftKey: true });
+    expect(fake.lastSnapshot?.hoverPreview?.lights?.[0]).toEqual({
+      anchor: farAnchor,
+      colour: 4,
+      valid: true,
+    });
+
+    // Shift-clicking places the light on the opposite side instead of opening the near light editor
+    ui.mouseDown({ clientX: nearLightPx.clientX, clientY: nearLightPx.clientY, button: 0, shiftKey: true, ctrlKey: false });
+    await Promise.resolve();
+    expect(uiState.showLightEditor).toBe(false);
+    expect(submitted).toEqual([
+      [createLight3DAdd({ position: farAnchor, colour: 4, radius: DEFAULT_LIGHT_RADIUS_3D })],
+    ]);
+
+    // Now that the opposite side is occupied, Shift-hover marks it invalid and Shift-click opens its editor
+    ui.mouseMove({ clientX: nearLightPx.clientX, clientY: nearLightPx.clientY, button: 0, shiftKey: true, ctrlKey: false });
+    expect(fake.lastSnapshot?.hoverPreview?.lights?.[0]).toEqual({
+      anchor: farAnchor,
+      colour: 4,
+      valid: false,
+    });
+    ui.mouseDown({ clientX: nearLightPx.clientX, clientY: nearLightPx.clientY, button: 0, shiftKey: true, ctrlKey: false });
+    await Promise.resolve();
+    expect(uiState.showLightEditor).toBe(true);
+    expect(uiState.lightToEdit).toEqual({ position: farAnchor, colour: 4, radius: DEFAULT_LIGHT_RADIUS_3D });
+    expect(submitted).toHaveLength(1);
+    ui.closeLightEditor();
+
+    // Clicking the occupied wall surface outside both pick spheres also opens the editor for that anchor
+    ui.keyUp({ key: 'Shift', shiftKey: false }, true);
+    const wallCornerPx = projectWorldToClient(cam, rect, { x: 0, y: 0.95, z: 0.1 });
+    ui.mouseDown({ clientX: wallCornerPx.clientX, clientY: wallCornerPx.clientY, button: 0, shiftKey: false, ctrlKey: false });
+    await Promise.resolve();
+    expect(uiState.showLightEditor).toBe(true);
+    expect(uiState.lightToEdit).toEqual({ position: nearAnchor, colour: 2, radius: DEFAULT_LIGHT_RADIUS_3D });
+    expect(submitted).toHaveLength(1);
+
+    sm.dispose();
+    fake.dispose();
+  });
+
+  it('gates occluded light picking out of Group Vision mode and scopes brush keys away from light mode', async () => {
+    const { sm, fake } = createEchoingSm({
+      map: makeMap({ ffa: false, options3d: { defaultFloor: true } }),
+      uid: 'owner-1',
+    });
+    fake.cameraController.applyConfig({
+      mode: 'diablo-persp',
+      fov: 32,
+      pitchDeg: 45,
+      yawDeg: 45,
+      zoom: 12,
+      target: { x: 0.5, y: 0.5, z: 0.5 },
+    });
+    const rect = fake.drawing.getViewportRect()!;
+    const cam = fake.cameraController.activeCamera;
+    const wallFace = { x: 0, y: 0, z: 0, face: 'f0' as const };
+    const occludedAnchor: LightAnchor3D = { face: wallFace, side: -1 };
+    const nearAnchor: LightAnchor3D = { face: wallFace, side: 1 };
+
+    sm.applyIncomingChanges(
+      makeBaseChanges([
+        createFace3DAdd({ position: wallFace, colour: 1, kind: 'solid' }),
+        createLight3DAdd({ position: occludedAnchor, colour: 5, radius: 10 }),
+      ])
+    );
+
+    let uiState!: Map3DUiState;
+    const ui = new Map3DUi({
+      stateMachine: sm,
+      setState: (s) => {
+        uiState = s;
+      },
+    });
+    uiState = ui.getState();
+    ui.setEditMode('light');
+    ui.setSelectedColour(3);
+
+    const occludedPx = projectWorldToClient(
+      cam,
+      rect,
+      getLight3DWorldPosition('square3d', occludedAnchor)
+    );
+
+    // Outside Group Vision in 'light' mode, occluded light is interactive via X-ray
+    ui.mouseMove({ clientX: occludedPx.clientX, clientY: occludedPx.clientY, button: 0, shiftKey: false, ctrlKey: false });
+    expect(fake.lastSnapshot?.hoverPreview?.lights?.[0].anchor).toEqual(occludedAnchor);
+    ui.contextMenu({ clientX: occludedPx.clientX, clientY: occludedPx.clientY, button: 2, shiftKey: false, ctrlKey: false });
+    expect(uiState.contextMenuLight?.position).toEqual(occludedAnchor);
+
+    // Entering Group Vision clamps allowOccluded off for hover, click, erase, and context menu
+    sm.setVisionMode('groupVision', new Set([0]));
+    expect(sm.isLosStrict()).toBe(true);
+
+    ui.mouseMove({ clientX: occludedPx.clientX, clientY: occludedPx.clientY, button: 0, shiftKey: false, ctrlKey: false });
+    expect(fake.lastSnapshot?.hoverPreview?.lights?.[0].anchor).toEqual(nearAnchor);
+
+    ui.contextMenu({ clientX: occludedPx.clientX, clientY: occludedPx.clientY, button: 2, shiftKey: false, ctrlKey: false });
+    expect(uiState.contextMenuLight).toBeUndefined();
+
+    // Eraser click does not delete the occluded light
+    ui.setSelectedColour(-1);
+    ui.mouseDown({ clientX: occludedPx.clientX, clientY: occludedPx.clientY, button: 0, shiftKey: false, ctrlKey: false });
+    await Promise.resolve();
+    expect(sm.getLight(occludedAnchor)).toBeDefined();
+
+    // Brush-size shortcuts (x/]/z/[) are not swallowed in 'light' mode
+    for (const key of ['x', ']', 'z', '[']) {
+      const preventDefault = vi.fn();
+      ui.keyDown({ key, preventDefault });
+      expect(preventDefault).not.toHaveBeenCalled();
+    }
+    expect(uiState.wallHeight).toBe(1);
+    expect(uiState.floorBrushSize).toBe(1);
+
+    sm.dispose();
+    fake.dispose();
   });
 });
