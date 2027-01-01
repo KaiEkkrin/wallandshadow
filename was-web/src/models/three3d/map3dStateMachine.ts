@@ -603,6 +603,7 @@ export class Map3DStateMachine {
     ];
     const scratch = this._cloneTracker();
     if (!trackChanges3D(this._map.record, scratch, candidate, this._uid)) {
+      console.warn('Rejected 3D light placement change:', pos, { colour: nextColour, radius });
       return;
     }
     void this.submitChanges(candidate);
@@ -627,6 +628,7 @@ export class Map3DStateMachine {
     ];
     const scratch = this._cloneTracker();
     if (!trackChanges3D(this._map.record, scratch, candidate, this._uid)) {
+      console.warn('Rejected 3D light update change:', pos, { colour: nextColour, radius });
       return;
     }
     void this.submitChanges(candidate);
@@ -643,6 +645,7 @@ export class Map3DStateMachine {
     const candidate: Change3D[] = [createLight3DRemove(pos)];
     const scratch = this._cloneTracker();
     if (!trackChanges3D(this._map.record, scratch, candidate, this._uid)) {
+      console.warn('Rejected 3D light removal change:', pos);
       return;
     }
     void this.submitChanges(candidate);

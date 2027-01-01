@@ -30,8 +30,8 @@ export const FLOOR_THICKNESS = 0.08;
  * - `LIGHT_FACE_OFFSET`: emission center distance from host face center plane.
  *   Clears `WALL_THICKNESS / 2 = FLOOR_THICKNESS / 2 = 0.04` by `0.18`.
  * - `LIGHT_SPHERE_RADIUS`: visible fixture sphere radius (`0.07` clear of host surface).
- * - `LIGHT_SHADOW_NEAR`: shadow camera near clip, strictly `< 0.18` so host faces
- *   do not clip out of the shadow frustum or self-shadow inside the light gap.
+ * - `LIGHT_SHADOW_NEAR`: shadow camera near clip, kept strictly `< 0.18` so host
+ *   faces stay inside the shadow frustum to block back-wall light bleed.
  */
 export const LIGHT_FACE_OFFSET = 0.22;
 export const LIGHT_SPHERE_RADIUS = 0.11;

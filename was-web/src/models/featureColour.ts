@@ -85,12 +85,6 @@ function safeColourIndex(colourIndex: number, length: number): number {
   return ((idx % length) + length) % length;
 }
 
-const LIGHT_FIXTURE_SCALE = (() => {
-  const white = new THREE.Color(lightHexColours[NEUTRAL_GREY_COLOUR_INDEX]);
-  const peak = Math.max(white.r, white.g, white.b);
-  return peak > 0 ? 1 / peak : 1;
-})();
-
 export function getLightEmissionColor(colourIndex: number, out: THREE.Color): THREE.Color {
   const safeIdx = safeColourIndex(colourIndex, lightHexColours.length);
   return out.set(lightHexColours[safeIdx]);
@@ -98,9 +92,9 @@ export function getLightEmissionColor(colourIndex: number, out: THREE.Color): TH
 
 export function getLightFixtureColor(colourIndex: number, out: THREE.Color): THREE.Color {
   getLightEmissionColor(colourIndex, out);
-  return out.setRGB(
-    Math.min(1, Math.max(0, out.r * LIGHT_FIXTURE_SCALE)),
-    Math.min(1, Math.max(0, out.g * LIGHT_FIXTURE_SCALE)),
-    Math.min(1, Math.max(0, out.b * LIGHT_FIXTURE_SCALE)),
-  );
+  const maxChannel = Math.max(out.r, out.g, out.b);
+  if (maxChannel > 0) {
+    out.multiplyScalar(1 / maxChannel);
+  }
+  return out;
 }

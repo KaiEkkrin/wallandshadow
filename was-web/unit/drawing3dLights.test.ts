@@ -5,6 +5,7 @@ import {
   lightAnchor3DString,
 } from '@wallandshadow/shared';
 import {
+  assignActiveLightsToPool3D,
   assignLightsToSlotRange3D,
   resolveLightingUniforms3D,
   selectActiveLights3D,
@@ -290,6 +291,55 @@ describe('assignLightsToSlotRange3D', () => {
     expect(slot.light.distance).toBeCloseTo(light.radius * 1.4, 6);
     expect(slot.light.shadow.needsUpdate).toBe(false);
     slot.light.dispose();
+  });
+});
+
+describe('assignActiveLightsToPool3D', () => {
+  test('caps active lights to maxShadowCastingLights with zero active unshadowed slots', () => {
+    const maxShadowCastingLights = 8;
+    const slots: LightSlotState3D[] = [];
+    for (let i = 0; i < 16; i++) {
+      const slot = createLightSlot(512, i < maxShadowCastingLights);
+      if (i >= maxShadowCastingLights) {
+        // Seed overflow slots as active to verify they are explicitly turned off
+        slot.light.visible = true;
+        slot.light.intensity = 3;
+        slot.anchorKey = `stale-${i}`;
+      }
+      slots.push(slot);
+    }
+
+    const lights: ILight3D[] = [];
+    for (let i = 0; i < 20; i++) {
+      lights.push(makeSquareFloorLight(i, 0, 0, i % 7, 8));
+    }
+
+    const active = assignActiveLightsToPool3D({
+      slots,
+      lights,
+      gridType: 'square3d',
+      target: { x: 0.5, y: 0.22, z: 0.5 },
+      maxShadowCastingLights,
+      shadowMapSize: 512,
+      geometryVersion: 0,
+    });
+
+    expect(active).toHaveLength(maxShadowCastingLights);
+    const activeSlots = slots.filter((s) => s.light.visible);
+    expect(activeSlots.length).toBeLessThanOrEqual(maxShadowCastingLights);
+    expect(activeSlots).toHaveLength(maxShadowCastingLights);
+    expect(activeSlots.every((s) => s.light.castShadow)).toBe(true);
+
+    for (let i = maxShadowCastingLights; i < slots.length; i++) {
+      expect(slots[i].light.castShadow).toBe(false);
+      expect(slots[i].light.visible).toBe(false);
+      expect(slots[i].light.intensity).toBe(0);
+      expect(slots[i].anchorKey).toBeNull();
+    }
+
+    for (const slot of slots) {
+      slot.light.dispose();
+    }
   });
 });
 

@@ -56,7 +56,7 @@ function LightEditor3D({
   return (
     <Modal show={show} onHide={handleClose}>
       <Modal.Header closeButton>
-        <Modal.Title>Light</Modal.Title>
+        <Modal.Title>Edit light</Modal.Title>
       </Modal.Header>
       <Modal.Body>
         <Form
@@ -111,7 +111,7 @@ function LightEditor3D({
       </Modal.Body>
       <Modal.Footer>
         <Button variant="danger" onClick={handleDelete}>Delete</Button>
-        <Button variant="secondary" onClick={handleClose}>Close</Button>
+        <Button variant="secondary" onClick={handleClose}>Cancel</Button>
         <Button variant="primary" disabled={!isRadiusValid} onClick={submitSave}>Save</Button>
       </Modal.Footer>
     </Modal>

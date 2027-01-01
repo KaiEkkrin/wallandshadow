@@ -429,9 +429,10 @@ export class Map3DUi {
           this._changeState(baseState);
           return;
         }
-        const existingLight = this._pickLight(picked, true);
-        if (existingLight) {
-          if (this._state.selectedColour < 0) {
+        const isEraser = this._state.selectedColour < 0;
+        const existingLight = this._pickLight(picked, this._allowOccludedLightPick());
+        if (existingLight && (isEraser || !e.shiftKey)) {
+          if (isEraser) {
             this._sm.removeLight(existingLight.position);
             this._changeState(baseState);
             this._refreshHoverPreviewAtLastPointer();
@@ -440,9 +441,14 @@ export class Map3DUi {
           this.openLightEditor(existingLight);
           return;
         }
-        if (this._state.selectedColour >= 0) {
+        if (!isEraser) {
           const placement = this._pickLightPlacement(picked.ray, e.shiftKey);
           if (placement) {
+            const occupied = this._sm.getLight(placement.anchor);
+            if (occupied) {
+              this.openLightEditor(occupied);
+              return;
+            }
             this._sm.placeLight(
               placement.anchor,
               this._state.selectedColour,
@@ -790,7 +796,10 @@ export class Map3DUi {
 
     const contextMenuLight =
       picked && this._sm.seeEverything
-        ? this._pickLight(picked, this._state.editMode === 'light')
+        ? this._pickLight(
+            picked,
+            this._state.editMode === 'light' && this._allowOccludedLightPick()
+          )
         : undefined;
 
     this._changeState({
@@ -871,15 +880,17 @@ export class Map3DUi {
       }
 
       if (this._sm.seeEverything && allowsEraserColour(this._state.editMode)) {
-        if (lower === 'x' || e.key === ']') {
-          e.preventDefault?.();
-          this.stepBrushSize(1);
-          return;
-        }
-        if (lower === 'z' || e.key === '[') {
-          e.preventDefault?.();
-          this.stepBrushSize(-1);
-          return;
+        if (this._state.editMode === 'wall' || this._state.editMode === 'floor') {
+          if (lower === 'x' || e.key === ']') {
+            e.preventDefault?.();
+            this.stepBrushSize(1);
+            return;
+          }
+          if (lower === 'z' || e.key === '[') {
+            e.preventDefault?.();
+            this.stepBrushSize(-1);
+            return;
+          }
         }
         if (lower === 'd' || e.key === '`') {
           if (!e.repeat) {
@@ -1319,6 +1330,12 @@ export class Map3DUi {
     });
   }
 
+  private _allowOccludedLightPick(): boolean {
+    return (
+      !this._sm.isLosStrict() && this._sm.snapshot.visionMode !== 'groupVision'
+    );
+  }
+
   private _pickLight(
     picked: { ray: THREE.Ray; screenX: number; screenY: number },
     allowOccluded: boolean
@@ -1519,15 +1536,16 @@ export class Map3DUi {
         return;
       }
       case 'light': {
-        const existingLight = this._pickLight(picked, true);
-        if (existingLight) {
+        const isEraser = this._state.selectedColour < 0;
+        const existingLight = this._pickLight(picked, this._allowOccludedLightPick());
+        if (existingLight && (isEraser || !flipSide)) {
           this._sm.setPreviewState(
             {
               lights: [
                 {
                   anchor: existingLight.position,
-                  colour: this._state.selectedColour < 0 ? 0 : existingLight.colour,
-                  valid: this._state.selectedColour >= 0,
+                  colour: isEraser ? 0 : existingLight.colour,
+                  valid: !isEraser,
                 },
               ],
             },
@@ -1536,7 +1554,7 @@ export class Map3DUi {
           );
           return;
         }
-        if (this._state.selectedColour < 0) {
+        if (isEraser) {
           this._sm.setPreviewState(null, null, null);
           return;
         }

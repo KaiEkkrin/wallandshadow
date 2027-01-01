@@ -2550,4 +2550,176 @@ describe('3D placed lights & neutral grey Y=0 floor restore', () => {
     sm.dispose();
     fake.dispose();
   });
+
+  it('allows Shift-hover/Shift-click to target opposite wall side past a near-side light and opens editor on occupied anchors', async () => {
+    const { sm, fake, submitted } = createEchoingSm({
+      map: makeMap({ ffa: false, options3d: { defaultFloor: true } }),
+      uid: 'owner-1',
+    });
+    fake.cameraController.applyConfig({
+      mode: 'diablo-persp',
+      fov: 32,
+      pitchDeg: 45,
+      yawDeg: 45,
+      zoom: 12,
+      target: { x: 0.5, y: 0.5, z: 0.5 },
+    });
+    const rect = fake.drawing.getViewportRect()!;
+    const cam = fake.cameraController.activeCamera;
+    const wallFace = { x: 0, y: 0, z: 0, face: 'f0' as const };
+    const nearAnchor: LightAnchor3D = { face: wallFace, side: 1 };
+    const farAnchor: LightAnchor3D = { face: wallFace, side: -1 };
+
+    sm.applyIncomingChanges(
+      makeBaseChanges([
+        createFace3DAdd({ position: wallFace, colour: 1, kind: 'solid' }),
+        createLight3DAdd({ position: nearAnchor, colour: 2, radius: DEFAULT_LIGHT_RADIUS_3D }),
+      ])
+    );
+
+    let uiState!: Map3DUiState;
+    const ui = new Map3DUi({
+      stateMachine: sm,
+      setState: (s) => {
+        uiState = s;
+      },
+    });
+    uiState = ui.getState();
+    ui.setEditMode('light');
+    ui.setSelectedColour(4);
+
+    const nearLightPx = projectWorldToClient(
+      cam,
+      rect,
+      getLight3DWorldPosition('square3d', nearAnchor)
+    );
+
+    // Without Shift, hovering the near-side light highlights the existing light
+    ui.mouseMove({ clientX: nearLightPx.clientX, clientY: nearLightPx.clientY, button: 0, shiftKey: false, ctrlKey: false });
+    expect(fake.lastSnapshot?.hoverPreview?.lights?.[0]).toEqual({
+      anchor: nearAnchor,
+      colour: 2,
+      valid: true,
+    });
+
+    // Holding Shift bypasses the near-side light and previews placement on the opposite side
+    ui.keyDown({ key: 'Shift', shiftKey: true });
+    expect(fake.lastSnapshot?.hoverPreview?.lights?.[0]).toEqual({
+      anchor: farAnchor,
+      colour: 4,
+      valid: true,
+    });
+
+    // Shift-clicking places the light on the opposite side instead of opening the near light editor
+    ui.mouseDown({ clientX: nearLightPx.clientX, clientY: nearLightPx.clientY, button: 0, shiftKey: true, ctrlKey: false });
+    await Promise.resolve();
+    expect(uiState.showLightEditor).toBe(false);
+    expect(submitted).toEqual([
+      [createLight3DAdd({ position: farAnchor, colour: 4, radius: DEFAULT_LIGHT_RADIUS_3D })],
+    ]);
+
+    // Now that the opposite side is occupied, Shift-hover marks it invalid and Shift-click opens its editor
+    ui.mouseMove({ clientX: nearLightPx.clientX, clientY: nearLightPx.clientY, button: 0, shiftKey: true, ctrlKey: false });
+    expect(fake.lastSnapshot?.hoverPreview?.lights?.[0]).toEqual({
+      anchor: farAnchor,
+      colour: 4,
+      valid: false,
+    });
+    ui.mouseDown({ clientX: nearLightPx.clientX, clientY: nearLightPx.clientY, button: 0, shiftKey: true, ctrlKey: false });
+    await Promise.resolve();
+    expect(uiState.showLightEditor).toBe(true);
+    expect(uiState.lightToEdit).toEqual({ position: farAnchor, colour: 4, radius: DEFAULT_LIGHT_RADIUS_3D });
+    expect(submitted).toHaveLength(1);
+    ui.closeLightEditor();
+
+    // Clicking the occupied wall surface outside both pick spheres also opens the editor for that anchor
+    ui.keyUp({ key: 'Shift', shiftKey: false }, true);
+    const wallCornerPx = projectWorldToClient(cam, rect, { x: 0, y: 0.95, z: 0.1 });
+    ui.mouseDown({ clientX: wallCornerPx.clientX, clientY: wallCornerPx.clientY, button: 0, shiftKey: false, ctrlKey: false });
+    await Promise.resolve();
+    expect(uiState.showLightEditor).toBe(true);
+    expect(uiState.lightToEdit).toEqual({ position: nearAnchor, colour: 2, radius: DEFAULT_LIGHT_RADIUS_3D });
+    expect(submitted).toHaveLength(1);
+
+    sm.dispose();
+    fake.dispose();
+  });
+
+  it('gates occluded light picking out of Group Vision mode and scopes brush keys away from light mode', async () => {
+    const { sm, fake } = createEchoingSm({
+      map: makeMap({ ffa: false, options3d: { defaultFloor: true } }),
+      uid: 'owner-1',
+    });
+    fake.cameraController.applyConfig({
+      mode: 'diablo-persp',
+      fov: 32,
+      pitchDeg: 45,
+      yawDeg: 45,
+      zoom: 12,
+      target: { x: 0.5, y: 0.5, z: 0.5 },
+    });
+    const rect = fake.drawing.getViewportRect()!;
+    const cam = fake.cameraController.activeCamera;
+    const wallFace = { x: 0, y: 0, z: 0, face: 'f0' as const };
+    const occludedAnchor: LightAnchor3D = { face: wallFace, side: -1 };
+    const nearAnchor: LightAnchor3D = { face: wallFace, side: 1 };
+
+    sm.applyIncomingChanges(
+      makeBaseChanges([
+        createFace3DAdd({ position: wallFace, colour: 1, kind: 'solid' }),
+        createLight3DAdd({ position: occludedAnchor, colour: 5, radius: 10 }),
+      ])
+    );
+
+    let uiState!: Map3DUiState;
+    const ui = new Map3DUi({
+      stateMachine: sm,
+      setState: (s) => {
+        uiState = s;
+      },
+    });
+    uiState = ui.getState();
+    ui.setEditMode('light');
+    ui.setSelectedColour(3);
+
+    const occludedPx = projectWorldToClient(
+      cam,
+      rect,
+      getLight3DWorldPosition('square3d', occludedAnchor)
+    );
+
+    // Outside Group Vision in 'light' mode, occluded light is interactive via X-ray
+    ui.mouseMove({ clientX: occludedPx.clientX, clientY: occludedPx.clientY, button: 0, shiftKey: false, ctrlKey: false });
+    expect(fake.lastSnapshot?.hoverPreview?.lights?.[0].anchor).toEqual(occludedAnchor);
+    ui.contextMenu({ clientX: occludedPx.clientX, clientY: occludedPx.clientY, button: 2, shiftKey: false, ctrlKey: false });
+    expect(uiState.contextMenuLight?.position).toEqual(occludedAnchor);
+
+    // Entering Group Vision clamps allowOccluded off for hover, click, erase, and context menu
+    sm.setVisionMode('groupVision', new Set([0]));
+    expect(sm.isLosStrict()).toBe(true);
+
+    ui.mouseMove({ clientX: occludedPx.clientX, clientY: occludedPx.clientY, button: 0, shiftKey: false, ctrlKey: false });
+    expect(fake.lastSnapshot?.hoverPreview?.lights?.[0].anchor).toEqual(nearAnchor);
+
+    ui.contextMenu({ clientX: occludedPx.clientX, clientY: occludedPx.clientY, button: 2, shiftKey: false, ctrlKey: false });
+    expect(uiState.contextMenuLight).toBeUndefined();
+
+    // Eraser click does not delete the occluded light
+    ui.setSelectedColour(-1);
+    ui.mouseDown({ clientX: occludedPx.clientX, clientY: occludedPx.clientY, button: 0, shiftKey: false, ctrlKey: false });
+    await Promise.resolve();
+    expect(sm.getLight(occludedAnchor)).toBeDefined();
+
+    // Brush-size shortcuts (x/]/z/[) are not swallowed in 'light' mode
+    for (const key of ['x', ']', 'z', '[']) {
+      const preventDefault = vi.fn();
+      ui.keyDown({ key, preventDefault });
+      expect(preventDefault).not.toHaveBeenCalled();
+    }
+    expect(uiState.wallHeight).toBe(1);
+    expect(uiState.floorBrushSize).toBe(1);
+
+    sm.dispose();
+    fake.dispose();
+  });
 });

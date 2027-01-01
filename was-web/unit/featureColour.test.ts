@@ -59,26 +59,40 @@ describe('featureColour', () => {
     expect(c.getHexString()).toBe(expected.getHexString());
   });
 
-  test('getLightFixtureColor(6, c) produces neutral bright white', () => {
+  test('getLightFixtureColor(6, c) produces pure bright white', () => {
     const c = new THREE.Color();
     expect(getLightFixtureColor(6, c)).toBe(c);
-    expect(c.r).toBeGreaterThanOrEqual(0.95);
-    expect(c.g).toBeGreaterThanOrEqual(0.95);
-    expect(c.b).toBeGreaterThanOrEqual(0.95);
-    expect(c.r).toBeCloseTo(c.g, 5);
-    expect(c.g).toBeCloseTo(c.b, 5);
+    expect(c.r).toBeCloseTo(1, 5);
+    expect(c.g).toBeCloseTo(1, 5);
+    expect(c.b).toBeCloseTo(1, 5);
   });
 
-  test('getLightFixtureColor clamps all swatches to [0, 1]', () => {
-    const c = new THREE.Color();
+  test('getLightFixtureColor normalizes by max channel to preserve chromaticity within [0, 1]', () => {
+    const fixture = new THREE.Color();
+    const emission = new THREE.Color();
     for (let i = 0; i < 7; ++i) {
-      getLightFixtureColor(i, c);
-      expect(c.r).toBeGreaterThanOrEqual(0);
-      expect(c.r).toBeLessThanOrEqual(1);
-      expect(c.g).toBeGreaterThanOrEqual(0);
-      expect(c.g).toBeLessThanOrEqual(1);
-      expect(c.b).toBeGreaterThanOrEqual(0);
-      expect(c.b).toBeLessThanOrEqual(1);
+      getLightEmissionColor(i, emission);
+      getLightFixtureColor(i, fixture);
+      expect(fixture.r).toBeGreaterThanOrEqual(0);
+      expect(fixture.r).toBeLessThanOrEqual(1);
+      expect(fixture.g).toBeGreaterThanOrEqual(0);
+      expect(fixture.g).toBeLessThanOrEqual(1);
+      expect(fixture.b).toBeGreaterThanOrEqual(0);
+      expect(fixture.b).toBeLessThanOrEqual(1);
+
+      const emissionMax = Math.max(emission.r, emission.g, emission.b);
+      const fixtureMax = Math.max(fixture.r, fixture.g, fixture.b);
+      expect(fixtureMax).toBeCloseTo(1, 5);
+      expect(fixture.r).toBeCloseTo(emission.r / emissionMax, 5);
+      expect(fixture.g).toBeCloseTo(emission.g / emissionMax, 5);
+      expect(fixture.b).toBeCloseTo(emission.b / emissionMax, 5);
+    }
+
+    // Coloured bulbs keep strong channel separation rather than washing out toward white
+    for (let i = 0; i < NEUTRAL_GREY_COLOUR_INDEX; ++i) {
+      getLightFixtureColor(i, fixture);
+      const minChannel = Math.min(fixture.r, fixture.g, fixture.b);
+      expect(minChannel).toBeLessThan(0.9);
     }
   });
 });

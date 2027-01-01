@@ -678,6 +678,58 @@ export function shouldShowLightXray3D(
 }
 
 /**
+ * Selects up to `maxShadowCastingLights` closest lights and assigns them only
+ * to shadow-casting slots `[0, shadowEnd)`, deactivating any remaining slots so
+ * overflow lights never fall back to unshadowed PointLights that bleed through
+ * solid walls (distant-light clustering is deferred to #463).
+ */
+export function assignActiveLightsToPool3D(params: {
+  readonly slots: readonly LightSlotState3D[];
+  readonly lights: readonly ILight3D[];
+  readonly gridType: GridType3D;
+  readonly target: WorldPoint3D;
+  readonly maxShadowCastingLights: number;
+  readonly shadowMapSize: ShadowMapSize3D;
+  readonly geometryVersion: number;
+}): ILight3D[] {
+  const {
+    slots,
+    lights,
+    gridType,
+    target,
+    maxShadowCastingLights,
+    shadowMapSize,
+    geometryVersion,
+  } = params;
+  const clampedMax = Math.max(0, maxShadowCastingLights);
+  const activeLights =
+    lights.length <= clampedMax
+      ? lights.slice(0, clampedMax)
+      : selectActiveLights3D(lights, gridType, target, clampedMax);
+  const shadowEnd = Math.min(clampedMax, slots.length);
+
+  assignLightsToSlotRange3D({
+    slots,
+    startIdx: 0,
+    endIdx: shadowEnd,
+    gridType,
+    tierLights: activeLights,
+    shadowMapSize,
+    geometryVersion,
+  });
+  assignLightsToSlotRange3D({
+    slots,
+    startIdx: shadowEnd,
+    endIdx: slots.length,
+    gridType,
+    tierLights: [],
+    shadowMapSize,
+    geometryVersion,
+  });
+  return activeLights;
+}
+
+/**
  * Assigns a tier of active placed lights to `slots[startIdx..endIdx)` with sticky
  * slot retention, guarding against uninitialized (`NaN`/non-finite) slot state.
  */
@@ -702,8 +754,8 @@ export function assignLightsToSlotRange3D(params: {
   const activeEntries: { slot: LightSlotState3D; light: ILight3D; key: string }[] = [];
   for (let i = startIdx; i < endIdx; i++) {
     const slot = slots[i];
-    if (slot.anchorKey !== null && remaining.has(slot.anchorKey)) {
-      const light = remaining.get(slot.anchorKey)!;
+    const light = slot.anchorKey !== null ? remaining.get(slot.anchorKey) : undefined;
+    if (slot.anchorKey !== null && light !== undefined) {
       remaining.delete(slot.anchorKey);
       activeEntries.push({ slot, light, key: slot.anchorKey });
     } else {
@@ -1859,24 +1911,6 @@ export class Drawing3D {
     }
   }
 
-  private _assignLightsToSlotRange(
-    gridType: GridType3D,
-    tierLights: readonly ILight3D[],
-    startIdx: number,
-    endIdx: number,
-    shadowMapSize: ShadowMapSize3D
-  ): void {
-    assignLightsToSlotRange3D({
-      slots: this._lightPool,
-      startIdx,
-      endIdx,
-      gridType,
-      tierLights,
-      shadowMapSize,
-      geometryVersion: this._geometryVersion,
-    });
-  }
-
   private _syncLights(snapshot: Drawing3DSnapshot): void {
     const scene = this._scene;
     const materials = this._materials;
@@ -1888,7 +1922,7 @@ export class Drawing3D {
     const maxShadowCastingLights = this._getMaxShadowCastingLights();
 
     if (this._uniforms) {
-      this._uniforms.uLightCount.value = Math.min(MAX_LIGHTS, lights.length);
+      this._uniforms.uLightCount.value = Math.min(maxShadowCastingLights, lights.length);
     }
 
     if (lights.length === 0) {
@@ -1916,32 +1950,15 @@ export class Drawing3D {
     const camTarget = this._cameraController.target;
     this._lastLightSelectionTarget.copy(camTarget);
 
-    const activeLights =
-      lights.length <= maxShadowCastingLights
-        ? lights
-        : selectActiveLights3D(
-            lights,
-            snapshot.gridType,
-            { x: camTarget.x, y: camTarget.y, z: camTarget.z },
-            MAX_LIGHTS
-          );
-    const shadowTier = activeLights.slice(0, maxShadowCastingLights);
-    const unshadowedTier = activeLights.slice(maxShadowCastingLights);
-
-    this._assignLightsToSlotRange(
-      snapshot.gridType,
-      shadowTier,
-      0,
-      Math.min(maxShadowCastingLights, this._lightPool.length),
-      shadowMapSize
-    );
-    this._assignLightsToSlotRange(
-      snapshot.gridType,
-      unshadowedTier,
-      Math.min(maxShadowCastingLights, this._lightPool.length),
-      this._lightPool.length,
-      shadowMapSize
-    );
+    const activeLights = assignActiveLightsToPool3D({
+      slots: this._lightPool,
+      lights,
+      gridType: snapshot.gridType,
+      target: { x: camTarget.x, y: camTarget.y, z: camTarget.z },
+      maxShadowCastingLights,
+      shadowMapSize,
+      geometryVersion: this._geometryVersion,
+    });
 
     if (this._uniforms) {
       const lightPosArr = this._uniforms.uLightPos.array;

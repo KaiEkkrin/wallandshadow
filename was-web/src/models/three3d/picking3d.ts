@@ -1098,6 +1098,18 @@ export function pickLightAtScreenPoint(
     return undefined;
   }
 
+  const hits: { light: ILight3D; t: number }[] = [];
+  for (const light of lights) {
+    const center = getLight3DWorldPosition(gridType, light.position);
+    const tLight = intersectRaySphere(ray, center, LIGHT_PICK_RADIUS);
+    if (tLight !== null) {
+      hits.push({ light, t: tLight });
+    }
+  }
+  if (hits.length === 0) {
+    return undefined;
+  }
+
   const firstFaceHit = findFirstNonStippledSolidFaceHit(
     ray,
     cameraPos,
@@ -1113,21 +1125,15 @@ export function pickLightAtScreenPoint(
   let bestUnoccluded: { light: ILight3D; t: number } | undefined;
   let bestOccluded: { light: ILight3D; t: number } | undefined;
 
-  for (const light of lights) {
-    const center = getLight3DWorldPosition(gridType, light.position);
-    const tLight = intersectRaySphere(ray, center, LIGHT_PICK_RADIUS);
-    if (tLight === null) {
-      continue;
-    }
-
-    const isOccluded = firstFaceT < tLight - LIGHT_OCCLUSION_EPS;
+  for (const hit of hits) {
+    const isOccluded = firstFaceT < hit.t - LIGHT_OCCLUSION_EPS;
     if (!isOccluded) {
-      if (bestUnoccluded === undefined || tLight < bestUnoccluded.t) {
-        bestUnoccluded = { light, t: tLight };
+      if (bestUnoccluded === undefined || hit.t < bestUnoccluded.t) {
+        bestUnoccluded = hit;
       }
     } else if (allowOccluded) {
-      if (bestOccluded === undefined || tLight < bestOccluded.t) {
-        bestOccluded = { light, t: tLight };
+      if (bestOccluded === undefined || hit.t < bestOccluded.t) {
+        bestOccluded = hit;
       }
     }
   }
