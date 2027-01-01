@@ -26,6 +26,12 @@ name: Deploy Server (Production)
 on:
   workflow_dispatch:
 
+# Run production deploys strictly sequentially: never interrupt an active deploy,
+# and let GitHub Actions cancel any intermediate un-started queued runs.
+concurrency:
+  group: deploy-server-production
+  cancel-in-progress: false
+
 permissions:
   contents: read
   packages: write
