@@ -18,7 +18,7 @@ import {
 } from '@wallandshadow/shared';
 import { eq } from 'drizzle-orm';
 import { createApp } from '../app.js';
-import { db } from '../db/connection.js';
+import { db, pool } from '../db/connection.js';
 import { mapChanges, maps } from '../db/schema.js';
 import {
   apiGet,
@@ -269,6 +269,51 @@ describe('GET /api/adventures/:id/maps/:mapId/export', () => {
       method: 'GET',
     });
     expect(res.status).toBe(401);
+  });
+
+  test('returns 429 when consolidation advisory lock is held by another session', async () => {
+    const owner = await registerUser(app);
+    const adventureId = await createAdventure(owner.token);
+    const mapId = await createMap(owner.token, adventureId, { name: 'Locked Map' });
+    await postMapChanges(app, owner.token, adventureId, mapId, [createAddWall1()]);
+
+    const lockClient = await pool.connect();
+    let lockHeld = false;
+    let destroyClient = false;
+    let unlockError: unknown;
+    try {
+      await lockClient.query('SELECT pg_advisory_lock(hashtext($1))', [mapId]);
+      lockHeld = true;
+      const contendedRes = await apiGet(
+        app,
+        `/api/adventures/${adventureId}/maps/${mapId}/export`,
+        owner.token,
+      );
+      expect(contendedRes.status).toBe(429);
+    } finally {
+      if (lockHeld) {
+        try {
+          await lockClient.query('SELECT pg_advisory_unlock(hashtext($1))', [mapId]);
+        } catch (err) {
+          destroyClient = true;
+          unlockError = err;
+        }
+      }
+      lockClient.release(destroyClient);
+    }
+    if (unlockError !== undefined) {
+      throw unlockError;
+    }
+
+    const res = await apiGet(
+      app,
+      `/api/adventures/${adventureId}/maps/${mapId}/export`,
+      owner.token,
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as IMapExportFile;
+    const chs = body.chs as Change[];
+    expect(chs.some(ch => ch.cat === ChangeCategory.Wall && ch.ty === ChangeType.Add)).toBe(true);
   });
 });
 

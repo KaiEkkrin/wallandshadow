@@ -209,7 +209,7 @@ function MapImportModal({ show, adventures, handleClose }: IMapImportModalProps)
         <Modal.Title>Import map</Modal.Title>
       </Modal.Header>
       <Modal.Body>
-        <Form>
+        <Form onSubmit={(e) => { e.preventDefault(); }}>
           <Form.Group>
             <Form.Label htmlFor="mapImportFileInput">Map export file</Form.Label>
             <Form.Control

@@ -732,6 +732,9 @@ export async function cloneMap(
 function toUserLevel(level: string): UserLevel {
   if (level === UserLevel.Higher) return UserLevel.Higher;
   if (level === UserLevel.Admin) return UserLevel.Admin;
+  if (level !== UserLevel.Basic) {
+    serverLogger.logWarning(`Unknown user level "${level}"; falling back to basic`);
+  }
   return UserLevel.Basic;
 }
 
@@ -792,7 +795,7 @@ export async function exportMap(
     ...(options3d ? { options3d } : {}),
   };
 
-  const baseChange = await consolidateMapChanges(db, uid, adventureId, mapId, mapRecord, false);
+  const baseChange = await consolidateMapChanges(db, uid, adventureId, mapId, mapRecord, false, undefined, true);
 
   let chs: Change[] | Change3D[];
   if (baseChange === undefined) {
@@ -892,6 +895,9 @@ export async function importMap(
       .where(and(eq(maps.adventureId, adventureId), isNull(maps.deletedAt)));
 
     const txPolicy = getUserPolicy(toUserLevel(txUser.level));
+    if (imported.chs.length > txPolicy.objects) {
+      throwApiError('invalid-argument', `Map exceeds object limit (${txPolicy.objects})`);
+    }
     if (Number(mapCount) >= txPolicy.maps) {
       throwApiError('permission-denied', 'You already have the maximum number of maps in this adventure.');
     }
@@ -952,6 +958,7 @@ export async function importMap(
 interface ConsolidateResult {
   baseChange: Changes | Changes3D | undefined;
   isNew: boolean;
+  lockContended?: boolean;
 }
 
 async function tryConsolidateMapChanges3D(
@@ -967,7 +974,7 @@ async function tryConsolidateMapChanges3D(
       sql`SELECT pg_try_advisory_xact_lock(hashtext(${mapId})) AS acquired`,
     );
     const acquired = (lockRows.rows[0] as { acquired: boolean }).acquired;
-    if (!acquired) return { baseChange: undefined, isNew: false };
+    if (!acquired) return { baseChange: undefined, isNew: false, lockContended: true };
 
     // Read options3d inside the locked transaction so consolidation always uses
     // the authoritative committed map options.
@@ -1084,12 +1091,12 @@ async function tryConsolidateMapChanges3D(
     return { baseChange: newBaseChange, isNew: true, notifyInfo: { id: returnedRow.id, seq: returnedRow.seq.toString() } };
   });
 
-  const { notifyInfo, baseChange, isNew } = txResult;
+  const { notifyInfo, baseChange, isNew, lockContended } = txResult;
   if (notifyInfo) {
     await notifySafe(notifyMapChange(mapId, notifyInfo.id, notifyInfo.seq));
   }
 
-  return { baseChange, isNew };
+  return { baseChange, isNew, lockContended };
 }
 
 async function tryConsolidateMapChanges(
@@ -1114,7 +1121,7 @@ async function tryConsolidateMapChanges(
       sql`SELECT pg_try_advisory_xact_lock(hashtext(${mapId})) AS acquired`,
     );
     const acquired = (lockRows.rows[0] as { acquired: boolean }).acquired;
-    if (!acquired) return { baseChange: undefined, isNew: false };
+    if (!acquired) return { baseChange: undefined, isNew: false, lockContended: true };
 
     const baseRows = await tx.select({ id: mapChanges.id, seq: mapChanges.seq, changes: mapChanges.changes })
       .from(mapChanges)
@@ -1214,12 +1221,12 @@ async function tryConsolidateMapChanges(
     return { baseChange: newBaseChange, isNew: true, notifyInfo: { id: returnedRow.id, seq: returnedRow.seq.toString() } };
   });
 
-  const { notifyInfo, baseChange, isNew } = txResult;
+  const { notifyInfo, baseChange, isNew, lockContended } = txResult;
   if (notifyInfo) {
     await notifySafe(notifyMapChange(mapId, notifyInfo.id, notifyInfo.seq));
   }
 
-  return { baseChange, isNew };
+  return { baseChange, isNew, lockContended };
 }
 
 export async function consolidateMapChanges(
@@ -1230,10 +1237,17 @@ export async function consolidateMapChanges(
   m: IMap,
   resync: boolean,
   syncChanges?: (tokenDict: ITokenDictionary) => void,
+  throwOnLockContention = false,
 ): Promise<Changes | Changes3D | undefined> {
   const maxIterations = 20;
   for (let i = 0; i < maxIterations; ++i) {
     const result = await tryConsolidateMapChanges(db, uid, mapId, m, resync, syncChanges);
+    if (result.lockContended) {
+      if (throwOnLockContention) {
+        throwApiError('resource-exhausted', 'Map is currently being consolidated; please try again');
+      }
+      return undefined;
+    }
     if (!result.isNew) {
       return result.baseChange;
     }
