@@ -654,7 +654,7 @@ interface PreviewFloorMeshPair {
   readonly mesh: THREE.InstancedMesh;
 }
 
-interface LightSlotState {
+export interface LightSlotState3D {
   readonly light: THREE.PointLight;
   anchorKey: string | null;
   posX: number;
@@ -663,6 +663,112 @@ interface LightSlotState {
   distance: number;
   shadowMapSize: ShadowMapSize3D;
   bakedGeoVersion: number;
+}
+
+/**
+ * Defense-in-depth visibility guard for occluded light X-ray passes:
+ * strict `'los'` mode never leaks occluded light silhouettes regardless of caller flags.
+ */
+export function shouldShowLightXray3D(
+  showLightXray: boolean | undefined,
+  losMode: Drawing3DLosMode,
+  lightCount: number
+): boolean {
+  return Boolean(showLightXray && losMode !== 'los' && lightCount > 0);
+}
+
+/**
+ * Assigns a tier of active placed lights to `slots[startIdx..endIdx)` with sticky
+ * slot retention, guarding against uninitialized (`NaN`/non-finite) slot state.
+ */
+export function assignLightsToSlotRange3D(params: {
+  readonly slots: readonly LightSlotState3D[];
+  readonly startIdx: number;
+  readonly endIdx: number;
+  readonly gridType: GridType3D;
+  readonly tierLights: readonly ILight3D[];
+  readonly shadowMapSize: ShadowMapSize3D;
+  readonly geometryVersion: number;
+}): void {
+  const { slots, startIdx, endIdx, gridType, tierLights, shadowMapSize, geometryVersion } = params;
+  const remaining = new Map<string, ILight3D>();
+  for (let i = 0; i < tierLights.length; i++) {
+    const l = tierLights[i];
+    remaining.set(lightAnchor3DString(l.position), l);
+  }
+
+  // Pass 1: keep already-assigned lights in their existing slots to avoid spurious shadow re-bakes.
+  const freeSlots: LightSlotState3D[] = [];
+  const activeEntries: { slot: LightSlotState3D; light: ILight3D; key: string }[] = [];
+  for (let i = startIdx; i < endIdx; i++) {
+    const slot = slots[i];
+    if (slot.anchorKey !== null && remaining.has(slot.anchorKey)) {
+      const light = remaining.get(slot.anchorKey)!;
+      remaining.delete(slot.anchorKey);
+      activeEntries.push({ slot, light, key: slot.anchorKey });
+    } else {
+      freeSlots.push(slot);
+    }
+  }
+
+  // Pass 2: assign newly active lights to free slots; deactivate unused slots.
+  let freeIdx = 0;
+  for (const [key, light] of remaining) {
+    if (freeIdx >= freeSlots.length) break;
+    activeEntries.push({ slot: freeSlots[freeIdx++], light, key });
+  }
+  for (let i = freeIdx; i < freeSlots.length; i++) {
+    const slot = freeSlots[i];
+    slot.light.visible = false;
+    slot.light.intensity = 0;
+    slot.anchorKey = null;
+  }
+
+  for (const { slot, light, key } of activeEntries) {
+    const pl = slot.light;
+    const worldPos = getLight3DWorldPosition(gridType, light.position);
+    const nextDist = light.radius * LIGHT_DISTANCE_SCALE;
+    const sizeChanged = slot.shadowMapSize !== shadowMapSize;
+    const posChanged =
+      !Number.isFinite(slot.posX) ||
+      !Number.isFinite(slot.posY) ||
+      !Number.isFinite(slot.posZ) ||
+      Math.abs(slot.posX - worldPos.x) > 1e-5 ||
+      Math.abs(slot.posY - worldPos.y) > 1e-5 ||
+      Math.abs(slot.posZ - worldPos.z) > 1e-5;
+    const distChanged =
+      !Number.isFinite(slot.distance) ||
+      Math.abs(slot.distance - nextDist) > 1e-5;
+    const slotChanged = !pl.visible || slot.anchorKey !== key;
+    const geoDirty = slot.bakedGeoVersion !== geometryVersion;
+
+    if (sizeChanged) {
+      pl.shadow.mapSize.set(shadowMapSize, shadowMapSize);
+      slot.shadowMapSize = shadowMapSize;
+    }
+    if (distChanged) {
+      pl.distance = nextDist;
+      pl.shadow.camera.far = Math.max(LIGHT_SHADOW_NEAR + 0.5, nextDist);
+      pl.shadow.camera.updateProjectionMatrix();
+      slot.distance = nextDist;
+    }
+    if (posChanged) {
+      pl.position.set(worldPos.x, worldPos.y, worldPos.z);
+      slot.posX = worldPos.x;
+      slot.posY = worldPos.y;
+      slot.posZ = worldPos.z;
+    }
+
+    getLightEmissionColor(light.colour, pl.color);
+    pl.intensity = LIGHT_POINT_INTENSITY;
+    pl.visible = true;
+    slot.anchorKey = key;
+
+    if (pl.castShadow && (slotChanged || sizeChanged || posChanged || distChanged || geoDirty)) {
+      pl.shadow.needsUpdate = true;
+      slot.bakedGeoVersion = geometryVersion;
+    }
+  }
 }
 
 /**
@@ -724,7 +830,7 @@ export class Drawing3D {
   private _previewLightXrayMesh: THREE.InstancedMesh | null = null;
 
   private _geometryVersion = 0;
-  private _lightPool: LightSlotState[] = [];
+  private _lightPool: LightSlotState3D[] = [];
   private _lightSphereGeom: THREE.SphereGeometry | null = null;
   private _lightXrayMaterial: MeshBasicNodeMaterial | null = null;
   private _lightFixtureMesh: THREE.InstancedMesh | null = null;
@@ -1735,6 +1841,7 @@ export class Drawing3D {
       pl.shadow.normalBias = LIGHT_SHADOW_NORMAL_BIAS;
       pl.shadow.camera.near = LIGHT_SHADOW_NEAR;
       pl.shadow.camera.far = 22;
+      pl.shadow.camera.updateProjectionMatrix();
       pl.shadow.autoUpdate = false;
       pl.shadow.needsUpdate = false;
       pl.visible = false;
@@ -1759,79 +1866,15 @@ export class Drawing3D {
     endIdx: number,
     shadowMapSize: ShadowMapSize3D
   ): void {
-    const remaining = new Map<string, ILight3D>();
-    for (let i = 0; i < tierLights.length; i++) {
-      const l = tierLights[i];
-      remaining.set(lightAnchor3DString(l.position), l);
-    }
-
-    // Pass 1: keep already-assigned lights in their existing slots to avoid spurious shadow re-bakes.
-    const freeSlots: LightSlotState[] = [];
-    const activeEntries: { slot: LightSlotState; light: ILight3D; key: string }[] = [];
-    for (let i = startIdx; i < endIdx; i++) {
-      const slot = this._lightPool[i];
-      if (slot.anchorKey !== null && remaining.has(slot.anchorKey)) {
-        const light = remaining.get(slot.anchorKey)!;
-        remaining.delete(slot.anchorKey);
-        activeEntries.push({ slot, light, key: slot.anchorKey });
-      } else {
-        freeSlots.push(slot);
-      }
-    }
-
-    // Pass 2: assign newly active lights to free slots; deactivate unused slots.
-    let freeIdx = 0;
-    for (const [key, light] of remaining) {
-      if (freeIdx >= freeSlots.length) break;
-      activeEntries.push({ slot: freeSlots[freeIdx++], light, key });
-    }
-    for (let i = freeIdx; i < freeSlots.length; i++) {
-      const slot = freeSlots[i];
-      slot.light.visible = false;
-      slot.light.intensity = 0;
-      slot.anchorKey = null;
-    }
-
-    for (const { slot, light, key } of activeEntries) {
-      const pl = slot.light;
-      const worldPos = getLight3DWorldPosition(gridType, light.position);
-      const nextDist = light.radius * LIGHT_DISTANCE_SCALE;
-      const sizeChanged = slot.shadowMapSize !== shadowMapSize;
-      const posChanged =
-        Math.abs(slot.posX - worldPos.x) > 1e-5 ||
-        Math.abs(slot.posY - worldPos.y) > 1e-5 ||
-        Math.abs(slot.posZ - worldPos.z) > 1e-5;
-      const distChanged = Math.abs(slot.distance - nextDist) > 1e-5;
-      const slotChanged = !pl.visible || slot.anchorKey !== key;
-      const geoDirty = slot.bakedGeoVersion !== this._geometryVersion;
-
-      if (sizeChanged) {
-        pl.shadow.mapSize.set(shadowMapSize, shadowMapSize);
-        slot.shadowMapSize = shadowMapSize;
-      }
-      if (distChanged) {
-        pl.distance = nextDist;
-        pl.shadow.camera.far = Math.max(LIGHT_SHADOW_NEAR + 0.5, nextDist);
-        pl.shadow.camera.updateProjectionMatrix();
-        slot.distance = nextDist;
-      }
-      if (posChanged) {
-        pl.position.set(worldPos.x, worldPos.y, worldPos.z);
-        slot.posX = worldPos.x;
-        slot.posY = worldPos.y;
-        slot.posZ = worldPos.z;
-      }
-
-      getLightEmissionColor(light.colour, pl.color);
-      pl.intensity = LIGHT_POINT_INTENSITY;
-      pl.visible = true;
-      slot.anchorKey = key;
-
-      if (pl.castShadow && (slotChanged || sizeChanged || posChanged || distChanged || geoDirty)) {
-        pl.shadow.needsUpdate = true;
-        slot.bakedGeoVersion = this._geometryVersion;
-      }
-    }
+    assignLightsToSlotRange3D({
+      slots: this._lightPool,
+      startIdx,
+      endIdx,
+      gridType,
+      tierLights,
+      shadowMapSize,
+      geometryVersion: this._geometryVersion,
+    });
   }
 
   private _syncLights(snapshot: Drawing3DSnapshot): void {
@@ -1994,7 +2037,11 @@ export class Drawing3D {
     }
 
     this._lightFixtureMesh.visible = true;
-    this._lightXrayMesh.visible = Boolean(snapshot.showLightXray && lights.length > 0);
+    this._lightXrayMesh.visible = shouldShowLightXray3D(
+      snapshot.showLightXray,
+      snapshot.losMode,
+      lights.length
+    );
   }
 
   private _maybeRefreshActiveLights(): void {
@@ -2424,7 +2471,11 @@ export class Drawing3D {
         this._previewLightMesh.instanceColor.needsUpdate = true;
       }
       this._previewLightXrayMesh.count = lights.length;
-      this._previewLightXrayMesh.visible = true;
+      this._previewLightXrayMesh.visible = shouldShowLightXray3D(
+        true,
+        snapshot.losMode,
+        lights.length
+      );
       this._previewLightXrayMesh.instanceMatrix.needsUpdate = true;
       if (this._previewLightXrayMesh.instanceColor) {
         this._previewLightXrayMesh.instanceColor.needsUpdate = true;
