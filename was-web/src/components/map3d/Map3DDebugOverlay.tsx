@@ -81,6 +81,9 @@ function Map3DDebugOverlay({ enabled, getDebugInfo }: IMap3DDebugOverlayProps) {
       <div>
         LoS: {info.losMode} | Viewers: {info.viewerCount} | Lights: {info.activeLights}/{info.totalLights} (cap {info.maxShadowLights})
       </div>
+      <div>
+        Loop: {info.renderState} | Frames: {info.renderedFrames} | Last: {fmtNum(info.lastFrameMs)}ms | Pending bakes: {info.pendingLightBakes}
+      </div>
       {info.viewers.length > 0 && (
         <div>
           Eyes: {info.viewers.map(fmtVec3).join(' ')}
