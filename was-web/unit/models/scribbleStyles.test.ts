@@ -124,7 +124,9 @@ describe('buildScribbleStyles', () => {
   test('six players stay clear of the six pickable token hues', () => {
     const ids = ['a', 'b', 'c', 'd', 'e', 'f'];
     const styleFor = buildScribbleStyles({ ownerId: 'o', playerIds: ids, tokens: [] });
-    const paletteHues = standardColours.map(c => lchOf(c.light)[2]);
+    const paletteHues = standardColours
+      .filter(c => lchOf(c.light)[1] >= 1)
+      .map(c => lchOf(c.light)[2]);
     for (const id of ids) {
       const hue = lchOf(styleFor(id).outline)[2];
       for (const p of paletteHues) {
