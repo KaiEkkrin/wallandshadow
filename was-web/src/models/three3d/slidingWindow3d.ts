@@ -19,7 +19,7 @@ export const DEFAULT_OCCUPANCY_HALF_SPAN_XZ = 64;
 export const DEFAULT_OCCUPANCY_MAX_SPAN_Y = 31;
 export const MAX_OCCUPANCY_SIZE_X = 256;
 export const MAX_OCCUPANCY_AREA_YZ = 4096;
-export const DEFAULT_OCCUPANCY_RECENTER_MARGIN_XZ = 24;
+export const DEFAULT_OCCUPANCY_RECENTER_MARGIN_XZ = 36;
 
 export const DEFAULT_FLOOR_HALF_SPAN_XZ = 36;
 export const DEFAULT_FLOOR_RECENTER_MARGIN_XZ = 30;
@@ -339,8 +339,10 @@ export function shouldExpandOccupancyY(
 }
 
 /**
- * Returns all explicit face entries within `windowBounds` mapped to
- * `OccupancyGrid3D` placements (`'solid'` -> `1`, `'absent'` -> `0`).
+ * Returns all explicit face entries within the allocated `OccupancyGrid3D` texel
+ * range (`[min, max + 1]` on each axis, preserving canonical negative faces that
+ * bound the positive outer side of cells at `max`) mapped to `OccupancyGrid3D`
+ * placements (`'solid'` -> `1`, `'absent'` -> `0`).
  * Preserves explicit `Y = 0` `'absent'` holes so `OccupancyGrid3D` carves them
  * out of its pre-populated default floor plane.
  */
@@ -349,10 +351,18 @@ export function buildOccupancyFacePlacements(
   windowBounds: WindowBounds3D
 ): FacePlacement3D[] {
   const out: FacePlacement3D[] = [];
+  const paddedBounds: WindowBounds3D = {
+    min: windowBounds.min,
+    max: {
+      x: windowBounds.max.x + 1,
+      y: windowBounds.max.y + 1,
+      z: windowBounds.max.z + 1,
+    },
+  };
   for (const face of faces) {
     const { x, y, z, face: channel } = face.position;
     const coord: GridCoord3D = { x, y, z };
-    if (!isCoordInBounds(coord, windowBounds)) continue;
+    if (!isCoordInBounds(coord, paddedBounds)) continue;
     out.push({
       coord,
       channel,

@@ -363,7 +363,7 @@ describe('slidingWindow3d', () => {
     ]);
   });
 
-  test('buildOccupancyFacePlacements retains explicit absent holes as occupancy 0 for OccupancyGrid3D', () => {
+  test('buildOccupancyFacePlacements retains explicit absent holes and +1 positive-boundary faces for OccupancyGrid3D', () => {
     const windowBounds: WindowBounds3D = {
       min: { x: -2, y: -1, z: -2 },
       max: { x: 2, y: 2, z: 2 },
@@ -371,6 +371,9 @@ describe('slidingWindow3d', () => {
     const faces: IFace3D[] = [
       { position: { x: 0, y: 0, z: 0, face: 'floor' }, colour: 0, kind: 'absent' },
       { position: { x: 1, y: 0, z: 0, face: 'f0' }, colour: 2, kind: 'solid' },
+      // Canonical X- wall bounding the positive side of cell x=2 lives at x=3 (max.x + 1)
+      { position: { x: 3, y: 0, z: 0, face: 'f0' }, colour: 2, kind: 'solid' },
+      { position: { x: 4, y: 0, z: 0, face: 'f0' }, colour: 2, kind: 'solid' },
       { position: { x: 99, y: 0, z: 0, face: 'f0' }, colour: 2, kind: 'solid' },
     ];
 
@@ -378,6 +381,7 @@ describe('slidingWindow3d', () => {
     expect(placements).toEqual([
       { coord: { x: 0, y: 0, z: 0 }, channel: 'floor', occupancy: 0, colourIndex: 0 },
       { coord: { x: 1, y: 0, z: 0 }, channel: 'f0', occupancy: 1, colourIndex: 2 },
+      { coord: { x: 3, y: 0, z: 0 }, channel: 'f0', occupancy: 1, colourIndex: 2 },
     ]);
   });
 

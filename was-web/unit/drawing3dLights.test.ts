@@ -1,17 +1,23 @@
 import { describe, expect, test } from 'vitest';
 import * as THREE from 'three';
 import {
+  type IFace3D,
   type ILight3D,
   lightAnchor3DString,
 } from '@wallandshadow/shared';
 import {
   assignActiveLightsToPool3D,
   assignLightsToSlotRange3D,
+  filterInBoundsViewerEyes3D,
   resolveLightingUniforms3D,
   selectActiveLights3D,
   shouldShowLightXray3D,
+  type Drawing3DViewerInput,
   type LightSlotState3D,
 } from '../src/models/three3d/drawing3d';
+import { isCellVisibleToAnyViewer } from '../src/models/three3d/gridDda3d';
+import { OccupancyGrid3D } from '../src/models/three3d/occupancyGrid3d';
+import { buildOccupancyFacePlacements } from '../src/models/three3d/slidingWindow3d';
 import {
   LIGHT_SHADOW_NEAR,
   getLight3DWorldPosition,
@@ -351,5 +357,95 @@ describe('shouldShowLightXray3D', () => {
     expect(shouldShowLightXray3D(false, 'all', 2)).toBe(false);
     expect(shouldShowLightXray3D(undefined, 'dim', 2)).toBe(false);
     expect(shouldShowLightXray3D(true, 'all', 0)).toBe(false);
+  });
+});
+
+describe('filterInBoundsViewerEyes3D', () => {
+  test('excludes viewers outside the sliding occupancy window so they cannot leak through unloaded walls', () => {
+    const viewers: Drawing3DViewerInput[] = [
+      { anchor: { kind: 'cell', x: 0, y: 0, z: 4 }, size: 1 },
+      { anchor: { kind: 'cell', x: -2, y: 0, z: 38 }, size: 1 },
+    ];
+
+    const shiftedBounds = {
+      min: { x: -65, y: 0, z: -108 },
+      max: { x: 63, y: 1, z: 20 },
+    };
+    const filtered = filterInBoundsViewerEyes3D('square3d', viewers, shiftedBounds);
+    expect(filtered).toEqual([{ x: 0.5, y: 0.65, z: 4.5 }]);
+
+    const centeredBounds = {
+      min: { x: -67, y: 0, z: -67 },
+      max: { x: 61, y: 1, z: 61 },
+    };
+    const both = filterInBoundsViewerEyes3D('square3d', viewers, centeredBounds);
+    expect(both).toEqual([
+      { x: 0.5, y: 0.65, z: 4.5 },
+      { x: -1.5, y: 0.65, z: 38.5 },
+    ]);
+  });
+
+  test('sealed corridor spanning beyond the shifted occupancy window never leaks exterior visibility', () => {
+    // Build a seamless corridor spanning x in [-2, 0], z in [-39, 41] on Y=0
+    const faces: IFace3D[] = [];
+    for (let z = -39; z <= 41; z++) {
+      // West outer wall at x = -2 (X- face of x=-2) and east outer wall at x = 1 (X- face of x=1)
+      faces.push({ position: { x: -2, y: 0, z, face: 'f0' }, colour: 0, kind: 'solid' });
+      faces.push({ position: { x: 1, y: 0, z, face: 'f0' }, colour: 0, kind: 'solid' });
+    }
+    for (let x = -2; x <= 0; x++) {
+      // North/south endcaps sealing z = -39 and z = 42
+      faces.push({ position: { x, y: 0, z: -39, face: 'f1' }, colour: 0, kind: 'solid' });
+      faces.push({ position: { x, y: 0, z: 42, face: 'f1' }, colour: 0, kind: 'solid' });
+    }
+
+    const shiftedBounds = {
+      min: { x: -65, y: 0, z: -108 },
+      max: { x: 63, y: 1, z: 20 },
+    };
+    const placements = buildOccupancyFacePlacements(faces, shiftedBounds);
+    const grid = new OccupancyGrid3D(
+      'square3d',
+      true,
+      shiftedBounds.min,
+      shiftedBounds.max,
+      placements
+    );
+
+    const viewers: Drawing3DViewerInput[] = [
+      { anchor: { kind: 'cell', x: 0, y: 0, z: 4 }, size: 1 },
+      { anchor: { kind: 'cell', x: -2, y: 0, z: 38 }, size: 1 },
+    ];
+
+    // Without filtering, out-of-window T2 leaks straight through unloaded z=21..41 walls
+    const unfilteredEyes = [
+      { x: 0.5, y: 0.65, z: 4.5 },
+      { x: -1.5, y: 0.65, z: 38.5 },
+    ];
+    expect(isCellVisibleToAnyViewer(grid, unfilteredEyes, { x: -10, y: 0, z: 10 }, 1)).toBe(true);
+
+    // With filterInBoundsViewerEyes3D, exterior space stays strictly hidden while corridor interior stays visible
+    const filteredEyes = filterInBoundsViewerEyes3D('square3d', viewers, shiftedBounds);
+    expect(isCellVisibleToAnyViewer(grid, filteredEyes, { x: -10, y: 0, z: 10 }, 1)).toBe(false);
+    expect(isCellVisibleToAnyViewer(grid, filteredEyes, { x: 0, y: 0, z: -10 }, 1)).toBe(true);
+
+    // Also verify a canonical wall sitting on the +1 positive boundary (z = max.z + 1) blocks sight
+    const boundaryBounds = { min: { x: -2, y: 0, z: -2 }, max: { x: 2, y: 1, z: 2 } };
+    const boundaryWall: IFace3D[] = [
+      { position: { x: 0, y: 0, z: 3, face: 'f1' }, colour: 0, kind: 'solid' },
+    ];
+    const boundaryGrid = new OccupancyGrid3D(
+      'square3d',
+      true,
+      boundaryBounds.min,
+      boundaryBounds.max,
+      buildOccupancyFacePlacements(boundaryWall, boundaryBounds)
+    );
+    expect(
+      isCellVisibleToAnyViewer(boundaryGrid, [{ x: 0.5, y: 0.65, z: 2.5 }], { x: 0, y: 0, z: 3 }, 1)
+    ).toBe(false);
+
+    grid.dispose();
+    boundaryGrid.dispose();
   });
 });

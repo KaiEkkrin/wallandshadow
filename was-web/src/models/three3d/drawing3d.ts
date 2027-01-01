@@ -108,11 +108,37 @@ import {
 } from './tokenLoader3d';
 import type {
   AdapterDiagnostics,
+  CameraMode,
   FaceOccupancy,
   FacePlacement3D,
   GridType3D,
   TokenModelKind,
 } from './types';
+
+export interface DebugInfo3D {
+  readonly gridType: GridType3D;
+  readonly activeY: number;
+  readonly cameraMode: CameraMode;
+  readonly cameraPos: WorldPoint3D;
+  readonly cameraTarget: WorldPoint3D;
+  readonly cameraCell: GridCoord3D;
+  readonly yawDeg: number;
+  readonly pitchDeg: number;
+  readonly zoom: number;
+  readonly fov: number;
+  readonly losMode: Drawing3DLosMode;
+  readonly viewerCount: number;
+  readonly viewers: readonly WorldPoint3D[];
+  readonly totalLights: number;
+  readonly activeLights: number;
+  readonly maxShadowLights: number;
+  readonly occupancyBounds: WindowBounds3D | null;
+  readonly occupancySize: { readonly x: number; readonly y: number; readonly z: number } | null;
+  readonly defaultFloor: boolean;
+  readonly defaultFloorRect: WorldRectXZ | null;
+  readonly backend: string;
+  readonly gpuVendor: string;
+}
 
 export interface ProjectedNote3D {
   readonly id: string;
@@ -678,6 +704,33 @@ export function shouldShowLightXray3D(
 }
 
 /**
+ * Resolves active viewer eye positions for GPU/CPU Grid-DDA, excluding any viewer
+ * whose eye cell lies outside `occupancyBounds`. An out-of-window viewer's surrounding
+ * walls are not populated in `OccupancyGrid3D`, so tracing rays from it would see
+ * straight through unloaded walls into sealed rooms or exterior space.
+ */
+export function filterInBoundsViewerEyes3D(
+  gridType: GridType3D,
+  viewers: readonly Drawing3DViewerInput[],
+  occupancyBounds: WindowBounds3D | null,
+  maxViewers: number = MAX_VIEWERS
+): WorldPoint3D[] {
+  const eyes: WorldPoint3D[] = [];
+  for (let i = 0; i < viewers.length && eyes.length < maxViewers; i++) {
+    const v = viewers[i];
+    const eye = getToken3DEyeWorldPosition(gridType, v.anchor, v.size);
+    if (occupancyBounds !== null) {
+      const eyeCell = worldToCellCoord(gridType, eye.x, eye.y, eye.z);
+      if (!isCoordInBounds(eyeCell, occupancyBounds)) {
+        continue;
+      }
+    }
+    eyes.push(eye);
+  }
+  return eyes;
+}
+
+/**
  * Selects up to `maxShadowCastingLights` closest lights and assigns them only
  * to shadow-casting slots `[0, shadowEnd)`, deactivating any remaining slots so
  * overflow lights never fall back to unshadowed PointLights that bleed through
@@ -1202,6 +1255,51 @@ export class Drawing3D {
     if (this._hasEmittedOverlays) {
       cb(this._lastProjectedTokens, this._lastProjectedNotes);
     }
+  }
+
+  getDebugInfo(): DebugInfo3D | null {
+    const snapshot = this._snapshot;
+    if (this._disposed || !snapshot) {
+      return null;
+    }
+    const cam = this._cameraController.activeCamera;
+    const t = this._cameraController.target;
+    const camCell = this._getCameraCellCoord(snapshot.gridType);
+    const occGrid = this._occupancyGrid;
+    const maxShadowLights = this._rendererCore?.maxShadowCastingLights ?? MAX_LIGHTS;
+    let activeLights = 0;
+    for (let i = 0; i < this._lightPool.length; i++) {
+      if (this._lightPool[i].light.visible) {
+        activeLights++;
+      }
+    }
+    const diag = this._rendererCore?.diagnostics;
+    return {
+      gridType: snapshot.gridType,
+      activeY: this._activeY,
+      cameraMode: this._cameraController.mode,
+      cameraPos: { x: cam.position.x, y: cam.position.y, z: cam.position.z },
+      cameraTarget: { x: t.x, y: t.y, z: t.z },
+      cameraCell: camCell,
+      yawDeg: this._cameraController.yawDeg,
+      pitchDeg: this._cameraController.pitchDeg,
+      zoom: this._cameraController.zoom,
+      fov: this._cameraController.fov,
+      losMode: snapshot.losMode,
+      viewerCount: this._viewerEyes.length,
+      viewers: this._viewerEyes.map((v) => ({ x: v.x, y: v.y, z: v.z })),
+      totalLights: snapshot.lights?.length ?? 0,
+      activeLights,
+      maxShadowLights,
+      occupancyBounds: this._occupancyBounds,
+      occupancySize: occGrid
+        ? { x: occGrid.sizeX, y: occGrid.sizeY, z: occGrid.sizeZ }
+        : null,
+      defaultFloor: snapshot.options3d.defaultFloor,
+      defaultFloorRect: this._defaultFloorRect,
+      backend: diag?.activeBackend ?? 'unknown',
+      gpuVendor: diag?.gpuVendor ?? 'unknown',
+    };
   }
 
   getViewportRect(): DOMRect | null {
@@ -1826,14 +1924,18 @@ export class Drawing3D {
       );
     }
 
-    const activeViewerCount = Math.min(MAX_VIEWERS, snapshot.viewers.length);
+    const nextEyes = filterInBoundsViewerEyes3D(
+      snapshot.gridType,
+      snapshot.viewers,
+      this._occupancyBounds,
+      MAX_VIEWERS
+    );
+    const activeViewerCount = nextEyes.length;
     const viewerArr = uniforms.uViewerPos.array;
     let viewersChanged = uniforms.uViewerCount.value !== activeViewerCount;
-    const nextEyes: WorldPoint3D[] = [];
 
     for (let i = 0; i < activeViewerCount; i++) {
-      const v = snapshot.viewers[i];
-      const eye = getToken3DEyeWorldPosition(snapshot.gridType, v.anchor, v.size);
+      const eye = nextEyes[i];
       const slot = viewerArr?.[i];
       if (slot instanceof THREE.Vector3) {
         if (
@@ -1845,7 +1947,6 @@ export class Drawing3D {
         }
         slot.set(eye.x, eye.y, eye.z);
       }
-      nextEyes.push(eye);
     }
 
     uniforms.uViewerCount.value = activeViewerCount;
