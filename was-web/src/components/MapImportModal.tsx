@@ -52,6 +52,7 @@ function MapImportModal({ show, adventures, handleClose }: IMapImportModalProps)
   const navigate = useNavigate();
 
   const fileReadSeqRef = useRef(0);
+  const importSeqRef = useRef(0);
 
   const [parsedFile, setParsedFile] = useState<unknown>(undefined);
   const [name, setName] = useState('');
@@ -68,15 +69,20 @@ function MapImportModal({ show, adventures, handleClose }: IMapImportModalProps)
     setMapTypeLabel('');
   }, []);
 
-  // Reset modal fields and discard any pending file reads whenever visibility changes.
+  // Reset modal fields and discard any pending file reads or imports on visibility changes/unmount.
   useEffect(() => {
     fileReadSeqRef.current += 1;
+    importSeqRef.current += 1;
     clearParsedFile();
     setError(undefined);
     setIsSaving(false);
     if (!show) {
       setAdventureId(undefined);
     }
+    return () => {
+      fileReadSeqRef.current += 1;
+      importSeqRef.current += 1;
+    };
   }, [show, clearParsedFile]);
 
   // Keep adventure selection valid if the owned-adventures list updates while open.
@@ -154,10 +160,14 @@ function MapImportModal({ show, adventures, handleClose }: IMapImportModalProps)
       return;
     }
 
+    const seq = ++importSeqRef.current;
     setIsSaving(true);
     setError(undefined);
     api.importMap(adventureId, parsedFile, name.trim(), description)
       .then(({ id, skipped }) => {
+        if (seq !== importSeqRef.current) {
+          return;
+        }
         handleClose();
         if (skipped > 0) {
           toasts.next({
@@ -172,6 +182,9 @@ function MapImportModal({ show, adventures, handleClose }: IMapImportModalProps)
       })
       .catch((e: unknown) => {
         logError('Failed to import map', e);
+        if (seq !== importSeqRef.current) {
+          return;
+        }
         const message = (e instanceof Error ? e.message : String(e)) || 'Unexpected error';
         setError(message);
         setIsSaving(false);
@@ -186,8 +199,13 @@ function MapImportModal({ show, adventures, handleClose }: IMapImportModalProps)
     api === undefined;
 
   return (
-    <Modal show={show} onHide={handleClose}>
-      <Modal.Header closeButton>
+    <Modal
+      show={show}
+      onHide={isSaving ? undefined : handleClose}
+      backdrop={isSaving ? 'static' : true}
+      keyboard={!isSaving}
+    >
+      <Modal.Header closeButton={!isSaving}>
         <Modal.Title>Import map</Modal.Title>
       </Modal.Header>
       <Modal.Body>
