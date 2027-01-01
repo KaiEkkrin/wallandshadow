@@ -1,5 +1,11 @@
 import { Hono } from 'hono';
-import { is3DMapType, isValidMapType, MapType, normalizeMapOptions3D } from '@wallandshadow/shared';
+import {
+  is3DMapType,
+  isValidMapType,
+  mapExportFileName,
+  MapType,
+  normalizeMapOptions3D,
+} from '@wallandshadow/shared';
 import type { IMap } from '@wallandshadow/shared';
 import { authMiddleware, type AuthVariables } from '../auth/middleware.js';
 import { db } from '../db/connection.js';
@@ -8,6 +14,7 @@ import { and, eq, isNull } from 'drizzle-orm';
 import {
   createMap,
   cloneMap,
+  exportMap,
   consolidateMapChanges,
   deleteMap,
   updateMap,
@@ -160,6 +167,17 @@ mapRoutes.post('/adventures/:id/maps/:mapId/clone', async (c) => {
 
   const id = await cloneMap(db, uid, adventureId, mapId, name, description ?? '');
   return c.json({ id }, 201);
+});
+
+// ── Export map ───────────────────────────────────────────────────────────────
+
+mapRoutes.get('/adventures/:id/maps/:mapId/export', async (c) => {
+  const uid = c.get('uid');
+  const adventureId = c.req.param('id');
+  const mapId = c.req.param('mapId');
+  const exported = await exportMap(db, uid, adventureId, mapId);
+  c.header('Content-Disposition', `attachment; filename="${mapExportFileName(exported.map.name)}"`);
+  return c.json(exported);
 });
 
 // ── Add incremental map changes ──────────────────────────────────────────────

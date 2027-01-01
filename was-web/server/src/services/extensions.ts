@@ -20,7 +20,13 @@ import {
   MapType3D,
   defaultMapOptions3D,
   is3DMapType,
+  isChanges3D,
   isValidMapType,
+  MAP_EXPORT_FORMAT,
+  MAP_EXPORT_VERSION,
+  IMapExportFile,
+  stripChangesForExport,
+  stripChanges3DForExport,
   normalizeMapOptions3D,
   validateMapOptions3D,
   validateMapOptions3DPatch,
@@ -716,6 +722,90 @@ export async function cloneMap(
 
   await notifySafe(notifyAdventureDetail(adventureId));
   return id;
+}
+
+export async function exportMap(
+  db: Db,
+  uid: string,
+  adventureId: string,
+  mapId: string,
+): Promise<IMapExportFile> {
+  if (!UUID_RE.test(adventureId) || !UUID_RE.test(mapId)) {
+    throwApiError('not-found', 'Map not found');
+  }
+
+  const [mapResult, adventureResult] = await Promise.all([
+    db.select().from(maps)
+      .where(and(
+        eq(maps.id, mapId),
+        eq(maps.adventureId, adventureId),
+        isNull(maps.deletedAt),
+      )).limit(1),
+    db.select({ name: adventures.name, ownerId: adventures.ownerId })
+      .from(adventures)
+      .where(and(eq(adventures.id, adventureId), isNull(adventures.deletedAt)))
+      .limit(1),
+  ]);
+
+  const [existingMap] = mapResult;
+  if (!existingMap) {
+    throwApiError('not-found', 'Map not found');
+  }
+
+  const [adventure] = adventureResult;
+  // Authorise BEFORE consolidating: consolidateMapChanges writes a base row and
+  // broadcasts NOTIFY, so the owner check must precede it.
+  if (!adventure || adventure.ownerId !== uid) {
+    throwApiError('not-found', 'Adventure not found');
+  }
+
+  if (!isValidMapType(existingMap.ty)) {
+    serverLogger.logError(`Map ${mapId} has invalid map type "${existingMap.ty}"`);
+    throwApiError('internal', 'Invalid map type');
+  }
+
+  const is3D = is3DMapType(existingMap.ty);
+  const options3d: IMapOptions3D | undefined = is3D
+    ? normalizeMapOptions3D(existingMap.options3d)
+    : undefined;
+
+  const mapRecord: IMap = {
+    adventureName: adventure.name,
+    name: existingMap.name,
+    description: existingMap.description,
+    ty: existingMap.ty,
+    ffa: existingMap.ffa,
+    enableGroupVision: existingMap.enableGroupVision,
+    imagePath: existingMap.imagePath,
+    owner: adventure.ownerId,
+    ...(options3d ? { options3d } : {}),
+  };
+
+  const baseChange = await consolidateMapChanges(db, uid, adventureId, mapId, mapRecord, false);
+
+  let chs: Change[] | Change3D[];
+  if (baseChange === undefined) {
+    chs = [];
+  } else if (isChanges3D(baseChange)) {
+    chs = stripChanges3DForExport(baseChange.chs).chs;
+  } else {
+    chs = stripChangesForExport(baseChange.chs).chs;
+  }
+
+  return {
+    format: MAP_EXPORT_FORMAT,
+    version: MAP_EXPORT_VERSION,
+    exportedAt: new Date().toISOString(),
+    map: {
+      name: existingMap.name,
+      description: existingMap.description,
+      ty: existingMap.ty,
+      ffa: existingMap.ffa,
+      enableGroupVision: existingMap.enableGroupVision,
+      ...(options3d ? { options3d } : {}),
+    },
+    chs,
+  };
 }
 
 // ─── Consolidation ───────────────────────────────────────────────────────────
