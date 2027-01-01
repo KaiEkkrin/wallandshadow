@@ -6,11 +6,13 @@ import {
   HEX_PANEL_WIDTH,
   HEX_VERTEX_TRI_RADIUS,
   INNER_SPAN,
+  NonOverlappingMapGeometry,
   buildNonOverlappingGeometry,
+  buildNonOverlappingGeometrySparse,
 } from '../src/models/three3d/geometryBuilder3d';
 import { WALL_THICKNESS } from '../src/models/three3d/grid3d';
 import { OccupancyGrid3D } from '../src/models/three3d/occupancyGrid3d';
-import { buildSandboxScene } from '../src/models/three3d/sandboxScenes';
+import { SCENE_PRESET_IDS, buildSandboxScene } from '../src/models/three3d/sandboxScenes';
 import { FacePlacement3D } from '../src/models/three3d/types';
 
 interface Aabb3 {
@@ -411,5 +413,135 @@ describe('Non-overlapping 3D wall & floor geometry decomposition', () => {
       }
     }
     grid.dispose();
+  });
+
+  it('buildNonOverlappingGeometrySparse matches dense output on all sandbox scenes', () => {
+    const round = (v: number): number => {
+      const r = Math.round(v * 1e6);
+      return r === 0 ? 0 : r;
+    };
+    const keyJoin = (parts: readonly number[]): string => parts.join(',');
+    const sortByKey = <T>(items: readonly T[], toKey: (item: T) => string): readonly T[] =>
+      [...items].sort((a, b) => toKey(a).localeCompare(toKey(b)));
+    const canonicalizeBox = (b: NonOverlappingMapGeometry['wallPanels'][number]) => ({
+      center: [round(b.center.x), round(b.center.y), round(b.center.z)],
+      scale: [round(b.scale[0]), round(b.scale[1]), round(b.scale[2])],
+      yawRad: round(b.yawRad),
+      colourIndex: b.colourIndex,
+    });
+    const canonicalizeTri = (t: NonOverlappingMapGeometry['wallTriJoints'][number]) => ({
+      center: [round(t.center.x), round(t.center.y), round(t.center.z)],
+      height: round(t.height),
+      yawRad: round(t.yawRad),
+      colourIndex: t.colourIndex,
+    });
+    const canonicalizeFloor = (f: NonOverlappingMapGeometry['floorPanels'][number]) => ({
+      coord: [f.coord.x, f.coord.y, f.coord.z],
+      center: [round(f.center.x), round(f.center.y), round(f.center.z)],
+      colourIndex: f.colourIndex,
+    });
+    const canonicalizeGeom = (g: NonOverlappingMapGeometry) => ({
+      gridType: g.gridType,
+      wallPanels: sortByKey(g.wallPanels.map(canonicalizeBox), (b) =>
+        keyJoin([...b.center, ...b.scale, b.yawRad, b.colourIndex])
+      ),
+      translucentWallPanels: sortByKey(g.translucentWallPanels.map(canonicalizeBox), (b) =>
+        keyJoin([...b.center, ...b.scale, b.yawRad, b.colourIndex])
+      ),
+      floorPanels: sortByKey(g.floorPanels.map(canonicalizeFloor), (f) =>
+        keyJoin([...f.coord, ...f.center, f.colourIndex])
+      ),
+      wallBoxJoints: sortByKey(g.wallBoxJoints.map(canonicalizeBox), (b) =>
+        keyJoin([...b.center, ...b.scale, b.yawRad, b.colourIndex])
+      ),
+      translucentWallBoxJoints: sortByKey(g.translucentWallBoxJoints.map(canonicalizeBox), (b) =>
+        keyJoin([...b.center, ...b.scale, b.yawRad, b.colourIndex])
+      ),
+      floorBoxJoints: sortByKey(g.floorBoxJoints.map(canonicalizeBox), (b) =>
+        keyJoin([...b.center, ...b.scale, b.yawRad, b.colourIndex])
+      ),
+      wallTriJoints: sortByKey(g.wallTriJoints.map(canonicalizeTri), (t) =>
+        keyJoin([...t.center, t.height, t.yawRad, t.colourIndex])
+      ),
+      translucentWallTriJoints: sortByKey(g.translucentWallTriJoints.map(canonicalizeTri), (t) =>
+        keyJoin([...t.center, t.height, t.yawRad, t.colourIndex])
+      ),
+      floorTriJoints: sortByKey(g.floorTriJoints.map(canonicalizeTri), (t) =>
+        keyJoin([...t.center, t.height, t.yawRad, t.colourIndex])
+      ),
+    });
+
+    for (const id of SCENE_PRESET_IDS) {
+      const def = buildSandboxScene(id);
+      const solidFaces = def.faces.filter((f) => f.occupancy !== 0);
+      const grid = new OccupancyGrid3D(def.gridType, false, def.boundsMin, def.boundsMax, solidFaces);
+      const dense = buildNonOverlappingGeometry(grid, def.boundsMax, solidFaces);
+      const sparse = buildNonOverlappingGeometrySparse(def.gridType, solidFaces, {
+        hexMaxFloorRadius: Math.max(Math.abs(def.boundsMax.x) - 1, 5),
+        squareMaxFloorXZ: { x: def.boundsMax.x, z: def.boundsMax.z },
+      });
+      expect(canonicalizeGeom(sparse)).toEqual(canonicalizeGeom(dense));
+      grid.dispose();
+    }
+
+    // Also compare sparse against the genuine dense path (defaultFloor=true) with materialized Y=0 floors
+    for (const id of ['square-rooms', 'hex-citadel', 'occlusion-gauntlet'] as const) {
+      const def = buildSandboxScene(id);
+      const grid = new OccupancyGrid3D(def.gridType, true, def.boundsMin, def.boundsMax, def.faces);
+      const dense = buildNonOverlappingGeometry(grid, def.boundsMax, def.faces);
+      const materializedFloors: FacePlacement3D[] = [];
+      for (let z = grid.minZ; z < grid.minZ + grid.sizeZ; z++) {
+        for (let x = grid.minX; x < grid.minX + grid.sizeX; x++) {
+          if (grid.getFace({ x, y: 0, z }, 'floor') === 1) {
+            materializedFloors.push({ coord: { x, y: 0, z }, channel: 'floor', occupancy: 1 });
+          }
+        }
+      }
+      const sparseFaces: FacePlacement3D[] = [...materializedFloors, ...def.faces];
+      const sparse = buildNonOverlappingGeometrySparse(def.gridType, sparseFaces, {
+        hexMaxFloorRadius: Math.max(Math.abs(def.boundsMax.x) - 1, 5),
+        squareMaxFloorXZ: { x: def.boundsMax.x, z: def.boundsMax.z },
+      });
+      expect(canonicalizeGeom(sparse)).toEqual(canonicalizeGeom(dense));
+      grid.dispose();
+    }
+  });
+
+  it('buildNonOverlappingGeometrySparse handles wide-span walls and omitted floor bounds without dense allocation', () => {
+    const faces: FacePlacement3D[] = [
+      { coord: { x: -60, y: 0, z: -60 }, channel: 'f0', occupancy: 1, colourIndex: 1 },
+      { coord: { x: 60, y: 4, z: 60 }, channel: 'f1', occupancy: 1, colourIndex: 2 },
+    ];
+    const geom = buildNonOverlappingGeometrySparse('square3d', faces);
+
+    // Each isolated wall emits:
+    // - 1 wall panel
+    // - 2 vertical Y-edge joints
+    // - 2 horizontal edge joints (bottom & top)
+    // - 4 corner cubes
+    expect(geom.wallPanels).toHaveLength(2);
+    expect(geom.wallBoxJoints).toHaveLength(16);
+    expect(geom.translucentWallPanels).toHaveLength(0);
+    expect(geom.translucentWallBoxJoints).toHaveLength(0);
+    expect(geom.floorPanels).toHaveLength(0);
+    expect(geom.floorBoxJoints).toHaveLength(0);
+    expect(geom.wallTriJoints).toHaveLength(0);
+    expect(geom.translucentWallTriJoints).toHaveLength(0);
+    expect(geom.floorTriJoints).toHaveLength(0);
+
+    // Verify last-write-wins (including clearing via occupancy=0) and unbounded floors when options are omitted
+    const wideFloorFaces: FacePlacement3D[] = [
+      { coord: { x: 50, y: 0, z: 50 }, channel: 'floor', occupancy: 1, colourIndex: 3 },
+      { coord: { x: 50, y: 0, z: 50 }, channel: 'f0', occupancy: 1, colourIndex: 1 },
+      { coord: { x: 50, y: 0, z: 50 }, channel: 'f0', occupancy: 0 },
+      { coord: { x: 50, y: 0, z: 50 }, channel: 'floor', occupancy: 1, colourIndex: 4 },
+    ];
+    const floorGeom = buildNonOverlappingGeometrySparse('square3d', wideFloorFaces);
+    expect(floorGeom.wallPanels).toHaveLength(0);
+    expect(floorGeom.wallBoxJoints).toHaveLength(0);
+    expect(floorGeom.floorPanels).toHaveLength(1);
+    expect(floorGeom.floorPanels[0].colourIndex).toBe(4);
+    // 1 floor emits 4 horizontal seam strips + 4 corner cubes
+    expect(floorGeom.floorBoxJoints).toHaveLength(8);
   });
 });

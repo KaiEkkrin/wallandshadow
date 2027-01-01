@@ -37,6 +37,7 @@ export class CameraController3D {
   private _yawDeg = 35;
   private _zoom = 16;
   private _aspect = 16 / 9;
+  private _onChange: (() => void) | null = null;
 
   constructor(aspect: number) {
     this._aspect = Math.max(0.1, aspect);
@@ -55,6 +56,10 @@ export class CameraController3D {
   get yawDeg(): number { return this._yawDeg; }
   get zoom(): number { return this._zoom; }
   get target(): THREE.Vector3 { return this._target; }
+
+  setOnChange(cb: (() => void) | null): void {
+    this._onChange = cb;
+  }
 
   setAspect(aspect: number): void {
     this._aspect = Math.max(0.1, aspect);
@@ -168,5 +173,7 @@ export class CameraController3D {
     this.orthographicCamera.lookAt(this._target);
     this.orthographicCamera.updateProjectionMatrix();
     this.orthographicCamera.updateMatrixWorld(true);
+
+    this._onChange?.();
   }
 }

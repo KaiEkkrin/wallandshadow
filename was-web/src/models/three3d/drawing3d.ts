@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { MeshBasicNodeMaterial, MeshPhysicalNodeMaterial } from 'three/webgpu';
+import { MeshBasicNodeMaterial } from 'three/webgpu';
 import {
   abs,
   cameraPosition,
@@ -38,7 +38,6 @@ import {
   clampStippleCorridorWidth,
   DEFAULT_DISPLAY_SETTINGS_3D,
   type DisplaySettings3D,
-  type ShadowMapSize3D,
   type StippleMode3D,
 } from './displaySettings3d';
 import {
@@ -49,11 +48,10 @@ import {
   HEX_VERTEX_TRI_RADIUS,
   type HexTriInstanceTransform,
   INNER_SPAN,
-  buildNonOverlappingGeometry,
+  buildNonOverlappingGeometrySparse,
 } from './geometryBuilder3d';
 import {
   HEX_RADIUS,
-  LIGHT_SHADOW_NEAR,
   LIGHT_SPHERE_RADIUS,
   WALL_THICKNESS,
   type WorldPoint3D,
@@ -70,15 +68,33 @@ import {
   isPointVisibleToAnyViewer,
 } from './gridDda3d';
 import {
-  MAX_LIGHTS,
-  MAX_VIEWERS,
-  type SandboxShaderUniforms,
-  createLightXrayMaterial,
-  createSandboxMaterialBundle,
-  createSandboxUniforms,
-} from './materials3d';
+  type DirtyBox3D,
+  LIGHT_ATLAS_COLS,
+  LIGHT_ATLAS_ROWS,
+  type LightAtlasSlot3D,
+  assignActiveLightsToAtlas3D,
+  commitLightBakeBatch3D,
+  countDirtyLightSlots3D,
+  createLightAtlasSlots,
+  getLightBakeBudget,
+  markAllActiveLightsDirty3D,
+  markLightsDirtyInBox3D,
+  peekLightBakeBatch3D,
+} from './lightAtlas3d';
+import { TileSelectiveAtlasBaker3D } from './lightAtlasBaker3d';
+import { MAX_LIGHTS, MAX_VIEWERS } from './materials3d';
+import {
+  type ProductionMaterialBundle,
+  type ProductionShaderUniforms,
+  createProductionMaterialBundle,
+  createProductionUniforms,
+} from './materials3dProd';
 import { OccupancyGrid3D } from './occupancyGrid3d';
-import { OctahedralBaker3D } from './octahedralBaker3d';
+import {
+  OCT_ATLAS_COLS,
+  OCT_ATLAS_ROWS,
+  OCT_TILE_SIZE,
+} from './octahedral3d';
 import { RendererCore3D } from './rendererCore3d';
 import {
   DEFAULT_FLOOR_HALF_SPAN_XZ,
@@ -115,6 +131,106 @@ import type {
   TokenModelKind,
 } from './types';
 
+export type RenderState3D = 'active' | 'idle';
+
+export interface Drawing3DInitOptions {
+  readonly deferRenderUntilWarmup?: boolean;
+}
+
+export interface RenderScheduler3DOptions {
+  readonly onFrame: () => void;
+  readonly hasPendingWork: () => boolean;
+  readonly scheduleFrame?: (cb: () => void) => number;
+  readonly cancelFrame?: (id: number) => void;
+}
+
+/**
+ * Demand-driven animation-frame scheduler that stays at 0 FPS when idle,
+ * coalesces bursts of invalidations within a tick, and keeps stepping only
+ * while `hasPendingWork()` reports remaining work (e.g. time-sliced bakes or
+ * error-flash fades).
+ */
+export class RenderScheduler3D {
+  private readonly _onFrame: () => void;
+  private readonly _hasPendingWork: () => boolean;
+  private readonly _scheduleFrame: (cb: () => void) => number;
+  private readonly _cancelFrame: (id: number) => void;
+
+  private _rafId: number | null = null;
+  private _needsRender = false;
+  private _renderedFrames = 0;
+  private _disposed = false;
+  private _inFrame = false;
+
+  constructor(options: RenderScheduler3DOptions) {
+    this._onFrame = options.onFrame;
+    this._hasPendingWork = options.hasPendingWork;
+    this._scheduleFrame = options.scheduleFrame ?? ((cb) => requestAnimationFrame(cb));
+    this._cancelFrame = options.cancelFrame ?? ((id) => cancelAnimationFrame(id));
+  }
+
+  get state(): RenderState3D {
+    return this._rafId !== null || this._needsRender || this._inFrame ? 'active' : 'idle';
+  }
+
+  get renderedFrames(): number {
+    return this._renderedFrames;
+  }
+
+  requestRender(): void {
+    if (this._disposed) {
+      return;
+    }
+    this._needsRender = true;
+    if (this._rafId === null && !this._inFrame) {
+      this._rafId = this._scheduleFrame(this._tick);
+    }
+  }
+
+  recordExternalRender(): void {
+    if (this._disposed) {
+      return;
+    }
+    this._renderedFrames++;
+  }
+
+  cancelPending(): void {
+    this._needsRender = false;
+    if (this._rafId !== null) {
+      const id = this._rafId;
+      this._rafId = null;
+      this._cancelFrame(id);
+    }
+  }
+
+  dispose(): void {
+    this._disposed = true;
+    this.cancelPending();
+  }
+
+  private readonly _tick = (): void => {
+    this._rafId = null;
+    if (this._disposed) {
+      return;
+    }
+    this._needsRender = false;
+    this._inFrame = true;
+    try {
+      this._onFrame();
+      this._renderedFrames++;
+    } finally {
+      this._inFrame = false;
+    }
+
+    if (this._disposed) {
+      return;
+    }
+    if (this._needsRender || this._hasPendingWork()) {
+      this._rafId = this._scheduleFrame(this._tick);
+    }
+  };
+}
+
 export interface DebugInfo3D {
   readonly gridType: GridType3D;
   readonly activeY: number;
@@ -138,6 +254,10 @@ export interface DebugInfo3D {
   readonly defaultFloorRect: WorldRectXZ | null;
   readonly backend: string;
   readonly gpuVendor: string;
+  readonly renderState: RenderState3D;
+  readonly renderedFrames: number;
+  readonly pendingLightBakes: number;
+  readonly lastFrameMs: number;
 }
 
 export interface ProjectedNote3D {
@@ -291,16 +411,18 @@ const OVERLAY_EPSILON_PX = 0.25;
 const MAX_VIEWER_LOS_DIST_SAMPLES = 1;
 const DEFAULT_LOS_DIM_FLOOR = 0.25;
 const FALLBACK_PALETTE_HEX = '#6b7280';
-const LIGHT_DISTANCE_SCALE = 1.4;
-const LIGHT_POINT_INTENSITY = 22;
-const LIGHT_SHADOW_BIAS = -0.00012;
-const LIGHT_SHADOW_NORMAL_BIAS = 0.005;
-const LIGHT_DECAY = 1.4;
 const LIGHT_XRAY_RENDER_ORDER = 100;
 const LIGHT_PREVIEW_RENDER_ORDER = 3;
 const LIGHT_PREVIEW_XRAY_RENDER_ORDER = 101;
 const LIGHT_SELECTION_MOVE_THRESHOLD_SQ = 0.05 * 0.05;
 const LIGHT_DIST_TIE_EPS = 1e-9;
+const TOKEN_MODEL_KINDS: readonly TokenModelKind[] = [
+  'pawn-glb',
+  'sentinel',
+  'tower',
+  'behemoth',
+];
+const VIEWER_EYE_EPSILON = 1e-5;
 
 /**
  * Resolves the TSL shader lighting/LoS uniform indices for the active `losMode`
@@ -666,6 +788,9 @@ interface ActiveTokenRecord {
   input: Drawing3DTokenInput;
   readonly anchorWorldCenter: THREE.Vector3;
   readonly anchorWorldRadius: number;
+  readonly baseX: number;
+  readonly baseY: number;
+  readonly baseZ: number;
   selected: boolean;
 }
 
@@ -680,15 +805,18 @@ interface PreviewFloorMeshPair {
   readonly mesh: THREE.InstancedMesh;
 }
 
-export interface LightSlotState3D {
-  readonly light: THREE.PointLight;
-  anchorKey: string | null;
-  posX: number;
-  posY: number;
-  posZ: number;
-  distance: number;
-  shadowMapSize: ShadowMapSize3D;
-  bakedGeoVersion: number;
+interface ViewerBakedEyeState {
+  x: number;
+  y: number;
+  z: number;
+  valid: boolean;
+}
+
+interface WarmupMeshRestoreState {
+  readonly mesh: THREE.InstancedMesh;
+  readonly visible: boolean;
+  readonly count: number;
+  readonly isPreview: boolean;
 }
 
 /**
@@ -786,159 +914,15 @@ export function filterInBoundsViewerEyes3D(
 }
 
 /**
- * Selects up to `maxShadowCastingLights` closest lights and assigns them only
- * to shadow-casting slots `[0, shadowEnd)`, deactivating any remaining slots so
- * overflow lights never fall back to unshadowed PointLights that bleed through
- * solid walls (distant-light clustering is deferred to #463).
- */
-export function assignActiveLightsToPool3D(params: {
-  readonly slots: readonly LightSlotState3D[];
-  readonly lights: readonly ILight3D[];
-  readonly gridType: GridType3D;
-  readonly target: WorldPoint3D;
-  readonly maxShadowCastingLights: number;
-  readonly shadowMapSize: ShadowMapSize3D;
-  readonly geometryVersion: number;
-}): ILight3D[] {
-  const {
-    slots,
-    lights,
-    gridType,
-    target,
-    maxShadowCastingLights,
-    shadowMapSize,
-    geometryVersion,
-  } = params;
-  const clampedMax = Math.max(0, maxShadowCastingLights);
-  const activeLights =
-    lights.length <= clampedMax
-      ? lights.slice(0, clampedMax)
-      : selectActiveLights3D(lights, gridType, target, clampedMax);
-  const shadowEnd = Math.min(clampedMax, slots.length);
-
-  assignLightsToSlotRange3D({
-    slots,
-    startIdx: 0,
-    endIdx: shadowEnd,
-    gridType,
-    tierLights: activeLights,
-    shadowMapSize,
-    geometryVersion,
-  });
-  assignLightsToSlotRange3D({
-    slots,
-    startIdx: shadowEnd,
-    endIdx: slots.length,
-    gridType,
-    tierLights: [],
-    shadowMapSize,
-    geometryVersion,
-  });
-  return activeLights;
-}
-
-/**
- * Assigns a tier of active placed lights to `slots[startIdx..endIdx)` with sticky
- * slot retention, guarding against uninitialized (`NaN`/non-finite) slot state.
- */
-export function assignLightsToSlotRange3D(params: {
-  readonly slots: readonly LightSlotState3D[];
-  readonly startIdx: number;
-  readonly endIdx: number;
-  readonly gridType: GridType3D;
-  readonly tierLights: readonly ILight3D[];
-  readonly shadowMapSize: ShadowMapSize3D;
-  readonly geometryVersion: number;
-}): void {
-  const { slots, startIdx, endIdx, gridType, tierLights, shadowMapSize, geometryVersion } = params;
-  const remaining = new Map<string, ILight3D>();
-  for (let i = 0; i < tierLights.length; i++) {
-    const l = tierLights[i];
-    remaining.set(lightAnchor3DString(l.position), l);
-  }
-
-  // Pass 1: keep already-assigned lights in their existing slots to avoid spurious shadow re-bakes.
-  const freeSlots: LightSlotState3D[] = [];
-  const activeEntries: { slot: LightSlotState3D; light: ILight3D; key: string }[] = [];
-  for (let i = startIdx; i < endIdx; i++) {
-    const slot = slots[i];
-    const light = slot.anchorKey !== null ? remaining.get(slot.anchorKey) : undefined;
-    if (slot.anchorKey !== null && light !== undefined) {
-      remaining.delete(slot.anchorKey);
-      activeEntries.push({ slot, light, key: slot.anchorKey });
-    } else {
-      freeSlots.push(slot);
-    }
-  }
-
-  // Pass 2: assign newly active lights to free slots; deactivate unused slots.
-  let freeIdx = 0;
-  for (const [key, light] of remaining) {
-    if (freeIdx >= freeSlots.length) break;
-    activeEntries.push({ slot: freeSlots[freeIdx++], light, key });
-  }
-  for (let i = freeIdx; i < freeSlots.length; i++) {
-    const slot = freeSlots[i];
-    slot.light.visible = false;
-    slot.light.intensity = 0;
-    slot.anchorKey = null;
-  }
-
-  for (const { slot, light, key } of activeEntries) {
-    const pl = slot.light;
-    const worldPos = getLight3DWorldPosition(gridType, light.position);
-    const nextDist = light.radius * LIGHT_DISTANCE_SCALE;
-    const sizeChanged = slot.shadowMapSize !== shadowMapSize;
-    const posChanged =
-      !Number.isFinite(slot.posX) ||
-      !Number.isFinite(slot.posY) ||
-      !Number.isFinite(slot.posZ) ||
-      Math.abs(slot.posX - worldPos.x) > 1e-5 ||
-      Math.abs(slot.posY - worldPos.y) > 1e-5 ||
-      Math.abs(slot.posZ - worldPos.z) > 1e-5;
-    const distChanged =
-      !Number.isFinite(slot.distance) ||
-      Math.abs(slot.distance - nextDist) > 1e-5;
-    const slotChanged = !pl.visible || slot.anchorKey !== key;
-    const geoDirty = slot.bakedGeoVersion !== geometryVersion;
-
-    if (sizeChanged) {
-      pl.shadow.mapSize.set(shadowMapSize, shadowMapSize);
-      slot.shadowMapSize = shadowMapSize;
-    }
-    if (distChanged) {
-      pl.distance = nextDist;
-      pl.shadow.camera.far = Math.max(LIGHT_SHADOW_NEAR + 0.5, nextDist);
-      pl.shadow.camera.updateProjectionMatrix();
-      slot.distance = nextDist;
-    }
-    if (posChanged) {
-      pl.position.set(worldPos.x, worldPos.y, worldPos.z);
-      slot.posX = worldPos.x;
-      slot.posY = worldPos.y;
-      slot.posZ = worldPos.z;
-    }
-
-    getLightEmissionColor(light.colour, pl.color);
-    pl.intensity = LIGHT_POINT_INTENSITY;
-    pl.visible = true;
-    slot.anchorKey = key;
-
-    if (pl.castShadow && (slotChanged || sizeChanged || posChanged || distChanged || geoDirty)) {
-      pl.shadow.needsUpdate = true;
-      slot.bakedGeoVersion = geometryVersion;
-    }
-  }
-}
-
-/**
  * Production Three.js WebGPU/WebGL2 + TSL 3D map renderer.
  * Strictly isolated from the 2D `src/models/three/` renderer stack.
  * Performs zero GPU-to-CPU readbacks.
  */
 export class Drawing3D {
   private readonly _cameraController: CameraController3D;
+  private readonly _scheduler: RenderScheduler3D;
   private _container: HTMLElement | null = null;
+  private _canvas: HTMLCanvasElement | null = null;
   private _rendererCore: RendererCore3D | null = null;
   private _resizeObserver: ResizeObserver | null = null;
 
@@ -957,13 +941,25 @@ export class Drawing3D {
   private _lastExplicitGeomSignature = '';
   private _lastDefaultFloorSignature = '';
   private _lastTokenMeshSignature = '';
+  private _lastSelectionRingSignature = '';
   private _lastNoteSignature = '';
 
-  private _octBaker: OctahedralBaker3D | null = null;
-  private _octAtlasDirty = true;
-  private _uniforms: SandboxShaderUniforms | null = null;
-  private _materials: ReturnType<typeof createSandboxMaterialBundle> | null = null;
-  private _tokenMaterialCache = new Map<string, MeshPhysicalNodeMaterial>();
+  private _materialsGridType: GridType3D | null = null;
+  private _viewerAtlasBaker: TileSelectiveAtlasBaker3D | null = null;
+  private _viewerAtlasNeedsClear = true;
+  private _viewerBakedEyes: ViewerBakedEyeState[] = Array.from(
+    { length: MAX_VIEWERS },
+    () => ({ x: 0, y: 0, z: 0, valid: false })
+  );
+  private _viewerDirtyTiles = new Set<number>();
+
+  private _lightAtlasBaker: TileSelectiveAtlasBaker3D | null = null;
+  private _lightAtlasNeedsClear = true;
+  private _lightAtlasSlots: LightAtlasSlot3D[] = createLightAtlasSlots(MAX_LIGHTS);
+
+  private _uniforms: ProductionShaderUniforms | null = null;
+  private _materials: ProductionMaterialBundle | null = null;
+  private _tokenMeshes = new Map<TokenModelKind, THREE.InstancedMesh>();
   private _templates: Record<TokenModelKind, LoadedTokenTemplate> | null = null;
 
   private _explicitGeometries: THREE.BufferGeometry[] = [];
@@ -989,10 +985,7 @@ export class Drawing3D {
   private _previewLightMesh: THREE.InstancedMesh | null = null;
   private _previewLightXrayMesh: THREE.InstancedMesh | null = null;
 
-  private _geometryVersion = 0;
-  private _lightPool: LightSlotState3D[] = [];
   private _lightSphereGeom: THREE.SphereGeometry | null = null;
-  private _lightXrayMaterial: MeshBasicNodeMaterial | null = null;
   private _lightFixtureMesh: THREE.InstancedMesh | null = null;
   private _lightXrayMesh: THREE.InstancedMesh | null = null;
   private _lastLightsSignature = '';
@@ -1022,15 +1015,42 @@ export class Drawing3D {
   private _lastProjectedNotes: ProjectedNote3D[] = [];
   private _hasEmittedOverlays = false;
 
-  private _rafId: number | null = null;
+  private _lastFrameMs = 0;
+  private _syncGen = 0;
+  private _previewSyncGen = 0;
   private _initGen = 0;
   private _initializing = false;
   private _initialized = false;
+  private _awaitingWarmup = false;
+  private _warmingUp = false;
+  private _warmupPromise: Promise<void> | null = null;
+  private _renderRequestedDuringWarmup = false;
   private _disposed = false;
   private _hasInitialCameraTarget = false;
 
+  private readonly _handleVisibilityChange = (): void => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      this._requestRender();
+    }
+  };
+
+  private readonly _handleContextRestored = (): void => {
+    if (this._disposed) {
+      return;
+    }
+    this._markAllActiveViewersDirty();
+    this._viewerAtlasNeedsClear = true;
+    markAllActiveLightsDirty3D(this._lightAtlasSlots);
+    this._lightAtlasNeedsClear = true;
+    this._requestRender();
+  };
+
   constructor() {
     this._cameraController = new CameraController3D(16 / 9);
+    this._scheduler = new RenderScheduler3D({
+      onFrame: () => this._renderSingleFrame(false),
+      hasPendingWork: () => this._hasPendingRenderWork(),
+    });
   }
 
   get cameraController(): CameraController3D {
@@ -1043,7 +1063,8 @@ export class Drawing3D {
 
   async init(
     container: HTMLElement,
-    displaySettings: DisplaySettings3D
+    displaySettings: DisplaySettings3D,
+    options?: Drawing3DInitOptions
   ): Promise<AdapterDiagnostics> {
     if (this._disposed) {
       throw new Error('Cannot initialize a disposed Drawing3D instance');
@@ -1086,6 +1107,7 @@ export class Drawing3D {
         glbPawn = {
           kind: 'pawn-glb',
           bodyGeometries: procedural.sentinel.bodyGeometries.map((g) => g.clone()),
+          mergedBodyGeometry: procedural.sentinel.mergedBodyGeometry.clone(),
           anchorCenter: procedural.sentinel.anchorCenter.clone(),
           anchorRadius: procedural.sentinel.anchorRadius,
           source: 'procedural',
@@ -1138,7 +1160,7 @@ export class Drawing3D {
         return diag;
       }
 
-      // 3. Observe container resizes
+      // 3. Observe container resizes, camera mutations, tab visibility, and context restore
       if (typeof ResizeObserver !== 'undefined') {
         const ro = new ResizeObserver(() => {
           this._handleResize();
@@ -1147,6 +1169,16 @@ export class Drawing3D {
         this._resizeObserver = ro;
       }
 
+      this._cameraController.setOnChange(() => this._requestRender());
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', this._handleVisibilityChange);
+      }
+      if (rendererCore.renderer?.domElement) {
+        this._canvas = rendererCore.renderer.domElement;
+        this._canvas.addEventListener('webglcontextrestored', this._handleContextRestored);
+      }
+
+      this._awaitingWarmup = options?.deferRenderUntilWarmup === true;
       this._initialized = true;
 
       // 4. If a snapshot arrived before init() resolved, materialize it now
@@ -1154,33 +1186,187 @@ export class Drawing3D {
         this._syncAllFromSnapshot(this._snapshot, true);
       }
 
-      this._renderSingleFrame();
-      this._startLoop();
       return diag;
     } finally {
       this._initializing = false;
     }
   }
 
+  /**
+   * Pre-compiles all production shader pipelines and offscreen baker scenes,
+   * bakes every initial dirty viewer and active light tile, renders frame 1,
+   * and transitions into demand-driven 0-FPS scheduling.
+   */
+  async warmupAndRenderFirstFrame(): Promise<void> {
+    if (
+      this._disposed ||
+      !this._initialized ||
+      !this._rendererCore?.renderer ||
+      !this._scene ||
+      !this._snapshot
+    ) {
+      return;
+    }
+    if (this._warmupPromise !== null) {
+      return this._warmupPromise;
+    }
+
+    const warmupPromise = this._runWarmupAndRenderFirstFrame();
+    this._warmupPromise = warmupPromise;
+    try {
+      await warmupPromise;
+    } finally {
+      if (this._warmupPromise === warmupPromise) {
+        this._warmupPromise = null;
+      }
+    }
+  }
+
+  private async _runWarmupAndRenderFirstFrame(): Promise<void> {
+    const myGen = this._initGen;
+    const rendererCore = this._rendererCore;
+    const scene = this._scene;
+    const snapshot = this._snapshot;
+    if (!rendererCore?.renderer || !scene || !snapshot) {
+      return;
+    }
+
+    // Cancel any pre-existing rAF queued before warmup and suppress renders until
+    // prewarm meshes are restored and all shader pipelines + bakers have compiled.
+    this._warmingUp = true;
+    this._renderRequestedDuringWarmup = false;
+    this._scheduler.cancelPending();
+
+    try {
+      if (!this._materials || !this._viewerAtlasBaker || !this._lightAtlasBaker) {
+        this._syncAllFromSnapshot(snapshot, true);
+      }
+      const materials = this._materials;
+      const viewerBaker = this._viewerAtlasBaker;
+      const lightBaker = this._lightAtlasBaker;
+      if (!materials || !viewerBaker || !lightBaker) {
+        return;
+      }
+
+      const warmupRestore: WarmupMeshRestoreState[] = [];
+      const prewarmMeshes: readonly { mesh: THREE.InstancedMesh | null | undefined; isPreview: boolean }[] = [
+        { mesh: this._lightFixtureMesh, isPreview: false },
+        { mesh: this._lightXrayMesh, isPreview: false },
+        { mesh: this._selectionRingMesh, isPreview: false },
+        { mesh: this._previewWallMesh, isPreview: true },
+        { mesh: this._previewLightMesh, isPreview: true },
+        { mesh: this._previewLightXrayMesh, isPreview: true },
+        { mesh: this._tokenMeshes.get('pawn-glb'), isPreview: false },
+      ];
+      for (const { mesh, isPreview } of prewarmMeshes) {
+        if (!mesh) continue;
+        if (!mesh.visible || mesh.count === 0) {
+          warmupRestore.push({ mesh, visible: mesh.visible, count: mesh.count, isPreview });
+          mesh.visible = true;
+          mesh.count = Math.max(1, mesh.count);
+        }
+      }
+
+      const syncGenBefore = this._syncGen;
+      const previewSyncGenBefore = this._previewSyncGen;
+      try {
+        await rendererCore.compileAsync(scene, this._cameraController.activeCamera);
+      } finally {
+        if (!this._disposed && myGen === this._initGen) {
+          for (const entry of warmupRestore) {
+            const unchanged = entry.isPreview
+              ? this._previewSyncGen === previewSyncGenBefore
+              : this._syncGen === syncGenBefore;
+            if (unchanged) {
+              entry.mesh.visible = entry.visible;
+              entry.mesh.count = entry.count;
+            }
+          }
+        }
+      }
+
+      if (this._disposed || myGen !== this._initGen) {
+        return;
+      }
+
+      if (this._viewerAtlasBaker && this._materials) {
+        const viewerBake = this._viewerAtlasBaker.getBakeSceneAndCamera(
+          this._materials.viewerBakerMaterial
+        );
+        await rendererCore.compileAsync(viewerBake.scene, viewerBake.camera);
+        if (this._disposed || myGen !== this._initGen) {
+          return;
+        }
+      }
+
+      if (this._lightAtlasBaker && this._materials) {
+        const lightBake = this._lightAtlasBaker.getBakeSceneAndCamera(
+          this._materials.lightBakerMaterial
+        );
+        await rendererCore.compileAsync(lightBake.scene, lightBake.camera);
+        if (this._disposed || myGen !== this._initGen) {
+          return;
+        }
+      }
+
+      this._renderSingleFrame(true, true);
+      this._scheduler.recordExternalRender();
+      const followUpRender =
+        this._renderRequestedDuringWarmup || this._hasPendingRenderWork();
+      this._warmingUp = false;
+      this._awaitingWarmup = false;
+      this._renderRequestedDuringWarmup = false;
+      if (!this._disposed && myGen === this._initGen && followUpRender) {
+        this._requestRender();
+      }
+    } finally {
+      this._warmingUp = false;
+      this._awaitingWarmup = false;
+      this._renderRequestedDuringWarmup = false;
+    }
+  }
+
   applyDisplaySettings(settings: DisplaySettings3D): void {
-    const prevShadowSize = this._displaySettings?.shadowMapSize;
+    const prev = this._displaySettings;
     this._displaySettings = { ...settings };
+    const renderChanged =
+      prev === null ||
+      prev.stippleMode !== settings.stippleMode ||
+      prev.stippleCorridorWidth !== settings.stippleCorridorWidth ||
+      prev.shadowMapSize !== settings.shadowMapSize ||
+      prev.renderScale !== settings.renderScale ||
+      prev.upscaler !== settings.upscaler;
+
     if (this._uniforms) {
       this._uniforms.uStippleMode.value = stippleMode3DToIndex(settings.stippleMode);
       this._uniforms.uStippleWidth.value = clampStippleCorridorWidth(
         settings.stippleCorridorWidth
       );
     }
-    if (prevShadowSize !== settings.shadowMapSize && this._snapshot && this._scene && !this._disposed) {
-      this._syncLights(this._snapshot);
+    if (prev?.shadowMapSize !== settings.shadowMapSize && this._lightAtlasBaker && !this._disposed) {
+      const nextTex = this._lightAtlasBaker.resize(settings.shadowMapSize);
+      if (this._uniforms) {
+        this._uniforms.lightAtlasTexNode.value = nextTex;
+        this._uniforms.uLightAtlasTileSize.value = settings.shadowMapSize;
+      }
+      markAllActiveLightsDirty3D(this._lightAtlasSlots);
+      this._lightAtlasNeedsClear = true;
     }
-    if (this._rendererCore && this._scene && !this._disposed) {
+    if (
+      this._rendererCore &&
+      this._scene &&
+      !this._disposed &&
+      (prev?.renderScale !== settings.renderScale || prev?.upscaler !== settings.upscaler)
+    ) {
       this._rendererCore.setDisplayOptions(
         settings.renderScale,
         settings.upscaler,
         this._scene,
         this._cameraController.activeCamera
       );
+    }
+    if (renderChanged) {
+      this._requestRender();
     }
   }
 
@@ -1206,12 +1392,13 @@ export class Drawing3D {
       });
     }
 
-    const forceRebuild =
+    const forceOccupancyReset =
       prev === null ||
       prev.gridType !== snapshot.gridType ||
       prev.options3d.defaultFloor !== snapshot.options3d.defaultFloor;
 
-    this._syncAllFromSnapshot(snapshot, forceRebuild);
+    this._syncAllFromSnapshot(snapshot, forceOccupancyReset);
+    this._requestRender();
   }
 
   /**
@@ -1238,6 +1425,7 @@ export class Drawing3D {
       return;
     }
     this._rebuildPreviews(next);
+    this._requestRender();
   }
 
   setCameraMode(mode: 'diablo-persp' | 'top-down'): void {
@@ -1251,6 +1439,7 @@ export class Drawing3D {
     });
     this._syncCameraUniforms();
     this._handleResize();
+    this._requestRender();
   }
 
   resetView(target?: WorldPoint3D): void {
@@ -1269,6 +1458,7 @@ export class Drawing3D {
     this._syncCameraUniforms();
     this._maybeRecenterWindows();
     this._handleResize();
+    this._requestRender();
   }
 
   setActiveY(y: number): void {
@@ -1279,6 +1469,7 @@ export class Drawing3D {
     this._syncCameraUniforms();
     this._updateActiveGridTransform();
     this._maybeRecenterWindows();
+    this._requestRender();
   }
 
   /**
@@ -1293,6 +1484,7 @@ export class Drawing3D {
     this._syncCameraUniforms();
     this._updateActiveGridTransform();
     this._maybeRecenterWindows();
+    this._requestRender();
   }
 
   /**
@@ -1303,6 +1495,7 @@ export class Drawing3D {
     if (this._disposed) return;
     this._errorFlashTokenId = tokenId;
     this._errorFlashExpiresAt = performance.now() + ERROR_FLASH_DURATION_MS;
+    this._requestRender();
   }
 
   onOverlaysUpdate(cb: OverlaysCallback): void {
@@ -1321,14 +1514,13 @@ export class Drawing3D {
     const t = this._cameraController.target;
     const camCell = this._getCameraCellCoord(snapshot.gridType);
     const occGrid = this._occupancyGrid;
-    const maxShadowLights = this._rendererCore?.maxShadowCastingLights ?? MAX_LIGHTS;
     let activeLights = 0;
-    for (let i = 0; i < this._lightPool.length; i++) {
-      if (this._lightPool[i].light.visible) {
+    for (let i = 0; i < this._lightAtlasSlots.length; i++) {
+      if (this._lightAtlasSlots[i].active) {
         activeLights++;
       }
     }
-    const diag = this._rendererCore?.diagnostics;
+    const diag = this._rendererCore?.getDiagnostics(true);
     return {
       gridType: snapshot.gridType,
       activeY: this._activeY,
@@ -1345,7 +1537,7 @@ export class Drawing3D {
       viewers: this._viewerEyes.map((v) => ({ x: v.x, y: v.y, z: v.z })),
       totalLights: snapshot.lights?.length ?? 0,
       activeLights,
-      maxShadowLights,
+      maxShadowLights: MAX_LIGHTS,
       occupancyBounds: this._occupancyBounds,
       occupancySize: occGrid
         ? { x: occGrid.sizeX, y: occGrid.sizeY, z: occGrid.sizeZ }
@@ -1354,6 +1546,10 @@ export class Drawing3D {
       defaultFloorRect: this._defaultFloorRect,
       backend: diag?.activeBackend ?? 'unknown',
       gpuVendor: diag?.gpuVendor ?? 'unknown',
+      renderState: this._scheduler.state,
+      renderedFrames: this._scheduler.renderedFrames,
+      pendingLightBakes: countDirtyLightSlots3D(this._lightAtlasSlots),
+      lastFrameMs: this._lastFrameMs,
     };
   }
 
@@ -1365,10 +1561,17 @@ export class Drawing3D {
   dispose(): void {
     this._initGen++;
     this._disposed = true;
+    this._awaitingWarmup = false;
 
-    if (this._rafId !== null) {
-      cancelAnimationFrame(this._rafId);
-      this._rafId = null;
+    this._scheduler.dispose();
+    this._cameraController.setOnChange(null);
+
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this._handleVisibilityChange);
+    }
+    if (this._canvas) {
+      this._canvas.removeEventListener('webglcontextrestored', this._handleContextRestored);
+      this._canvas = null;
     }
 
     if (this._resizeObserver) {
@@ -1382,10 +1585,6 @@ export class Drawing3D {
     this._disposeSelectionRingResources();
     this._disposeErrorFlashRingResources();
 
-    if (this._lightXrayMaterial) {
-      this._lightXrayMaterial.dispose();
-      this._lightXrayMaterial = null;
-    }
     if (this._lightSphereGeom) {
       this._lightSphereGeom.dispose();
       this._lightSphereGeom = null;
@@ -1412,6 +1611,46 @@ export class Drawing3D {
     this._overlaysCallback = null;
   }
 
+  private _requestRender(): void {
+    if (this._disposed || !this._initialized || this._awaitingWarmup) {
+      return;
+    }
+    if (this._warmingUp) {
+      this._renderRequestedDuringWarmup = true;
+      return;
+    }
+    this._scheduler.requestRender();
+  }
+
+  private _hasPendingRenderWork(): boolean {
+    if (this._disposed) {
+      return false;
+    }
+    const viewerWork =
+      this._viewerDirtyTiles.size > 0 &&
+      this._snapshot !== null &&
+      this._snapshot.losMode !== 'all' &&
+      this._viewerEyes.length > 0;
+    return (
+      this._errorFlashTokenId !== null ||
+      viewerWork ||
+      countDirtyLightSlots3D(this._lightAtlasSlots) > 0
+    );
+  }
+
+  private _markAllActiveViewersDirty(): void {
+    for (let i = 0; i < this._viewerEyes.length; i++) {
+      this._viewerDirtyTiles.add(i);
+    }
+  }
+
+  private _resetViewerBakedEyes(): void {
+    for (let i = 0; i < this._viewerBakedEyes.length; i++) {
+      this._viewerBakedEyes[i].valid = false;
+    }
+    this._viewerDirtyTiles.clear();
+  }
+
   private _getCameraCellCoord(gridType: GridType3D): GridCoord3D {
     const t = this._cameraController.target;
     const cell = worldToCellCoord(gridType, t.x, this._activeY, t.z);
@@ -1427,19 +1666,27 @@ export class Drawing3D {
     );
   }
 
-  private _syncAllFromSnapshot(snapshot: Drawing3DSnapshot, forceOccupancyRebuild: boolean): void {
+  private _syncAllFromSnapshot(snapshot: Drawing3DSnapshot, forceOccupancyReset: boolean): void {
+    this._syncGen++;
     const camCell = this._getCameraCellCoord(snapshot.gridType);
     const camWorld = cellCenterToWorld(snapshot.gridType, camCell);
+    const needsMaterialInit =
+      this._materials === null ||
+      this._uniforms === null ||
+      this._materialsGridType !== snapshot.gridType ||
+      this._viewerAtlasBaker === null ||
+      this._lightAtlasBaker === null;
+
     let nextOccBounds: WindowBounds3D | null = null;
-    let needsOccRebuild =
-      forceOccupancyRebuild ||
+    let needsOccUpdate =
+      forceOccupancyReset ||
+      needsMaterialInit ||
       this._occupancyGrid === null ||
       this._occupancyBounds === null ||
-      this._materials === null ||
       shouldRecenterWindow(this._occupancyBounds, camCell, DEFAULT_OCCUPANCY_RECENTER_MARGIN_XZ);
 
     if (
-      !needsOccRebuild &&
+      !needsOccUpdate &&
       this._occupancyBounds !== null &&
       this._hasOutOfRangeY(snapshot, this._occupancyBounds)
     ) {
@@ -1454,14 +1701,15 @@ export class Drawing3D {
         defaultFloor: snapshot.options3d.defaultFloor,
       });
       if (shouldExpandOccupancyY(this._occupancyBounds, desired)) {
-        needsOccRebuild = true;
+        needsOccUpdate = true;
         nextOccBounds = desired;
       }
     }
 
     const needsFloorWindowRecenter =
       snapshot.options3d.defaultFloor &&
-      (forceOccupancyRebuild ||
+      (forceOccupancyReset ||
+        needsMaterialInit ||
         this._defaultFloorRect === null ||
         shouldRecenterWorldRectXZ(
           this._defaultFloorRect,
@@ -1469,14 +1717,18 @@ export class Drawing3D {
           DEFAULT_FLOOR_RECENTER_MARGIN_XZ
         ));
 
-    if (needsOccRebuild) {
-      this._rebuildOccupancyAndMaterials(snapshot, camCell, nextOccBounds ?? undefined);
+    if (needsMaterialInit) {
+      this._disposeSceneBindings();
+      this._updateOccupancyWindow(snapshot, camCell, nextOccBounds ?? undefined);
+      this._createMaterialsAndBakers(snapshot.gridType);
+    } else if (needsOccUpdate) {
+      this._updateOccupancyWindow(snapshot, camCell, nextOccBounds ?? undefined);
     } else {
       this._diffUpdateOccupancyFaces(snapshot);
     }
 
     if (snapshot.options3d.defaultFloor) {
-      if (needsFloorWindowRecenter || needsOccRebuild) {
+      if (needsFloorWindowRecenter || needsOccUpdate) {
         this._defaultFloorWindow = computeDefaultFloorWindow(camCell, DEFAULT_FLOOR_HALF_SPAN_XZ);
         this._defaultFloorRect = computeDefaultFloorWorldRect(
           snapshot.gridType,
@@ -1493,9 +1745,13 @@ export class Drawing3D {
     }
 
     this._syncExplicitY0Keys(snapshot.faces);
-    this._rebuildExplicitGeometryIfNeeded(snapshot, needsOccRebuild);
-    this._rebuildDefaultFloorMeshIfNeeded(snapshot, needsFloorWindowRecenter || needsOccRebuild);
+    this._rebuildExplicitGeometryIfNeeded(snapshot, needsOccUpdate);
+    this._rebuildDefaultFloorMeshIfNeeded(snapshot, needsFloorWindowRecenter || needsOccUpdate);
     this._syncViewerAndDisplayUniforms(snapshot);
+    if (needsOccUpdate) {
+      this._markAllActiveViewersDirty();
+      markAllActiveLightsDirty3D(this._lightAtlasSlots);
+    }
     this._syncLights(snapshot);
     this._rebuildTokensAndNotes(snapshot);
     this._rebuildPreviews(snapshot);
@@ -1503,13 +1759,11 @@ export class Drawing3D {
     this._syncCameraUniforms();
   }
 
-  private _rebuildOccupancyAndMaterials(
+  private _updateOccupancyWindow(
     snapshot: Drawing3DSnapshot,
     camCell: GridCoord3D,
     precomputedBounds?: WindowBounds3D
   ): void {
-    this._disposeSceneBindings();
-
     const bounds =
       precomputedBounds ??
       computeSlidingOccupancyBounds({
@@ -1525,14 +1779,36 @@ export class Drawing3D {
     this._occupancyBounds = bounds;
 
     const occPlacements = buildOccupancyFacePlacements(snapshot.faces, bounds);
-    const grid = new OccupancyGrid3D(
-      snapshot.gridType,
-      snapshot.options3d.defaultFloor,
-      bounds.min,
-      bounds.max,
-      occPlacements
-    );
-    this._occupancyGrid = grid;
+    const existingGrid = this._occupancyGrid;
+    const canResetInPlace =
+      existingGrid !== null &&
+      existingGrid.gridType === snapshot.gridType &&
+      existingGrid.defaultFloor === snapshot.options3d.defaultFloor &&
+      existingGrid.resetInPlace(bounds.min, bounds.max, occPlacements);
+
+    if (!canResetInPlace) {
+      const nextGrid = new OccupancyGrid3D(
+        snapshot.gridType,
+        snapshot.options3d.defaultFloor,
+        bounds.min,
+        bounds.max,
+        occPlacements
+      );
+      if (this._uniforms) {
+        this._uniforms.occTexNode.value = nextGrid.getTexture();
+      }
+      if (existingGrid) {
+        existingGrid.dispose();
+      }
+      this._occupancyGrid = nextGrid;
+    }
+
+    const activeGrid = this._occupancyGrid;
+    if (activeGrid && this._uniforms) {
+      this._uniforms.uGridMin.value.set(activeGrid.minX, activeGrid.minY, activeGrid.minZ);
+      this._uniforms.uGridSize.value.set(activeGrid.sizeX, activeGrid.sizeY, activeGrid.sizeZ);
+      this._uniforms.uDefaultFloor.value = activeGrid.defaultFloor ? 1 : 0;
+    }
 
     this._lastOccupancyMap.clear();
     for (const p of occPlacements) {
@@ -1542,16 +1818,113 @@ export class Drawing3D {
       );
     }
 
-    const octBaker = new OctahedralBaker3D();
-    this._octBaker = octBaker;
-    this._octAtlasDirty = true;
-
-    const uniforms = createSandboxUniforms(grid, octBaker.texture);
-    this._uniforms = uniforms;
-    this._materials = createSandboxMaterialBundle(uniforms);
-
+    this._resetViewerBakedEyes();
     this._lastExplicitGeomSignature = '';
     this._lastDefaultFloorSignature = '';
+  }
+
+  private _createMaterialsAndBakers(gridType: GridType3D): void {
+    const grid = this._occupancyGrid;
+    if (!grid) return;
+
+    const shadowMapSize =
+      this._displaySettings?.shadowMapSize ?? DEFAULT_DISPLAY_SETTINGS_3D.shadowMapSize;
+    const viewerBaker = new TileSelectiveAtlasBaker3D(
+      OCT_ATLAS_COLS,
+      OCT_ATLAS_ROWS,
+      OCT_TILE_SIZE
+    );
+    const lightBaker = new TileSelectiveAtlasBaker3D(
+      LIGHT_ATLAS_COLS,
+      LIGHT_ATLAS_ROWS,
+      shadowMapSize
+    );
+    this._viewerAtlasBaker = viewerBaker;
+    this._lightAtlasBaker = lightBaker;
+    this._viewerAtlasNeedsClear = true;
+    this._lightAtlasNeedsClear = true;
+    this._resetViewerBakedEyes();
+    this._lightAtlasSlots = createLightAtlasSlots(MAX_LIGHTS);
+
+    const uniforms = createProductionUniforms(
+      grid,
+      viewerBaker.texture,
+      lightBaker.texture,
+      shadowMapSize
+    );
+    const materials = createProductionMaterialBundle(gridType, uniforms);
+    this._uniforms = uniforms;
+    this._materials = materials;
+    this._materialsGridType = gridType;
+
+    this._precreatePipelineMeshes(gridType);
+  }
+
+  private _precreatePipelineMeshes(gridType: GridType3D): void {
+    const scene = this._scene;
+    const materials = this._materials;
+    if (!scene || !materials) return;
+
+    // Pre-create zero-count hidden InstancedMeshes so warmupAndRenderFirstFrame() compiles
+    // every production material pipeline up front before the user interacts.
+    this._ensureLightOverlayMeshes(MAX_LIGHTS);
+    if (this._lightFixtureMesh) {
+      this._lightFixtureMesh.count = 0;
+      this._lightFixtureMesh.visible = false;
+    }
+    if (this._lightXrayMesh) {
+      this._lightXrayMesh.count = 0;
+      this._lightXrayMesh.visible = false;
+    }
+
+    this._ensureSelectionRingMesh(gridType, 8);
+    if (this._selectionRingMesh) {
+      this._selectionRingMesh.count = 0;
+      this._selectionRingMesh.visible = false;
+    }
+
+    if (this._previewGroup) {
+      if (!this._previewMaterial) {
+        this._previewMaterial = createLuminousPreviewMaterial();
+      }
+      if (!this._previewWallGeom) {
+        this._previewWallGeom = new THREE.BoxGeometry(1, 1, 1);
+      }
+      if (!this._previewWallMesh) {
+        const mesh = new THREE.InstancedMesh(this._previewWallGeom, this._previewMaterial, 16);
+        mesh.frustumCulled = false;
+        mesh.renderOrder = 3;
+        SCRATCH_MATRIX.identity();
+        mesh.setMatrixAt(0, SCRATCH_MATRIX);
+        mesh.setColorAt(0, SCRATCH_COLOR.set(0xffffff));
+        mesh.count = 0;
+        mesh.visible = false;
+        this._previewGroup.add(mesh);
+        this._previewWallMesh = mesh;
+      }
+      this._ensurePreviewLightMeshes(4);
+      if (this._previewLightMesh) {
+        this._previewLightMesh.count = 0;
+        this._previewLightMesh.visible = false;
+      }
+      if (this._previewLightXrayMesh) {
+        this._previewLightXrayMesh.count = 0;
+        this._previewLightXrayMesh.visible = false;
+      }
+    }
+
+    if (this._tokenGroup && this._templates && !this._tokenMeshes.has('pawn-glb')) {
+      const tpl = this._templates['pawn-glb'];
+      const mesh = new THREE.InstancedMesh(tpl.mergedBodyGeometry, materials.tokenMaterial, 8);
+      mesh.frustumCulled = false;
+      SCRATCH_MATRIX.identity();
+      mesh.setMatrixAt(0, SCRATCH_MATRIX);
+      mesh.setColorAt(0, SCRATCH_COLOR.set(0xffffff));
+      mesh.count = 0;
+      mesh.visible = false;
+      this._tokenGroup.add(mesh);
+      this._tokenMeshes.set('pawn-glb', mesh);
+    }
   }
 
   private _diffUpdateOccupancyFaces(snapshot: Drawing3DSnapshot): void {
@@ -1561,19 +1934,42 @@ export class Drawing3D {
 
     const nextMap = new Map<string, FaceOccupancy>();
     const occPlacements = buildOccupancyFacePlacements(snapshot.faces, bounds);
-    let changed = false;
+    let dirtyBox: DirtyBox3D | null = null;
+
+    const expandDirtyBox = (x: number, y: number, z: number): void => {
+      const w = cellCenterToWorld(snapshot.gridType, { x, y, z });
+      if (dirtyBox === null) {
+        dirtyBox = {
+          minX: w.x,
+          minY: w.y,
+          minZ: w.z,
+          maxX: w.x,
+          maxY: w.y,
+          maxZ: w.z,
+        };
+      } else {
+        if (w.x < dirtyBox.minX) dirtyBox.minX = w.x;
+        if (w.y < dirtyBox.minY) dirtyBox.minY = w.y;
+        if (w.z < dirtyBox.minZ) dirtyBox.minZ = w.z;
+        if (w.x > dirtyBox.maxX) dirtyBox.maxX = w.x;
+        if (w.y > dirtyBox.maxY) dirtyBox.maxY = w.y;
+        if (w.z > dirtyBox.maxZ) dirtyBox.maxZ = w.z;
+      }
+    };
 
     for (const p of occPlacements) {
       const key = `${p.coord.x},${p.coord.y},${p.coord.z}:${p.channel}`;
       nextMap.set(key, p.occupancy);
-      const prevOcc = this._lastOccupancyMap.get(key);
+      const prevOcc =
+        this._lastOccupancyMap.get(key) ??
+        (snapshot.options3d.defaultFloor && p.channel === 'floor' && p.coord.y === 0 ? 1 : 0);
       if (prevOcc !== p.occupancy) {
         grid.setFace(p.coord, p.channel, p.occupancy);
-        changed = true;
+        expandDirtyBox(p.coord.x, p.coord.y, p.coord.z);
       }
     }
 
-    for (const [key] of this._lastOccupancyMap) {
+    for (const [key, prevOcc] of this._lastOccupancyMap) {
       if (nextMap.has(key)) continue;
       const colonIdx = key.indexOf(':');
       const coordParts = key.slice(0, colonIdx).split(',');
@@ -1584,14 +1980,17 @@ export class Drawing3D {
       if (channel === 'f0' || channel === 'f1' || channel === 'f2' || channel === 'floor') {
         const restoredOcc: FaceOccupancy =
           snapshot.options3d.defaultFloor && channel === 'floor' && y === 0 ? 1 : 0;
-        grid.setFace({ x, y, z }, channel, restoredOcc);
-        changed = true;
+        if (prevOcc !== restoredOcc) {
+          grid.setFace({ x, y, z }, channel, restoredOcc);
+          expandDirtyBox(x, y, z);
+        }
       }
     }
 
     this._lastOccupancyMap = nextMap;
-    if (changed) {
-      this._octAtlasDirty = true;
+    if (dirtyBox !== null) {
+      this._markAllActiveViewersDirty();
+      markLightsDirtyInBox3D(this._lightAtlasSlots, dirtyBox, 1.0);
     }
   }
 
@@ -1625,13 +2024,6 @@ export class Drawing3D {
 
     const solidPlacements: FacePlacement3D[] = [];
     const sigParts: string[] = [];
-    let minX = Number.POSITIVE_INFINITY;
-    let maxX = Number.NEGATIVE_INFINITY;
-    let minY = Number.POSITIVE_INFINITY;
-    let maxY = Number.NEGATIVE_INFINITY;
-    let minZ = Number.POSITIVE_INFINITY;
-    let maxZ = Number.NEGATIVE_INFINITY;
-    let maxHexHDist = 5;
 
     for (const face of snapshot.faces) {
       if (face.kind !== 'solid') continue;
@@ -1652,17 +2044,6 @@ export class Drawing3D {
         colourIndex: face.colour,
       });
       sigParts.push(`${x},${y},${z}:${channel}:${face.colour}`);
-
-      if (x < minX) minX = x;
-      if (x > maxX) maxX = x;
-      if (y < minY) minY = y;
-      if (y > maxY) maxY = y;
-      if (z < minZ) minZ = z;
-      if (z > maxZ) maxZ = z;
-      if (snapshot.gridType === 'hex3d') {
-        const hd = Math.max(Math.abs(x), Math.abs(z), Math.abs(x + z));
-        if (hd > maxHexHDist) maxHexHDist = hd;
-      }
     }
 
     const nextSig = `${snapshot.gridType}|${sigParts.sort().join(';')}`;
@@ -1672,123 +2053,98 @@ export class Drawing3D {
     this._lastExplicitGeomSignature = nextSig;
 
     this._clearExplicitGeometries();
-    this._geometryVersion++;
     if (solidPlacements.length === 0) return;
 
-    // Visual-only OccupancyGrid3D (defaultFloor=false) spanning the bounding box of placed
-    // solid faces within occBounds (can still cover interior empty cells when walls sit at
-    // opposite edges of occBounds).
-    const visualGrid = new OccupancyGrid3D(
-      snapshot.gridType,
-      false,
-      { x: minX, y: minY, z: minZ },
-      { x: maxX, y: maxY, z: maxZ },
-      solidPlacements
-    );
-    try {
-      const visualBoundsMax: GridCoord3D =
-        snapshot.gridType === 'hex3d'
-          ? { x: maxHexHDist + 1, y: maxY, z: maxZ }
-          : { x: maxX, y: maxY, z: maxZ };
-      const geomData = buildNonOverlappingGeometry(visualGrid, visualBoundsMax, solidPlacements);
-      const panelWidth = snapshot.gridType === 'square3d' ? INNER_SPAN : HEX_PANEL_WIDTH;
+    const geomData = buildNonOverlappingGeometrySparse(snapshot.gridType, solidPlacements);
+    const panelWidth = snapshot.gridType === 'square3d' ? INNER_SPAN : HEX_PANEL_WIDTH;
 
-      const addBoxMesh = (
-        geom: THREE.BufferGeometry,
-        mat: THREE.Material,
-        items: readonly BoxInstanceTransform[],
-        useScale: boolean
-      ): void => {
-        if (items.length === 0) {
-          geom.dispose();
-          return;
-        }
-        this._explicitGeometries.push(geom);
-        const mesh = new THREE.InstancedMesh(geom, mat, items.length);
-        mesh.frustumCulled = false;
-        mesh.castShadow = true;
-        mesh.receiveShadow = true;
-        for (let i = 0; i < items.length; i++) {
-          const it = items[i];
-          SCRATCH_POS.set(it.center.x, it.center.y, it.center.z);
-          SCRATCH_QUAT.setFromAxisAngle(SCRATCH_UP, it.yawRad);
-          if (useScale) {
-            SCRATCH_SCALE.set(it.scale[0], it.scale[1], it.scale[2]);
-          } else {
-            SCRATCH_SCALE.set(1, 1, 1);
-          }
-          SCRATCH_MATRIX.compose(SCRATCH_POS, SCRATCH_QUAT, SCRATCH_SCALE);
-          mesh.setMatrixAt(i, SCRATCH_MATRIX);
-          mesh.setColorAt(i, getPaletteColor(it.colourIndex, SCRATCH_COLOR));
-        }
-        mesh.instanceMatrix.needsUpdate = true;
-        if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-        this._explicitMeshes.push(mesh);
-        group.add(mesh);
-      };
-
-      const addHexTriMesh = (
-        mat: THREE.Material,
-        items: readonly HexTriInstanceTransform[]
-      ): void => {
-        if (items.length === 0) return;
-        const geom = createHexVertexTriGeometry();
-        this._explicitGeometries.push(geom);
-        const mesh = new THREE.InstancedMesh(geom, mat, items.length);
-        mesh.frustumCulled = false;
-        mesh.castShadow = true;
-        mesh.receiveShadow = true;
-        for (let i = 0; i < items.length; i++) {
-          const it = items[i];
-          SCRATCH_POS.set(it.center.x, it.center.y, it.center.z);
-          SCRATCH_QUAT.setFromAxisAngle(SCRATCH_UP, it.yawRad);
-          SCRATCH_SCALE.set(1, it.height, 1);
-          SCRATCH_MATRIX.compose(SCRATCH_POS, SCRATCH_QUAT, SCRATCH_SCALE);
-          mesh.setMatrixAt(i, SCRATCH_MATRIX);
-          mesh.setColorAt(i, getPaletteColor(it.colourIndex, SCRATCH_COLOR));
-        }
-        mesh.instanceMatrix.needsUpdate = true;
-        if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-        this._explicitMeshes.push(mesh);
-        group.add(mesh);
-      };
-
-      addBoxMesh(createWallPanelGeometry(panelWidth), materials.wallMaterial, geomData.wallPanels, false);
-      addBoxMesh(new THREE.BoxGeometry(1, 1, 1), materials.wallJointMaterial, geomData.wallBoxJoints, true);
-      addBoxMesh(new THREE.BoxGeometry(1, 1, 1), materials.floorJointMaterial, geomData.floorBoxJoints, true);
-      addHexTriMesh(materials.wallJointMaterial, geomData.wallTriJoints);
-      addHexTriMesh(materials.floorJointMaterial, geomData.floorTriJoints);
-
-      if (geomData.floorPanels.length > 0) {
-        const floorGeom =
-          snapshot.gridType === 'square3d'
-            ? createSquareFloorPanelGeometry()
-            : createHexFloorPanelGeometry();
-        this._explicitGeometries.push(floorGeom);
-        const floorMesh = new THREE.InstancedMesh(
-          floorGeom,
-          materials.floorMaterial,
-          geomData.floorPanels.length
-        );
-        floorMesh.frustumCulled = false;
-        floorMesh.castShadow = true;
-        floorMesh.receiveShadow = true;
-        for (let i = 0; i < geomData.floorPanels.length; i++) {
-          const fl = geomData.floorPanels[i];
-          SCRATCH_POS.set(fl.center.x, fl.center.y, fl.center.z);
-          SCRATCH_QUAT.identity();
-          SCRATCH_SCALE.set(1, 1, 1);
-          SCRATCH_MATRIX.compose(SCRATCH_POS, SCRATCH_QUAT, SCRATCH_SCALE);
-          floorMesh.setMatrixAt(i, SCRATCH_MATRIX);
-          floorMesh.setColorAt(i, getPaletteColor(fl.colourIndex, SCRATCH_COLOR));
-        }
-        floorMesh.instanceMatrix.needsUpdate = true;
-        if (floorMesh.instanceColor) floorMesh.instanceColor.needsUpdate = true;
-        this._explicitMeshes.push(floorMesh);
-        group.add(floorMesh);
+    const addBoxMesh = (
+      geom: THREE.BufferGeometry,
+      mat: THREE.Material,
+      items: readonly BoxInstanceTransform[],
+      useScale: boolean
+    ): void => {
+      if (items.length === 0) {
+        geom.dispose();
+        return;
       }
-    } finally {
-      visualGrid.dispose();
+      this._explicitGeometries.push(geom);
+      const mesh = new THREE.InstancedMesh(geom, mat, items.length);
+      mesh.frustumCulled = false;
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        SCRATCH_POS.set(it.center.x, it.center.y, it.center.z);
+        SCRATCH_QUAT.setFromAxisAngle(SCRATCH_UP, it.yawRad);
+        if (useScale) {
+          SCRATCH_SCALE.set(it.scale[0], it.scale[1], it.scale[2]);
+        } else {
+          SCRATCH_SCALE.set(1, 1, 1);
+        }
+        SCRATCH_MATRIX.compose(SCRATCH_POS, SCRATCH_QUAT, SCRATCH_SCALE);
+        mesh.setMatrixAt(i, SCRATCH_MATRIX);
+        mesh.setColorAt(i, getPaletteColor(it.colourIndex, SCRATCH_COLOR));
+      }
+      mesh.instanceMatrix.needsUpdate = true;
+      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+      this._explicitMeshes.push(mesh);
+      group.add(mesh);
+    };
+
+    const addHexTriMesh = (
+      mat: THREE.Material,
+      items: readonly HexTriInstanceTransform[]
+    ): void => {
+      if (items.length === 0) return;
+      const geom = createHexVertexTriGeometry();
+      this._explicitGeometries.push(geom);
+      const mesh = new THREE.InstancedMesh(geom, mat, items.length);
+      mesh.frustumCulled = false;
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        SCRATCH_POS.set(it.center.x, it.center.y, it.center.z);
+        SCRATCH_QUAT.setFromAxisAngle(SCRATCH_UP, it.yawRad);
+        SCRATCH_SCALE.set(1, it.height, 1);
+        SCRATCH_MATRIX.compose(SCRATCH_POS, SCRATCH_QUAT, SCRATCH_SCALE);
+        mesh.setMatrixAt(i, SCRATCH_MATRIX);
+        mesh.setColorAt(i, getPaletteColor(it.colourIndex, SCRATCH_COLOR));
+      }
+      mesh.instanceMatrix.needsUpdate = true;
+      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+      this._explicitMeshes.push(mesh);
+      group.add(mesh);
+    };
+
+    addBoxMesh(createWallPanelGeometry(panelWidth), materials.wallMaterial, geomData.wallPanels, false);
+    addBoxMesh(new THREE.BoxGeometry(1, 1, 1), materials.wallJointMaterial, geomData.wallBoxJoints, true);
+    addBoxMesh(new THREE.BoxGeometry(1, 1, 1), materials.floorJointMaterial, geomData.floorBoxJoints, true);
+    addHexTriMesh(materials.wallJointMaterial, geomData.wallTriJoints);
+    addHexTriMesh(materials.floorJointMaterial, geomData.floorTriJoints);
+
+    if (geomData.floorPanels.length > 0) {
+      const floorGeom =
+        snapshot.gridType === 'square3d'
+          ? createSquareFloorPanelGeometry()
+          : createHexFloorPanelGeometry();
+      this._explicitGeometries.push(floorGeom);
+      const floorMesh = new THREE.InstancedMesh(
+        floorGeom,
+        materials.floorMaterial,
+        geomData.floorPanels.length
+      );
+      floorMesh.frustumCulled = false;
+      for (let i = 0; i < geomData.floorPanels.length; i++) {
+        const fl = geomData.floorPanels[i];
+        SCRATCH_POS.set(fl.center.x, fl.center.y, fl.center.z);
+        SCRATCH_QUAT.identity();
+        SCRATCH_SCALE.set(1, 1, 1);
+        SCRATCH_MATRIX.compose(SCRATCH_POS, SCRATCH_QUAT, SCRATCH_SCALE);
+        floorMesh.setMatrixAt(i, SCRATCH_MATRIX);
+        floorMesh.setColorAt(i, getPaletteColor(fl.colourIndex, SCRATCH_COLOR));
+      }
+      floorMesh.instanceMatrix.needsUpdate = true;
+      if (floorMesh.instanceColor) floorMesh.instanceColor.needsUpdate = true;
+      this._explicitMeshes.push(floorMesh);
+      group.add(floorMesh);
     }
   }
 
@@ -1801,9 +2157,6 @@ export class Drawing3D {
     if (!scene || !materials) return;
 
     if (!snapshot.options3d.defaultFloor) {
-      if (this._defaultFloorMesh !== null) {
-        this._geometryVersion++;
-      }
       this._disposeDefaultFloorMesh();
       return;
     }
@@ -1823,7 +2176,6 @@ export class Drawing3D {
       return;
     }
     this._lastDefaultFloorSignature = sig;
-    this._geometryVersion++;
 
     const hexCells =
       snapshot.gridType === 'hex3d'
@@ -1843,8 +2195,6 @@ export class Drawing3D {
       this._disposeDefaultFloorMesh();
       const geom = createDefaultFloorGeometry(snapshot.gridType);
       const mesh = new THREE.InstancedMesh(geom, materials.floorMaterial, neededCap);
-      mesh.castShadow = false;
-      mesh.receiveShadow = true;
       mesh.frustumCulled = false;
       scene.add(mesh);
       this._defaultFloorGeom = geom;
@@ -1913,8 +2263,6 @@ export class Drawing3D {
       geom.rotateX(-Math.PI / 2);
       // Use floorJointMaterial (same LoS/stipple/dimming shader, zero UV panel border).
       const mesh = new THREE.InstancedMesh(geom, materials.floorJointMaterial, 4);
-      mesh.castShadow = false;
-      mesh.receiveShadow = true;
       mesh.frustumCulled = false;
       scene.add(mesh);
       this._defaultFloorSkirtGeom = geom;
@@ -1950,11 +2298,8 @@ export class Drawing3D {
 
     const lightCount = snapshot.lights?.length ?? 0;
     const resolved = resolveLightingUniforms3D(snapshot.losMode, lightCount);
-    uniforms.uStyleMode.value = 0; // diorama
     uniforms.uLightingMode.value = resolved.lightingMode;
-    uniforms.uLosMethod.value = resolved.losMethod;
     uniforms.uLosDimFloor.value = resolved.losDimFloor;
-    uniforms.uSoftMode.value = 0; // octahedral-pcss
 
     if (this._displaySettings) {
       uniforms.uStippleMode.value = stippleMode3DToIndex(this._displaySettings.stippleMode);
@@ -1971,28 +2316,31 @@ export class Drawing3D {
     );
     const activeViewerCount = nextEyes.length;
     const viewerArr = uniforms.uViewerPos.array;
-    let viewersChanged = uniforms.uViewerCount.value !== activeViewerCount;
 
     for (let i = 0; i < activeViewerCount; i++) {
       const eye = nextEyes[i];
       const slot = viewerArr?.[i];
       if (slot instanceof THREE.Vector3) {
-        if (
-          Math.abs(slot.x - eye.x) > 1e-5 ||
-          Math.abs(slot.y - eye.y) > 1e-5 ||
-          Math.abs(slot.z - eye.z) > 1e-5
-        ) {
-          viewersChanged = true;
-        }
         slot.set(eye.x, eye.y, eye.z);
       }
+      const baked = this._viewerBakedEyes[i];
+      if (
+        !baked.valid ||
+        Math.abs(baked.x - eye.x) > VIEWER_EYE_EPSILON ||
+        Math.abs(baked.y - eye.y) > VIEWER_EYE_EPSILON ||
+        Math.abs(baked.z - eye.z) > VIEWER_EYE_EPSILON
+      ) {
+        this._viewerDirtyTiles.add(i);
+      }
+    }
+
+    for (let i = activeViewerCount; i < MAX_VIEWERS; i++) {
+      this._viewerBakedEyes[i].valid = false;
+      this._viewerDirtyTiles.delete(i);
     }
 
     uniforms.uViewerCount.value = activeViewerCount;
     this._viewerEyes = nextEyes;
-    if (viewersChanged) {
-      this._octAtlasDirty = true;
-    }
 
     // In strict LoS mode, match the void clear colour to pitch-black umbra (#000000) so
     // hidden floor holes behind walls and unseen geometry on floor-less maps never leak
@@ -2009,45 +2357,111 @@ export class Drawing3D {
     return this._lightSphereGeom;
   }
 
-  private _ensureLightXrayMaterial(): MeshBasicNodeMaterial {
-    if (!this._lightXrayMaterial) {
-      this._lightXrayMaterial = createLightXrayMaterial();
-    }
-    return this._lightXrayMaterial;
-  }
-
-  private _getMaxShadowCastingLights(): number {
-    return Math.min(MAX_LIGHTS, this._rendererCore?.maxShadowCastingLights ?? 8);
-  }
-
-  private _ensureLightPool(shadowMapSize: ShadowMapSize3D): void {
+  private _ensureLightOverlayMeshes(minCapacity: number): void {
     const scene = this._scene;
-    if (!scene || this._lightPool.length > 0) return;
+    const materials = this._materials;
+    if (!scene || !materials) return;
 
-    const maxShadowCastingLights = this._getMaxShadowCastingLights();
-    for (let i = 0; i < MAX_LIGHTS; i++) {
-      const pl = new THREE.PointLight(0xffffff, 0, 18, LIGHT_DECAY);
-      pl.castShadow = i < maxShadowCastingLights;
-      pl.shadow.mapSize.set(shadowMapSize, shadowMapSize);
-      pl.shadow.bias = LIGHT_SHADOW_BIAS;
-      pl.shadow.normalBias = LIGHT_SHADOW_NORMAL_BIAS;
-      pl.shadow.camera.near = LIGHT_SHADOW_NEAR;
-      pl.shadow.camera.far = 22;
-      pl.shadow.camera.updateProjectionMatrix();
-      pl.shadow.autoUpdate = false;
-      pl.shadow.needsUpdate = false;
-      pl.visible = false;
-      scene.add(pl);
-      this._lightPool.push({
-        light: pl,
-        anchorKey: null,
-        posX: NaN,
-        posY: NaN,
-        posZ: NaN,
-        distance: NaN,
-        shadowMapSize,
-        bakedGeoVersion: -1,
+    const cap = Math.max(MAX_LIGHTS, minCapacity);
+    if (!this._lightFixtureMesh || this._lightFixtureMesh.instanceMatrix.count < minCapacity) {
+      if (this._lightFixtureMesh) {
+        this._lightFixtureMesh.removeFromParent();
+        this._lightFixtureMesh.dispose();
+      }
+      const mesh = new THREE.InstancedMesh(
+        this._ensureLightSphereGeom(),
+        materials.lightFixtureMaterial,
+        cap
+      );
+      mesh.frustumCulled = false;
+      SCRATCH_MATRIX.identity();
+      mesh.setMatrixAt(0, SCRATCH_MATRIX);
+      mesh.setColorAt(0, SCRATCH_COLOR.set(0xffffff));
+      mesh.count = 0;
+      mesh.visible = false;
+      scene.add(mesh);
+      this._lightFixtureMesh = mesh;
+      this._lastLightsSignature = '';
+    }
+
+    if (!this._lightXrayMesh || this._lightXrayMesh.instanceMatrix.count < minCapacity) {
+      if (this._lightXrayMesh) {
+        this._lightXrayMesh.removeFromParent();
+        this._lightXrayMesh.dispose();
+      }
+      const xrayMesh = new THREE.InstancedMesh(
+        this._ensureLightSphereGeom(),
+        materials.lightXrayMaterial,
+        cap
+      );
+      xrayMesh.frustumCulled = false;
+      xrayMesh.renderOrder = LIGHT_XRAY_RENDER_ORDER;
+      SCRATCH_MATRIX.identity();
+      xrayMesh.setMatrixAt(0, SCRATCH_MATRIX);
+      xrayMesh.setColorAt(0, SCRATCH_COLOR.set(0xffffff));
+      xrayMesh.count = 0;
+      xrayMesh.visible = false;
+      scene.add(xrayMesh);
+      this._lightXrayMesh = xrayMesh;
+      this._lastLightsSignature = '';
+    }
+  }
+
+  private _ensurePreviewLightMeshes(minCapacity: number): void {
+    const previewGroup = this._previewGroup;
+    const materials = this._materials;
+    if (!previewGroup || !materials) return;
+
+    if (!this._previewLightMat) {
+      this._previewLightMat = new THREE.MeshBasicMaterial({
+        transparent: true,
+        opacity: 0.92,
+        depthWrite: false,
       });
+    }
+    const cap = Math.max(4, minCapacity);
+    if (!this._previewLightMesh || this._previewLightMesh.instanceMatrix.count < minCapacity) {
+      if (this._previewLightMesh) {
+        this._previewLightMesh.removeFromParent();
+        this._previewLightMesh.dispose();
+      }
+      const mesh = new THREE.InstancedMesh(
+        this._ensureLightSphereGeom(),
+        this._previewLightMat,
+        cap
+      );
+      mesh.frustumCulled = false;
+      mesh.renderOrder = LIGHT_PREVIEW_RENDER_ORDER;
+      SCRATCH_MATRIX.identity();
+      mesh.setMatrixAt(0, SCRATCH_MATRIX);
+      mesh.setColorAt(0, SCRATCH_COLOR.set(0xffffff));
+      mesh.count = 0;
+      mesh.visible = false;
+      previewGroup.add(mesh);
+      this._previewLightMesh = mesh;
+    }
+    if (
+      !this._previewLightXrayMesh ||
+      this._previewLightXrayMesh.instanceMatrix.count < minCapacity
+    ) {
+      if (this._previewLightXrayMesh) {
+        this._previewLightXrayMesh.removeFromParent();
+        this._previewLightXrayMesh.dispose();
+      }
+      const xrayMesh = new THREE.InstancedMesh(
+        this._ensureLightSphereGeom(),
+        materials.lightXrayMaterial,
+        cap
+      );
+      xrayMesh.frustumCulled = false;
+      xrayMesh.renderOrder = LIGHT_PREVIEW_XRAY_RENDER_ORDER;
+      SCRATCH_MATRIX.identity();
+      xrayMesh.setMatrixAt(0, SCRATCH_MATRIX);
+      xrayMesh.setColorAt(0, SCRATCH_COLOR.set(0xffffff));
+      xrayMesh.count = 0;
+      xrayMesh.visible = false;
+      previewGroup.add(xrayMesh);
+      this._previewLightXrayMesh = xrayMesh;
     }
   }
 
@@ -2057,21 +2471,42 @@ export class Drawing3D {
     if (!scene || !materials) return;
 
     const lights = snapshot.lights ?? [];
-    const shadowMapSize: ShadowMapSize3D =
-      this._displaySettings?.shadowMapSize ?? DEFAULT_DISPLAY_SETTINGS_3D.shadowMapSize;
-    const maxShadowCastingLights = this._getMaxShadowCastingLights();
+    const camTarget = this._cameraController.target;
+    assignActiveLightsToAtlas3D({
+      slots: this._lightAtlasSlots,
+      lights,
+      gridType: snapshot.gridType,
+      target: { x: camTarget.x, y: camTarget.y, z: camTarget.z },
+      maxActive: MAX_LIGHTS,
+    });
 
-    if (this._uniforms) {
-      this._uniforms.uLightCount.value = Math.min(maxShadowCastingLights, lights.length);
+    const uniforms = this._uniforms;
+    if (uniforms) {
+      const lightPosArr = uniforms.uLightPos.array;
+      const lightColArr = uniforms.uLightColorRadius.array;
+      const tileIdxArr = uniforms.uLightTileIndex.array;
+      let activeIdx = 0;
+      for (let i = 0; i < this._lightAtlasSlots.length; i++) {
+        const slot = this._lightAtlasSlots[i];
+        if (!slot.active) continue;
+        const posSlot = lightPosArr?.[slot.tileIndex];
+        if (posSlot instanceof THREE.Vector3) {
+          posSlot.set(slot.posX, slot.posY, slot.posZ);
+        }
+        const colSlot = lightColArr?.[slot.tileIndex];
+        if (colSlot instanceof THREE.Vector4) {
+          getLightEmissionColor(slot.colour, SCRATCH_COLOR);
+          colSlot.set(SCRATCH_COLOR.r, SCRATCH_COLOR.g, SCRATCH_COLOR.b, slot.radius);
+        }
+        if (Array.isArray(tileIdxArr)) {
+          tileIdxArr[activeIdx] = slot.tileIndex;
+        }
+        activeIdx++;
+      }
+      uniforms.uLightCount.value = activeIdx;
     }
 
     if (lights.length === 0) {
-      for (let i = 0; i < this._lightPool.length; i++) {
-        const slot = this._lightPool[i];
-        slot.light.visible = false;
-        slot.light.intensity = 0;
-        slot.anchorKey = null;
-      }
       if (this._lightFixtureMesh) {
         this._lightFixtureMesh.visible = false;
         this._lightFixtureMesh.count = 0;
@@ -2085,79 +2520,8 @@ export class Drawing3D {
       return;
     }
 
-    this._ensureLightPool(shadowMapSize);
-
-    const camTarget = this._cameraController.target;
     this._lastLightSelectionTarget.copy(camTarget);
-
-    const activeLights = assignActiveLightsToPool3D({
-      slots: this._lightPool,
-      lights,
-      gridType: snapshot.gridType,
-      target: { x: camTarget.x, y: camTarget.y, z: camTarget.z },
-      maxShadowCastingLights,
-      shadowMapSize,
-      geometryVersion: this._geometryVersion,
-    });
-
-    if (this._uniforms) {
-      const lightPosArr = this._uniforms.uLightPos.array;
-      const lightColArr = this._uniforms.uLightColorRadius.array;
-      for (let i = 0; i < activeLights.length; i++) {
-        const l = activeLights[i];
-        const pos = getLight3DWorldPosition(snapshot.gridType, l.position);
-        const posSlot = lightPosArr?.[i];
-        if (posSlot instanceof THREE.Vector3) {
-          posSlot.set(pos.x, pos.y, pos.z);
-        }
-        const colSlot = lightColArr?.[i];
-        if (colSlot instanceof THREE.Vector4) {
-          getLightEmissionColor(l.colour, SCRATCH_COLOR);
-          colSlot.set(SCRATCH_COLOR.r, SCRATCH_COLOR.g, SCRATCH_COLOR.b, l.radius);
-        }
-      }
-    }
-
-    // Build / update instanced fixture spheres & GreaterDepth X-ray spheres
-    let recreated = false;
-    if (!this._lightFixtureMesh || this._lightFixtureMesh.instanceMatrix.count < lights.length) {
-      if (this._lightFixtureMesh) {
-        this._lightFixtureMesh.removeFromParent();
-        this._lightFixtureMesh.dispose();
-      }
-      const cap = Math.max(MAX_LIGHTS, lights.length);
-      const mesh = new THREE.InstancedMesh(
-        this._ensureLightSphereGeom(),
-        materials.lightFixtureMaterial,
-        cap
-      );
-      mesh.castShadow = false;
-      mesh.receiveShadow = false;
-      mesh.frustumCulled = false;
-      scene.add(mesh);
-      this._lightFixtureMesh = mesh;
-      recreated = true;
-    }
-
-    if (!this._lightXrayMesh || this._lightXrayMesh.instanceMatrix.count < lights.length) {
-      if (this._lightXrayMesh) {
-        this._lightXrayMesh.removeFromParent();
-        this._lightXrayMesh.dispose();
-      }
-      const cap = Math.max(MAX_LIGHTS, lights.length);
-      const xrayMesh = new THREE.InstancedMesh(
-        this._ensureLightSphereGeom(),
-        this._ensureLightXrayMaterial(),
-        cap
-      );
-      xrayMesh.castShadow = false;
-      xrayMesh.receiveShadow = false;
-      xrayMesh.frustumCulled = false;
-      xrayMesh.renderOrder = LIGHT_XRAY_RENDER_ORDER;
-      scene.add(xrayMesh);
-      this._lightXrayMesh = xrayMesh;
-      recreated = true;
-    }
+    this._ensureLightOverlayMeshes(lights.length);
 
     const sigParts: string[] = [snapshot.gridType];
     for (let i = 0; i < lights.length; i++) {
@@ -2166,7 +2530,11 @@ export class Drawing3D {
     }
     const nextSig = sigParts.join('|');
 
-    if (recreated || nextSig !== this._lastLightsSignature) {
+    if (
+      this._lightFixtureMesh &&
+      this._lightXrayMesh &&
+      nextSig !== this._lastLightsSignature
+    ) {
       this._lastLightsSignature = nextSig;
       SCRATCH_QUAT.identity();
       SCRATCH_SCALE.set(1, 1, 1);
@@ -2193,17 +2561,21 @@ export class Drawing3D {
       }
     }
 
-    this._lightFixtureMesh.visible = true;
-    this._lightXrayMesh.visible = shouldShowLightXray3D(
-      snapshot.showLightXray,
-      snapshot.losMode,
-      lights.length
-    );
+    if (this._lightFixtureMesh) {
+      this._lightFixtureMesh.visible = true;
+    }
+    if (this._lightXrayMesh) {
+      this._lightXrayMesh.visible = shouldShowLightXray3D(
+        snapshot.showLightXray,
+        snapshot.losMode,
+        lights.length
+      );
+    }
   }
 
   private _maybeRefreshActiveLights(): void {
     const snapshot = this._snapshot;
-    if (!snapshot?.lights || snapshot.lights.length <= this._getMaxShadowCastingLights()) {
+    if (!snapshot?.lights || snapshot.lights.length <= MAX_LIGHTS) {
       return;
     }
     const t = this._cameraController.target;
@@ -2236,78 +2608,121 @@ export class Drawing3D {
     for (let i = 0; i < visibleTokens.length; i++) {
       const tok = visibleTokens[i];
       const v = tok.anchor.kind === 'vertex' ? tok.anchor.v : -1;
-      const isSelected = selectedSet.has(tok.id) ? 1 : 0;
       sigParts.push(
-        `${tok.id},${tok.anchor.kind},${tok.anchor.x},${tok.anchor.y},${tok.anchor.z},${v},${tok.size},${tok.colour},${tok.modelId ?? ''},${isSelected}`
+        `${tok.id},${tok.anchor.kind},${tok.anchor.x},${tok.anchor.y},${tok.anchor.z},${v},${tok.size},${tok.colour},${tok.modelId ?? ''}`
       );
     }
     const tokenMeshSig = sigParts.join(';');
+    let tokensRebuilt = false;
 
     if (tokenMeshSig !== this._lastTokenMeshSignature) {
       this._lastTokenMeshSignature = tokenMeshSig;
-      tokenGroup.clear();
+      tokensRebuilt = true;
       this._tokenRecords = [];
-      const selectedRingBases: { x: number; y: number; z: number; size: TokenSize3D }[] = [];
+
+      const buckets = new Map<TokenModelKind, Drawing3DTokenInput[]>();
+      for (const kind of TOKEN_MODEL_KINDS) {
+        buckets.set(kind, []);
+      }
 
       if (this._templates) {
         for (const tok of visibleTokens) {
           const modelKind = resolveTokenModelKind(tok.modelId);
+          buckets.get(modelKind)?.push(tok);
+
           const tpl = this._templates[modelKind];
           const base = tokenAnchor3DToWorldBase(snapshot.gridType, tok.anchor, tok.size);
           const tokenBaseY = base.y + HALF_THICKNESS;
           const scaleFactor = tok.size * 0.92;
-
-          const group = new THREE.Group();
-          group.position.set(base.x, tokenBaseY, base.z);
-          group.scale.setScalar(scaleFactor);
-
-          const hex = getPaletteHex(tok.colour);
-          let tokenMat = this._tokenMaterialCache.get(hex);
-          if (!tokenMat) {
-            tokenMat = materials.createTokenMaterial(hex);
-            this._tokenMaterialCache.set(hex, tokenMat);
-          }
-
-          for (const geom of tpl.bodyGeometries) {
-            const mesh = new THREE.Mesh(geom, tokenMat);
-            mesh.castShadow = false;
-            mesh.receiveShadow = true;
-            group.add(mesh);
-          }
-          tokenGroup.add(group);
-
           const anchorWorldCenter = new THREE.Vector3(
             base.x + tpl.anchorCenter.x * scaleFactor,
             tokenBaseY + tpl.anchorCenter.y * scaleFactor,
             base.z + tpl.anchorCenter.z * scaleFactor
           );
-          const isSelected = selectedSet.has(tok.id);
           this._tokenRecords.push({
             input: tok,
             anchorWorldCenter,
             anchorWorldRadius: tpl.anchorRadius * scaleFactor,
-            selected: isSelected,
+            baseX: base.x,
+            baseY: tokenBaseY + 0.012,
+            baseZ: base.z,
+            selected: selectedSet.has(tok.id),
           });
+        }
 
-          if (isSelected) {
-            selectedRingBases.push({
-              x: base.x,
-              y: tokenBaseY + 0.012,
-              z: base.z,
-              size: tok.size,
-            });
+        SCRATCH_QUAT.identity();
+        for (const kind of TOKEN_MODEL_KINDS) {
+          const items = buckets.get(kind) ?? [];
+          let mesh = this._tokenMeshes.get(kind);
+          if (items.length === 0) {
+            if (mesh) {
+              mesh.count = 0;
+              mesh.visible = false;
+            }
+            continue;
+          }
+
+          if (!mesh || mesh.instanceMatrix.count < items.length) {
+            if (mesh) {
+              mesh.removeFromParent();
+              mesh.dispose();
+            }
+            const capacity = Math.max(8, Math.ceil(items.length * 1.5));
+            const tpl = this._templates[kind];
+            mesh = new THREE.InstancedMesh(
+              tpl.mergedBodyGeometry,
+              materials.tokenMaterial,
+              capacity
+            );
+            mesh.frustumCulled = false;
+            tokenGroup.add(mesh);
+            this._tokenMeshes.set(kind, mesh);
+          }
+
+          for (let i = 0; i < items.length; i++) {
+            const tok = items[i];
+            const base = tokenAnchor3DToWorldBase(snapshot.gridType, tok.anchor, tok.size);
+            const scaleFactor = tok.size * 0.92;
+            SCRATCH_POS.set(base.x, base.y + HALF_THICKNESS, base.z);
+            SCRATCH_SCALE.set(scaleFactor, scaleFactor, scaleFactor);
+            SCRATCH_MATRIX.compose(SCRATCH_POS, SCRATCH_QUAT, SCRATCH_SCALE);
+            mesh.setMatrixAt(i, SCRATCH_MATRIX);
+            mesh.setColorAt(i, getPaletteColor(tok.colour, SCRATCH_COLOR));
+          }
+          mesh.count = items.length;
+          mesh.visible = true;
+          mesh.instanceMatrix.needsUpdate = true;
+          if (mesh.instanceColor) {
+            mesh.instanceColor.needsUpdate = true;
           }
         }
       }
-
-      this._updateSelectionRings(snapshot.gridType, selectedRingBases);
     } else if (this._tokenRecords.length === visibleTokens.length) {
-      // Refresh non-mesh overlay metadata (e.g. spriteUrl, note, text) without rebuilding meshes.
+      // Refresh non-mesh overlay metadata and selection flags without touching token InstancedMeshes.
       for (let i = 0; i < visibleTokens.length; i++) {
         const tok = visibleTokens[i];
         this._tokenRecords[i].input = tok;
         this._tokenRecords[i].selected = selectedSet.has(tok.id);
       }
+    }
+
+    const selectionRingSigParts: string[] = [snapshot.gridType];
+    const selectedRingBases: { x: number; y: number; z: number; size: TokenSize3D }[] = [];
+    for (let i = 0; i < this._tokenRecords.length; i++) {
+      const rec = this._tokenRecords[i];
+      if (!rec.selected) continue;
+      selectionRingSigParts.push(rec.input.id);
+      selectedRingBases.push({
+        x: rec.baseX,
+        y: rec.baseY,
+        z: rec.baseZ,
+        size: rec.input.size,
+      });
+    }
+    const selectionRingSig = selectionRingSigParts.join(',');
+    if (tokensRebuilt || selectionRingSig !== this._lastSelectionRingSignature) {
+      this._lastSelectionRingSignature = selectionRingSig;
+      this._updateSelectionRings(snapshot.gridType, selectedRingBases);
     }
 
     const noteSigParts: string[] = [snapshot.gridType];
@@ -2331,25 +2746,14 @@ export class Drawing3D {
     }
   }
 
-  private _updateSelectionRings(
-    gridType: GridType3D,
-    rings: readonly { x: number; y: number; z: number; size: TokenSize3D }[]
-  ): void {
+  private _ensureSelectionRingMesh(gridType: GridType3D, minCapacity: number): void {
     const scene = this._scene;
     if (!scene) return;
-
-    if (rings.length === 0) {
-      if (this._selectionRingMesh) {
-        this._selectionRingMesh.visible = false;
-        this._selectionRingMesh.count = 0;
-      }
-      return;
-    }
 
     if (
       !this._selectionRingMesh ||
       this._selectionRingGridType !== gridType ||
-      this._selectionRingMesh.instanceMatrix.count < rings.length
+      this._selectionRingMesh.instanceMatrix.count < minCapacity
     ) {
       this._disposeSelectionRingResources();
       const geom = new THREE.RingGeometry(0.42, 0.5, gridType === 'hex3d' ? 6 : 32);
@@ -2361,18 +2765,39 @@ export class Drawing3D {
         side: THREE.DoubleSide,
         depthWrite: false,
       });
-      const capacity = Math.max(8, rings.length);
+      const capacity = Math.max(8, minCapacity);
       const mesh = new THREE.InstancedMesh(geom, mat, capacity);
       mesh.frustumCulled = false;
       mesh.renderOrder = 2;
+      SCRATCH_MATRIX.identity();
+      mesh.setMatrixAt(0, SCRATCH_MATRIX);
+      mesh.count = 0;
+      mesh.visible = false;
       scene.add(mesh);
       this._selectionRingGeom = geom;
       this._selectionRingMat = mat;
       this._selectionRingMesh = mesh;
       this._selectionRingGridType = gridType;
     }
+  }
 
+  private _updateSelectionRings(
+    gridType: GridType3D,
+    rings: readonly { x: number; y: number; z: number; size: TokenSize3D }[]
+  ): void {
+    if (!this._scene) return;
+
+    if (rings.length === 0) {
+      if (this._selectionRingMesh) {
+        this._selectionRingMesh.visible = false;
+        this._selectionRingMesh.count = 0;
+      }
+      return;
+    }
+
+    this._ensureSelectionRingMesh(gridType, rings.length);
     const mesh = this._selectionRingMesh;
+    if (!mesh) return;
     mesh.visible = true;
     SCRATCH_QUAT.identity();
     for (let i = 0; i < rings.length; i++) {
@@ -2389,6 +2814,7 @@ export class Drawing3D {
   private _rebuildPreviews(snapshot: Drawing3DSnapshot): void {
     const previewGroup = this._previewGroup;
     if (!previewGroup) return;
+    this._previewSyncGen++;
 
     const walls: Drawing3DPreviewWall[] = [];
     const floors: Drawing3DPreviewFloor[] = [];
@@ -2561,47 +2987,9 @@ export class Drawing3D {
 
     // 4. Preview light spheres + GreaterDepth X-ray spheres (for Shift-flipped far-side placement)
     if (lights.length > 0) {
-      if (!this._previewLightMat) {
-        this._previewLightMat = new THREE.MeshBasicMaterial({
-          transparent: true,
-          opacity: 0.92,
-          depthWrite: false,
-        });
-      }
-      if (!this._previewLightMesh || this._previewLightMesh.instanceMatrix.count < lights.length) {
-        if (this._previewLightMesh) {
-          this._previewLightMesh.removeFromParent();
-          this._previewLightMesh.dispose();
-        }
-        const cap = Math.max(4, lights.length);
-        const mesh = new THREE.InstancedMesh(
-          this._ensureLightSphereGeom(),
-          this._previewLightMat,
-          cap
-        );
-        mesh.frustumCulled = false;
-        mesh.renderOrder = LIGHT_PREVIEW_RENDER_ORDER;
-        previewGroup.add(mesh);
-        this._previewLightMesh = mesh;
-      }
-      if (
-        !this._previewLightXrayMesh ||
-        this._previewLightXrayMesh.instanceMatrix.count < lights.length
-      ) {
-        if (this._previewLightXrayMesh) {
-          this._previewLightXrayMesh.removeFromParent();
-          this._previewLightXrayMesh.dispose();
-        }
-        const cap = Math.max(4, lights.length);
-        const xrayMesh = new THREE.InstancedMesh(
-          this._ensureLightSphereGeom(),
-          this._ensureLightXrayMaterial(),
-          cap
-        );
-        xrayMesh.frustumCulled = false;
-        xrayMesh.renderOrder = LIGHT_PREVIEW_XRAY_RENDER_ORDER;
-        previewGroup.add(xrayMesh);
-        this._previewLightXrayMesh = xrayMesh;
+      this._ensurePreviewLightMeshes(lights.length);
+      if (!this._previewLightMesh || !this._previewLightXrayMesh) {
+        return;
       }
 
       SCRATCH_QUAT.identity();
@@ -2727,30 +3115,93 @@ export class Drawing3D {
         DEFAULT_FLOOR_HALF_SPAN_XZ
       );
       this._rebuildDefaultFloorMeshIfNeeded(snapshot, true);
-      this._rebuildExplicitGeometryIfNeeded(snapshot, false);
-      this._syncLights(snapshot);
+      this._maybeRefreshActiveLights();
       return;
     }
     this._maybeRefreshActiveLights();
   }
 
-  private _bakeOctahedralAtlasIfNeeded(): void {
+  private _bakeDirtyViewerTiles(): void {
     const renderer = this._rendererCore?.renderer;
     const snapshot = this._snapshot;
     if (
-      !this._octAtlasDirty ||
       !renderer ||
-      !this._octBaker ||
+      !this._viewerAtlasBaker ||
       !this._materials ||
       !snapshot ||
       snapshot.losMode === 'all' ||
       this._viewerEyes.length === 0 ||
+      this._viewerDirtyTiles.size === 0 ||
       this._disposed
     ) {
       return;
     }
-    this._octBaker.bake(renderer, this._materials.octahedralBakerMaterial);
-    this._octAtlasDirty = false;
+
+    const dirtyIndices: number[] = [];
+    for (const idx of this._viewerDirtyTiles) {
+      if (idx >= 0 && idx < this._viewerEyes.length) {
+        dirtyIndices.push(idx);
+      }
+    }
+    if (dirtyIndices.length === 0) {
+      return;
+    }
+
+    this._viewerAtlasBaker.bakeTiles(
+      renderer,
+      this._materials.viewerBakerMaterial,
+      dirtyIndices,
+      this._viewerAtlasNeedsClear
+    );
+    this._viewerAtlasNeedsClear = false;
+    for (let i = 0; i < dirtyIndices.length; i++) {
+      const idx = dirtyIndices[i];
+      const eye = this._viewerEyes[idx];
+      const baked = this._viewerBakedEyes[idx];
+      baked.x = eye.x;
+      baked.y = eye.y;
+      baked.z = eye.z;
+      baked.valid = true;
+      this._viewerDirtyTiles.delete(idx);
+    }
+  }
+
+  private _bakeDirtyLightTiles(bakeAll: boolean): void {
+    const renderer = this._rendererCore?.renderer;
+    const snapshot = this._snapshot;
+    if (
+      !renderer ||
+      !this._lightAtlasBaker ||
+      !this._materials ||
+      !snapshot ||
+      this._disposed
+    ) {
+      return;
+    }
+
+    const shadowMapSize =
+      this._displaySettings?.shadowMapSize ?? DEFAULT_DISPLAY_SETTINGS_3D.shadowMapSize;
+    const budget =
+      bakeAll || this._lightAtlasNeedsClear ? MAX_LIGHTS : getLightBakeBudget(shadowMapSize);
+    const camTarget = this._cameraController.target;
+    const batch = peekLightBakeBatch3D(
+      this._lightAtlasSlots,
+      { x: camTarget.x, y: camTarget.y, z: camTarget.z },
+      budget
+    );
+    if (batch.length === 0) {
+      return;
+    }
+
+    const dirtyIndices = batch.map((slot) => slot.tileIndex);
+    this._lightAtlasBaker.bakeTiles(
+      renderer,
+      this._materials.lightBakerMaterial,
+      dirtyIndices,
+      this._lightAtlasNeedsClear
+    );
+    commitLightBakeBatch3D(batch);
+    this._lightAtlasNeedsClear = false;
   }
 
   private _updateErrorFlashRing(now: number): string | null {
@@ -2804,20 +3255,30 @@ export class Drawing3D {
     return tokenId;
   }
 
-  private _renderSingleFrame(): void {
+  private _renderSingleFrame(bakeAllLights: boolean, allowDuringWarmup = false): void {
     const rendererCore = this._rendererCore;
     const scene = this._scene;
-    if (!rendererCore?.renderer || !scene || this._disposed) return;
+    if (
+      !rendererCore?.renderer ||
+      !scene ||
+      this._disposed ||
+      ((this._warmingUp || this._awaitingWarmup) && !allowDuringWarmup)
+    ) {
+      return;
+    }
 
+    const frameStart = performance.now();
     this._maybeRecenterWindows();
     this._updateActiveGridTransform();
-    const activeErrorFlashId = this._updateErrorFlashRing(performance.now());
+    const activeErrorFlashId = this._updateErrorFlashRing(frameStart);
     this._syncCameraUniforms();
-    this._bakeOctahedralAtlasIfNeeded();
+    this._bakeDirtyViewerTiles();
+    this._bakeDirtyLightTiles(bakeAllLights);
 
     const cam = this._cameraController.activeCamera;
     rendererCore.render(scene, cam);
     this._emitProjectedOverlaysIfChanged(cam, activeErrorFlashId);
+    this._lastFrameMs = performance.now() - frameStart;
   }
 
   private _emitProjectedOverlaysIfChanged(
@@ -2944,15 +3405,7 @@ export class Drawing3D {
     const height = Math.max(1, Math.floor(rect.height || 1));
     this._cameraController.setAspect(width / height);
     rendererCore.resize(scene, this._cameraController.activeCamera);
-  }
-
-  private _startLoop(): void {
-    const tick = (): void => {
-      if (this._disposed) return;
-      this._renderSingleFrame();
-      this._rafId = requestAnimationFrame(tick);
-    };
-    this._rafId = requestAnimationFrame(tick);
+    this._requestRender();
   }
 
   private _clearExplicitGeometries(): void {
@@ -3086,12 +3539,15 @@ export class Drawing3D {
     }
   }
 
-  private _disposeLightResources(): void {
-    for (const slot of this._lightPool) {
-      slot.light.removeFromParent();
-      slot.light.dispose();
+  private _disposeTokenMeshes(): void {
+    for (const mesh of this._tokenMeshes.values()) {
+      mesh.removeFromParent();
+      mesh.dispose();
     }
-    this._lightPool = [];
+    this._tokenMeshes.clear();
+  }
+
+  private _disposeLightResources(): void {
     if (this._lightFixtureMesh) {
       this._lightFixtureMesh.removeFromParent();
       this._lightFixtureMesh.dispose();
@@ -3102,6 +3558,7 @@ export class Drawing3D {
       this._lightXrayMesh.dispose();
       this._lightXrayMesh = null;
     }
+    this._lightAtlasSlots = createLightAtlasSlots(MAX_LIGHTS);
     this._lastLightsSignature = '';
     this._lastLightSelectionTarget.set(NaN, NaN, NaN);
   }
@@ -3111,26 +3568,29 @@ export class Drawing3D {
     this._clearExplicitGeometries();
     this._disposeDefaultFloorMesh();
     this._disposeLightResources();
-
-    if (this._tokenGroup) {
-      this._tokenGroup.clear();
-    }
+    this._disposePreviewResources();
+    this._disposeTokenMeshes();
     this._disposeSelectionRingResources();
     this._disposeErrorFlashRingResources();
-
-    // Token materials are owned and disposed by this._materials.dispose().
-    this._tokenMaterialCache.clear();
 
     if (this._materials) {
       this._materials.dispose();
       this._materials = null;
     }
+    this._materialsGridType = null;
 
-    if (this._octBaker) {
-      this._octBaker.dispose();
-      this._octBaker = null;
+    if (this._viewerAtlasBaker) {
+      this._viewerAtlasBaker.dispose();
+      this._viewerAtlasBaker = null;
     }
-    this._octAtlasDirty = true;
+    this._viewerAtlasNeedsClear = true;
+    this._resetViewerBakedEyes();
+
+    if (this._lightAtlasBaker) {
+      this._lightAtlasBaker.dispose();
+      this._lightAtlasBaker = null;
+    }
+    this._lightAtlasNeedsClear = true;
 
     if (this._occupancyGrid) {
       this._occupancyGrid.dispose();
@@ -3141,6 +3601,7 @@ export class Drawing3D {
     this._defaultFloorRect = null;
     this._lastDefaultFloorSignature = '';
     this._lastTokenMeshSignature = '';
+    this._lastSelectionRingSignature = '';
     this._lastNoteSignature = '';
     this._lastOccupancyMap.clear();
     this._uniforms = null;

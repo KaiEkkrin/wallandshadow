@@ -93,23 +93,71 @@ function getDevicePixelRatio(): number {
   return typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
 }
 
-function probeWebGl2MaxShadowCasters(): number {
+interface WebGpuAdapterInfo {
+  vendor: string;
+  architecture: string;
+  device: string;
+  description: string;
+}
+
+interface WebGpuProbeResult {
+  available: boolean;
+  requiredLimits?: Record<string, number>;
+  maxShadowCasters: number;
+  negotiatedMinStageBindings: number;
+  adapterInfo?: WebGpuAdapterInfo;
+  maxTextureSize?: number;
+}
+
+function withWebGl2Probe<T>(
+  fallback: T,
+  fn: (gl: WebGL2RenderingContext) => T,
+  errorContext: string
+): T {
   if (typeof document === 'undefined') {
-    return DEFAULT_MAX_SHADOW_CASTERS;
+    return fallback;
   }
   try {
     const probeCanvas = document.createElement('canvas');
     const gl = probeCanvas.getContext('webgl2');
     if (!gl) {
-      return DEFAULT_MAX_SHADOW_CASTERS;
+      return fallback;
     }
-    const maxUnits = Number(gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS)) || 16;
-    gl.getExtension('WEBGL_lose_context')?.loseContext();
-    return Math.min(MAX_LIGHTS, Math.max(0, maxUnits - 4));
+    try {
+      return fn(gl);
+    } finally {
+      gl.getExtension('WEBGL_lose_context')?.loseContext();
+    }
   } catch (err) {
-    console.warn('Failed to probe WebGL2 texture unit limit:', err);
-    return DEFAULT_MAX_SHADOW_CASTERS;
+    console.warn(errorContext, err);
+    return fallback;
   }
+}
+
+function probeWebGl2MaxShadowCasters(): number {
+  return withWebGl2Probe(
+    DEFAULT_MAX_SHADOW_CASTERS,
+    (gl) => {
+      const maxUnits = Number(gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS)) || 16;
+      return Math.min(MAX_LIGHTS, Math.max(0, maxUnits - 4));
+    },
+    'Failed to probe WebGL2 texture unit limit:'
+  );
+}
+
+function probeWebGl2Diagnostics(): { webglRenderer: string; maxTextureSize: number } {
+  return withWebGl2Probe(
+    { webglRenderer: '', maxTextureSize: 0 },
+    (gl) => {
+      const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+      const webglRenderer = String(
+        dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)
+      );
+      const maxTextureSize = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 0;
+      return { webglRenderer, maxTextureSize };
+    },
+    'Failed to collect WebGL2 diagnostics:'
+  );
 }
 
 function safeDisposeRenderer(renderer: WebGPURenderer): void {
@@ -171,6 +219,7 @@ export class RendererCore3D {
   private _renderScale: RenderScaleMode = '100';
   private _upscaler: UpscalerMode = 'bilinear';
   private _diagnostics: AdapterDiagnostics = createInitialDiagnostics('webgpu');
+  private _webglDiagnosticsProbed = false;
 
   private _rendererGen = 0;
   private _disposed = false;
@@ -213,6 +262,36 @@ export class RendererCore3D {
     return this._diagnostics;
   }
 
+  /**
+   * Returns cached adapter diagnostics, lazily probing `WEBGL_debug_renderer_info`
+   * only when `includeWebGlProbe === true` and `webglRenderer === ''`.
+   */
+  getDiagnostics(includeWebGlProbe?: boolean): AdapterDiagnostics {
+    if (
+      includeWebGlProbe === true &&
+      !this._webglDiagnosticsProbed &&
+      this._diagnostics.webglRenderer === '' &&
+      !this._disposed
+    ) {
+      this._webglDiagnosticsProbed = true;
+      const glProbe = probeWebGl2Diagnostics();
+      if (
+        glProbe.webglRenderer !== '' ||
+        (this._diagnostics.maxTextureSize === 0 && glProbe.maxTextureSize > 0)
+      ) {
+        this._diagnostics = {
+          ...this._diagnostics,
+          webglRenderer: glProbe.webglRenderer,
+          maxTextureSize:
+            this._diagnostics.maxTextureSize === 0
+              ? glProbe.maxTextureSize
+              : this._diagnostics.maxTextureSize,
+        };
+      }
+    }
+    return this._diagnostics;
+  }
+
   get renderScale(): RenderScaleMode {
     return this._renderScale;
   }
@@ -237,9 +316,10 @@ export class RendererCore3D {
     let requiredLimits: Record<string, number> | undefined;
     let maxShadowCasters = DEFAULT_MAX_SHADOW_CASTERS;
     let negotiatedMinStageBindings = 0;
+    let probe: WebGpuProbeResult | undefined;
 
     if (!forceWebGL) {
-      const probe = await this._probeWebGpuLimits();
+      probe = await this._probeWebGpuLimits(myGen);
       if (this._disposed || myGen !== this._rendererGen) {
         return this._diagnostics;
       }
@@ -306,12 +386,29 @@ export class RendererCore3D {
     this._activeBackend = detectActiveBackend(renderer, usedForceWebGL);
     this._syncRenderResolutionAndPipeline(options.scene, options.camera);
 
-    const diagnostics = await this._collectDiagnostics(requestedMode, this._activeBackend, myGen);
-    if (this._disposed || myGen !== this._rendererGen) {
-      return this._diagnostics;
-    }
+    const diagnostics = this._buildDiagnostics(requestedMode, this._activeBackend, probe);
     this._diagnostics = diagnostics;
     return diagnostics;
+  }
+
+  /**
+   * Pre-warms shader/pipeline compilation for the given scene and camera when supported by the
+   * active renderer. Safe no-op before init, after disposal, or when generation changes.
+   */
+  async compileAsync(scene: THREE.Scene, camera: THREE.Camera): Promise<void> {
+    const renderer = this._renderer;
+    if (!renderer || this._disposed || typeof renderer.compileAsync !== 'function') {
+      return;
+    }
+    const myGen = this._rendererGen;
+    try {
+      await renderer.compileAsync(scene, camera);
+    } catch (err) {
+      if (this._disposed || myGen !== this._rendererGen) {
+        return;
+      }
+      throw err;
+    }
   }
 
   render(scene: THREE.Scene, camera: THREE.Camera): void {
@@ -465,12 +562,7 @@ export class RendererCore3D {
     return size;
   }
 
-  private async _probeWebGpuLimits(): Promise<{
-    available: boolean;
-    requiredLimits?: Record<string, number>;
-    maxShadowCasters: number;
-    negotiatedMinStageBindings: number;
-  }> {
+  private async _probeWebGpuLimits(myGen: number): Promise<WebGpuProbeResult> {
     if (typeof navigator === 'undefined' || !('gpu' in navigator) || !navigator.gpu) {
       return {
         available: false,
@@ -480,7 +572,7 @@ export class RendererCore3D {
     }
     try {
       const adapter = await navigator.gpu.requestAdapter();
-      if (!adapter) {
+      if (!adapter || this._disposed || myGen !== this._rendererGen) {
         return {
           available: false,
           maxShadowCasters: DEFAULT_MAX_SHADOW_CASTERS,
@@ -492,6 +584,14 @@ export class RendererCore3D {
       const negotiatedMinStageBindings = Math.min(maxTex, maxSamp);
       // Reserve 4 bindings for occupancy texture + internal renderer textures
       const maxShadowCasters = Math.min(MAX_LIGHTS, Math.max(0, negotiatedMinStageBindings - 4));
+      const info = adapter.info;
+      const adapterInfo: WebGpuAdapterInfo = {
+        vendor: info?.vendor || 'unknown',
+        architecture: info?.architecture || '',
+        device: info?.device || '',
+        description: info?.description || '',
+      };
+      const maxTextureSize = Number(adapter.limits.maxTextureDimension2D) || 0;
       return {
         available: true,
         requiredLimits: {
@@ -500,9 +600,14 @@ export class RendererCore3D {
         },
         maxShadowCasters,
         negotiatedMinStageBindings,
+        adapterInfo,
+        maxTextureSize,
       };
     } catch (err) {
-      console.warn('Failed to request WebGPU adapter limits:', err);
+      if (!this._disposed && myGen === this._rendererGen) {
+        console.warn('Failed to request WebGPU adapter limits:', err);
+        this._onError?.('Failed to request WebGPU adapter limits', err);
+      }
       return {
         available: false,
         maxShadowCasters: DEFAULT_MAX_SHADOW_CASTERS,
@@ -511,57 +616,24 @@ export class RendererCore3D {
     }
   }
 
-  private async _collectDiagnostics(
+  private _buildDiagnostics(
     requested: RendererBackendMode,
     active: 'webgpu' | 'webgl2' | 'unknown',
-    myGen: number
-  ): Promise<AdapterDiagnostics> {
-    let gpuVendor = 'unknown';
-    let gpuArchitecture = '';
-    let gpuDevice = '';
-    let gpuDescription = '';
+    probe: WebGpuProbeResult | undefined
+  ): AdapterDiagnostics {
+    const gpuVendor = probe?.adapterInfo?.vendor ?? 'unknown';
+    const gpuArchitecture = probe?.adapterInfo?.architecture ?? '';
+    const gpuDevice = probe?.adapterInfo?.device ?? '';
+    const gpuDescription = probe?.adapterInfo?.description ?? '';
     let webglRenderer = '';
-    let maxTextureSize = 0;
+    let maxTextureSize = probe?.maxTextureSize ?? 0;
 
-    if (typeof navigator !== 'undefined' && 'gpu' in navigator && navigator.gpu) {
-      try {
-        const adapter = await navigator.gpu.requestAdapter();
-        if (this._disposed || myGen !== this._rendererGen) {
-          return this._diagnostics;
-        }
-        if (adapter) {
-          const info = adapter.info;
-          gpuVendor = info.vendor || 'unknown';
-          gpuArchitecture = info.architecture || '';
-          gpuDevice = info.device || '';
-          gpuDescription = info.description || '';
-          maxTextureSize = adapter.limits.maxTextureDimension2D;
-        }
-      } catch (err) {
-        if (this._disposed || myGen !== this._rendererGen) {
-          return this._diagnostics;
-        }
-        console.warn('Failed to query WebGPU adapter info:', err);
-        this._onError?.('Failed to query WebGPU adapter info', err);
-      }
-    }
-
-    if (typeof document !== 'undefined') {
-      try {
-        const probeCanvas = document.createElement('canvas');
-        const gl = probeCanvas.getContext('webgl2');
-        if (gl) {
-          const dbg = gl.getExtension('WEBGL_debug_renderer_info');
-          webglRenderer = String(
-            dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)
-          );
-          if (maxTextureSize === 0) {
-            maxTextureSize = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 0;
-          }
-          gl.getExtension('WEBGL_lose_context')?.loseContext();
-        }
-      } catch (err) {
-        console.warn('Failed to collect WebGL2 diagnostics:', err);
+    if (active === 'webgl2') {
+      this._webglDiagnosticsProbed = true;
+      const glProbe = probeWebGl2Diagnostics();
+      webglRenderer = glProbe.webglRenderer;
+      if (maxTextureSize === 0) {
+        maxTextureSize = glProbe.maxTextureSize;
       }
     }
 
@@ -586,5 +658,6 @@ export class RendererCore3D {
     this._activeBackend = 'unknown';
     this._maxShadowCasters = DEFAULT_MAX_SHADOW_CASTERS;
     this._negotiatedMinStageBindings = 0;
+    this._webglDiagnosticsProbed = false;
   }
 }

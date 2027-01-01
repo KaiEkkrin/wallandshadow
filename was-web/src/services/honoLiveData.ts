@@ -267,6 +267,8 @@ export class HonoLiveData implements ILiveData {
     onNext: (changes: Changes3D) => void,
     onError?: (error: Error) => void,
     onSubscribed?: () => void,
+    onSnapshotStart?: () => void,
+    onSnapshotComplete?: () => void,
   ): () => void {
     try {
       const sub = this.getSocket().subscribe('mapChanges', mapId, {
@@ -275,12 +277,17 @@ export class HonoLiveData implements ILiveData {
             logError('watchMapChanges3D: malformed snapshot frame', data);
             return;
           }
-          for (const c of data.changes) {
-            if (!isValidChanges3DEnvelope(c)) {
-              logError('watchMapChanges3D: malformed Changes3D in snapshot frame', c);
-              continue;
+          try {
+            onSnapshotStart?.();
+            for (const c of data.changes) {
+              if (!isValidChanges3DEnvelope(c)) {
+                logError('watchMapChanges3D: malformed Changes3D in snapshot frame', c);
+                continue;
+              }
+              onNext(c);
             }
-            onNext(c);
+          } finally {
+            onSnapshotComplete?.();
           }
         },
         onUpdate: (data) => {

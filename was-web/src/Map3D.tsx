@@ -191,6 +191,7 @@ function Map3D({ map }: IMap3DProps) {
 
   const pointerActiveRef = useRef(false);
   const marqueeOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const warmupStartedRef = useRef(false);
 
   const isOwner = map.record.owner === user?.uid;
   const gridType: MapType3D = is3DMapType(map.record.ty) ? map.record.ty : MapType.Square3D;
@@ -324,6 +325,7 @@ function Map3D({ map }: IMap3DProps) {
     let stateSub: Subscription | null = null;
     let stopWatching: (() => void) | undefined = undefined;
 
+    warmupStartedRef.current = false;
     setUnsupported(null);
     setIsInitializing(true);
     setHasLoadedBase(false);
@@ -350,7 +352,9 @@ function Map3D({ map }: IMap3DProps) {
 
       const localDrawing = new Drawing3D();
       try {
-        await localDrawing.init(container, displaySettingsRef.current);
+        await localDrawing.init(container, displaySettingsRef.current, {
+          deferRenderUntilWarmup: true,
+        });
       } catch (err: unknown) {
         localDrawing.dispose();
         if (cancelled) {
@@ -443,12 +447,37 @@ function Map3D({ map }: IMap3DProps) {
           return applied;
         },
         () => localSm.clearTracker(),
-        (msg, err) => logError(msg, err)
+        (msg, err) => logError(msg, err),
+        undefined,
+        () => {
+          if (!cancelled) {
+            localSm.beginBatch();
+          }
+        },
+        () => {
+          if (cancelled) {
+            return;
+          }
+          localSm.endBatch();
+          if (warmupStartedRef.current) {
+            return;
+          }
+          warmupStartedRef.current = true;
+          setHasLoadedBase(true);
+          void localDrawing
+            .warmupAndRenderFirstFrame()
+            .catch((err: unknown) => {
+              if (!cancelled) {
+                logError('Failed to warm up 3D map renderer', err);
+              }
+            })
+            .finally(() => {
+              if (!cancelled) {
+                setIsInitializing(false);
+              }
+            });
+        }
       );
-
-      if (!cancelled) {
-        setIsInitializing(false);
-      }
     }
 
     void boot();

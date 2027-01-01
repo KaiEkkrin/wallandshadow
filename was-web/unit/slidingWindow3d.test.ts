@@ -155,13 +155,13 @@ describe('slidingWindow3d', () => {
       shouldRecenterWindowXZ(floorWindow, { x: 0, y: -3, z: 0 }, DEFAULT_FLOOR_RECENTER_MARGIN_XZ)
     ).toBe(false);
     expect(
-      shouldRecenterWindowXZ(floorWindow, { x: 6, y: 50, z: -6 }, DEFAULT_FLOOR_RECENTER_MARGIN_XZ)
+      shouldRecenterWindowXZ(floorWindow, { x: 12, y: 50, z: -12 }, DEFAULT_FLOOR_RECENTER_MARGIN_XZ)
     ).toBe(false);
     expect(
-      shouldRecenterWindowXZ(floorWindow, { x: 7, y: 0, z: 0 }, DEFAULT_FLOOR_RECENTER_MARGIN_XZ)
+      shouldRecenterWindowXZ(floorWindow, { x: 13, y: 0, z: 0 }, DEFAULT_FLOOR_RECENTER_MARGIN_XZ)
     ).toBe(true);
     expect(
-      shouldRecenterWindowXZ(floorWindow, { x: 0, y: 2, z: -7 }, DEFAULT_FLOOR_RECENTER_MARGIN_XZ)
+      shouldRecenterWindowXZ(floorWindow, { x: 0, y: 2, z: -13 }, DEFAULT_FLOOR_RECENTER_MARGIN_XZ)
     ).toBe(true);
   });
 
