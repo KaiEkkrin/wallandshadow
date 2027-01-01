@@ -16,7 +16,7 @@ import useMeasure from 'react-use-measure';
 import { Link } from 'react-router';
 
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
-import { faCopy, faImage, faTimes } from '@fortawesome/free-solid-svg-icons';
+import { faCopy, faDownload, faImage, faTimes } from '@fortawesome/free-solid-svg-icons';
 import ImageCardContent from './ImageCardContent';
 
 function formatMapType(ty: MapType): string {
@@ -64,11 +64,12 @@ interface IMapCardProps {
   adventures: IAdventureSummary[];
   map: IMapSummary;
   cloneMap: ((map: IMapSummary) => void) | undefined;
+  exportMap: ((map: IMapSummary) => void) | undefined;
   deleteMap: ((map: IMapSummary) => void) | undefined;
   pickImage: ((map: IMapSummary) => void) | undefined;
 }
 
-function MapCard({ collapsing, adventures, map, cloneMap, deleteMap, pickImage }: IMapCardProps) {
+function MapCard({ collapsing, adventures, map, cloneMap, exportMap, deleteMap, pickImage }: IMapCardProps) {
   const userContext = useContext(UserContext);
 
   // Create various buttons and thingies
@@ -85,6 +86,19 @@ function MapCard({ collapsing, adventures, map, cloneMap, deleteMap, pickImage }
       </OverlayTrigger>
     );
   }, [cloneMap, map]);
+
+  const exportMapButton = useMemo(() => {
+    const key = "export-" + map.id;
+    return exportMap === undefined ? undefined : (
+      <OverlayTrigger key={key} placement="top" overlay={
+        <Tooltip id={key + "-tooltip"}>Export map</Tooltip>
+      }>
+        <Button variant="secondary" onClick={() => exportMap?.(map)}>
+          <FontAwesomeIcon icon={faDownload} color="white" />
+        </Button>
+      </OverlayTrigger>
+    );
+  }, [exportMap, map]);
 
   const deleteMapButton = useMemo(() => {
     const key = "delete-" + map.id;
@@ -118,14 +132,14 @@ function MapCard({ collapsing, adventures, map, cloneMap, deleteMap, pickImage }
       return undefined;
     }
 
-    const buttons = [pickImageButton, cloneMapButton, deleteMapButton]
+    const buttons = [pickImageButton, cloneMapButton, exportMapButton, deleteMapButton]
       .filter(b => b !== undefined);
     return buttons.length === 0 ? undefined : (
       <ButtonGroup>
         {buttons}
       </ButtonGroup>
     );
-  }, [cloneMapButton, deleteMapButton, pickImageButton, adventures, map, userContext]);
+  }, [cloneMapButton, exportMapButton, deleteMapButton, pickImageButton, adventures, map, userContext]);
 
   const content = useMemo(
     () => (
@@ -168,6 +182,7 @@ export interface IMapCardsProps {
   maps: IMapSummary[];
   createMap: (() => void) | undefined;
   cloneMap: ((map: IMapSummary) => void) | undefined;
+  exportMap: ((map: IMapSummary) => void) | undefined;
   deleteMap: ((map: IMapSummary) => void) | undefined;
   pickImage: ((map: IMapSummary) => void) | undefined;
 }
@@ -176,12 +191,13 @@ function MapCards(props: IMapCardsProps) {
   const [measureRef, bounds] = useMeasure();
   const collapsing = useMemo(() => bounds.width === 0 || bounds.width <= 400, [bounds.width]);
 
-  // don't offer the option to clone a map if we wouldn't offer the option of a new map
+  // don't offer the option to clone or export a map if we wouldn't offer the option of a new map
   const cloneMap = useMemo(() => props.showNewMapCard ? props.cloneMap : undefined, [props]);
+  const exportMap = useMemo(() => props.showNewMapCard ? props.exportMap : undefined, [props]);
   const cards = useMemo(() => {
     const cardList = [...props.maps.map(v => (
       <MapCard collapsing={collapsing} key={v.id} adventures={props.adventures} map={v}
-        cloneMap={cloneMap} deleteMap={props.deleteMap} pickImage={props.pickImage} />
+        cloneMap={cloneMap} exportMap={exportMap} deleteMap={props.deleteMap} pickImage={props.pickImage} />
     ))];
 
     if (props.showNewMapCard && props.createMap !== undefined) {
@@ -199,7 +215,7 @@ function MapCards(props: IMapCardsProps) {
         {cardList}
       </div>
     );
-  }, [props, cloneMap, collapsing]);
+  }, [props, cloneMap, exportMap, collapsing]);
 
   return (
     <div ref={measureRef}>

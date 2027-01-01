@@ -10,6 +10,7 @@ import type {
   IInvite,
   IInviteExpiryPolicy,
   IMap,
+  IMapExportFile,
   IMapOptions3D,
   IMe,
   IPlayer,
@@ -194,6 +195,19 @@ export class HonoApi implements IApi {
   ): Promise<string> {
     const { id } = await this.client.cloneMap(adventureId, mapId, name, description);
     return id;
+  }
+
+  async exportMap(adventureId: string, mapId: string): Promise<IMapExportFile> {
+    return await this.client.exportMap(adventureId, mapId);
+  }
+
+  async importMap(
+    adventureId: string,
+    file: unknown,
+    name: string,
+    description: string,
+  ): Promise<{ id: string; skipped: number }> {
+    return await this.client.importMap(adventureId, file, name, description);
   }
 
   async updateMap(

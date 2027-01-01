@@ -7,7 +7,7 @@ import MapEditorModal from './MapEditorModal';
 import { StatusContext } from './StatusContext';
 import { UserContext } from './UserContext';
 
-import { IMapSummary, IMap, IAdventureSummary } from '@wallandshadow/shared';
+import { IMapSummary, IMap, IAdventureSummary, mapExportFileName } from '@wallandshadow/shared';
 import { logError } from '../services/consoleLogger';
 
 import Button from 'react-bootstrap/Button';
@@ -55,6 +55,38 @@ function MapCollection({ adventures, maps, showNewMap, deleteMap, pickImage }: I
     setCloneSourceMap(m);
     setShowCloneMap(true);
   }, [setCloneSourceMap, setShowCloneMap]);
+
+  const handleExportMapClick = useCallback(async (m: IMapSummary) => {
+    if (api === undefined) {
+      return;
+    }
+
+    try {
+      const file = await api.exportMap(m.adventureId, m.id);
+      const blob = new Blob([JSON.stringify(file, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      try {
+        a.href = url;
+        a.download = mapExportFileName(file.map.name);
+        document.body.appendChild(a);
+        a.click();
+      } finally {
+        a.remove();
+        URL.revokeObjectURL(url);
+      }
+    } catch (e: unknown) {
+      logError('Failed to export map', e);
+      const message = (e instanceof Error ? e.message : String(e)) || 'Unexpected error';
+      toasts.next({
+        id: uuidv7(),
+        record: {
+          title: 'Error exporting map',
+          message,
+        },
+      });
+    }
+  }, [api, toasts]);
 
   const handleDeleteMapClick = useCallback((m: IMapSummary) => {
     setEditId(m.id);
@@ -115,6 +147,7 @@ function MapCollection({ adventures, maps, showNewMap, deleteMap, pickImage }: I
       <MapCards showNewMapCard={showNewMap} createMap={handleNewMapClick}
         adventures={adventures} maps={maps}
         cloneMap={canDeleteMap ? handleCloneMapClick : undefined}
+        exportMap={canDeleteMap ? handleExportMapClick : undefined}
         deleteMap={canDeleteMap ? handleDeleteMapClick : undefined}
         pickImage={pickImage} />
       <MapCloneModal show={showCloneMap} adventure={cloneAdventure} sourceMap={cloneSourceMap}
