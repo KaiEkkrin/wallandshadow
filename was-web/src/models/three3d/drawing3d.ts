@@ -18,18 +18,27 @@ import {
   type GridCoord3D,
   type GridFace3D,
   type IFace3D,
+  type ILight3D,
   type IMapOptions3D,
+  type LightAnchor3D,
   MapType,
   type TokenAnchor3D,
   type TokenSize3D,
   getTokenOccupiedCells3D,
+  lightAnchor3DString,
 } from '@wallandshadow/shared';
 
-import { hexColours } from '../featureColour';
+import {
+  getLightEmissionColor,
+  getLightFixtureColor,
+  hexColours,
+} from '../featureColour';
 import { CameraController3D } from './camera3d';
 import {
   clampStippleCorridorWidth,
+  DEFAULT_DISPLAY_SETTINGS_3D,
   type DisplaySettings3D,
+  type ShadowMapSize3D,
   type StippleMode3D,
 } from './displaySettings3d';
 import {
@@ -44,10 +53,13 @@ import {
 } from './geometryBuilder3d';
 import {
   HEX_RADIUS,
+  LIGHT_SHADOW_NEAR,
+  LIGHT_SPHERE_RADIUS,
   WALL_THICKNESS,
   type WorldPoint3D,
   cellCenterToWorld,
   floorFaceCenter,
+  getLight3DWorldPosition,
   getToken3DEyeWorldPosition,
   tokenAnchor3DToWorldBase,
   verticalFaceTransform,
@@ -58,8 +70,10 @@ import {
   isPointVisibleToAnyViewer,
 } from './gridDda3d';
 import {
+  MAX_LIGHTS,
   MAX_VIEWERS,
   type SandboxShaderUniforms,
+  createLightXrayMaterial,
   createSandboxMaterialBundle,
   createSandboxUniforms,
 } from './materials3d';
@@ -143,10 +157,17 @@ export interface Drawing3DPreviewToken {
   readonly valid: boolean;
 }
 
+export interface Drawing3DPreviewLight {
+  readonly anchor: LightAnchor3D;
+  readonly colour: number;
+  readonly valid: boolean;
+}
+
 export interface Drawing3DPreviewState {
   readonly walls?: readonly Drawing3DPreviewWall[];
   readonly floors?: readonly Drawing3DPreviewFloor[];
   readonly tokens?: readonly Drawing3DPreviewToken[];
+  readonly lights?: readonly Drawing3DPreviewLight[];
 }
 
 export interface Drawing3DNoteInput {
@@ -191,6 +212,8 @@ export interface Drawing3DSnapshot {
   readonly gridType: GridType3D;
   readonly options3d: IMapOptions3D;
   readonly faces: readonly IFace3D[];
+  readonly lights?: readonly ILight3D[];
+  readonly showLightXray?: boolean;
   readonly tokens: readonly Drawing3DTokenInput[];
   readonly notes: readonly Drawing3DNoteInput[];
   readonly activeY: number;
@@ -242,6 +265,72 @@ const OVERLAY_EPSILON_PX = 0.25;
 const MAX_VIEWER_LOS_DIST_SAMPLES = 1;
 const DEFAULT_LOS_DIM_FLOOR = 0.25;
 const FALLBACK_PALETTE_HEX = '#6b7280';
+const LIGHT_DISTANCE_SCALE = 1.4;
+const LIGHT_POINT_INTENSITY = 22;
+const LIGHT_SHADOW_BIAS = -0.00012;
+const LIGHT_SHADOW_NORMAL_BIAS = 0.005;
+const LIGHT_DECAY = 1.4;
+const LIGHT_XRAY_RENDER_ORDER = 100;
+const LIGHT_PREVIEW_RENDER_ORDER = 3;
+const LIGHT_PREVIEW_XRAY_RENDER_ORDER = 101;
+const LIGHT_SELECTION_MOVE_THRESHOLD_SQ = 0.05 * 0.05;
+const LIGHT_DIST_TIE_EPS = 1e-9;
+
+/**
+ * Resolves the TSL shader lighting/LoS uniform indices for the active `losMode`
+ * and whether any placed lights exist on the map.
+ */
+export function resolveLightingUniforms3D(
+  losMode: Drawing3DLosMode,
+  lightCount: number
+): { lightingMode: number; losMethod: number; losDimFloor: number } {
+  const hasLights = lightCount > 0;
+  if (losMode === 'all') {
+    return {
+      lightingMode: hasLights ? 1 : 0,
+      losMethod: hasLights ? 2 : 0,
+      losDimFloor: 0,
+    };
+  }
+  return {
+    lightingMode: hasLights ? 3 : 2,
+    losMethod: hasLights ? 2 : 0,
+    losDimFloor: losMode === 'dim' ? DEFAULT_LOS_DIM_FLOOR : 0,
+  };
+}
+
+/**
+ * Selects up to `maxActive` placed lights closest to `target`, breaking distance
+ * ties deterministically by `lightAnchor3DString`.
+ */
+export function selectActiveLights3D(
+  lights: readonly ILight3D[],
+  gridType: GridType3D,
+  target: WorldPoint3D,
+  maxActive: number
+): ILight3D[] {
+  if (maxActive <= 0 || lights.length === 0) {
+    return [];
+  }
+  const ranked = lights.map((light) => {
+    const pos = getLight3DWorldPosition(gridType, light.position);
+    const dx = pos.x - target.x;
+    const dy = pos.y - target.y;
+    const dz = pos.z - target.z;
+    return {
+      light,
+      distSq: dx * dx + dy * dy + dz * dz,
+      key: lightAnchor3DString(light.position),
+    };
+  });
+  ranked.sort((a, b) => {
+    if (Math.abs(a.distSq - b.distSq) > LIGHT_DIST_TIE_EPS) {
+      return a.distSq - b.distSq;
+    }
+    return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+  });
+  return ranked.slice(0, maxActive).map((entry) => entry.light);
+}
 
 // Reusable scratch objects (zero per-frame allocations)
 const SCRATCH_MATRIX = new THREE.Matrix4();
@@ -308,7 +397,8 @@ function hasActivePreview(preview: Drawing3DPreviewState | null | undefined): bo
   return (
     (preview.walls?.length ?? 0) > 0 ||
     (preview.floors?.length ?? 0) > 0 ||
-    (preview.tokens?.length ?? 0) > 0
+    (preview.tokens?.length ?? 0) > 0 ||
+    (preview.lights?.length ?? 0) > 0
   );
 }
 
@@ -564,6 +654,17 @@ interface PreviewFloorMeshPair {
   readonly mesh: THREE.InstancedMesh;
 }
 
+interface LightSlotState {
+  readonly light: THREE.PointLight;
+  anchorKey: string | null;
+  posX: number;
+  posY: number;
+  posZ: number;
+  distance: number;
+  shadowMapSize: ShadowMapSize3D;
+  bakedGeoVersion: number;
+}
+
 /**
  * Production Three.js WebGPU/WebGL2 + TSL 3D map renderer.
  * Strictly isolated from the 2D `src/models/three/` renderer stack.
@@ -618,6 +719,18 @@ export class Drawing3D {
   private _previewFloorPair: PreviewFloorMeshPair | null = null;
   private _previewTokenGroup: THREE.Group | null = null;
   private _previewTokenMaterials = new Map<string, MeshBasicNodeMaterial>();
+  private _previewLightMat: THREE.MeshBasicMaterial | null = null;
+  private _previewLightMesh: THREE.InstancedMesh | null = null;
+  private _previewLightXrayMesh: THREE.InstancedMesh | null = null;
+
+  private _geometryVersion = 0;
+  private _lightPool: LightSlotState[] = [];
+  private _lightSphereGeom: THREE.SphereGeometry | null = null;
+  private _lightXrayMaterial: MeshBasicNodeMaterial | null = null;
+  private _lightFixtureMesh: THREE.InstancedMesh | null = null;
+  private _lightXrayMesh: THREE.InstancedMesh | null = null;
+  private _lastLightsSignature = '';
+  private _lastLightSelectionTarget = new THREE.Vector3(NaN, NaN, NaN);
 
   private _selectionRingGeom: THREE.BufferGeometry | null = null;
   private _selectionRingMat: THREE.MeshBasicMaterial | null = null;
@@ -784,12 +897,16 @@ export class Drawing3D {
   }
 
   applyDisplaySettings(settings: DisplaySettings3D): void {
+    const prevShadowSize = this._displaySettings?.shadowMapSize;
     this._displaySettings = { ...settings };
     if (this._uniforms) {
       this._uniforms.uStippleMode.value = stippleMode3DToIndex(settings.stippleMode);
       this._uniforms.uStippleWidth.value = clampStippleCorridorWidth(
         settings.stippleCorridorWidth
       );
+    }
+    if (prevShadowSize !== settings.shadowMapSize && this._snapshot && this._scene && !this._disposed) {
+      this._syncLights(this._snapshot);
     }
     if (this._rendererCore && this._scene && !this._disposed) {
       this._rendererCore.setDisplayOptions(
@@ -954,6 +1071,15 @@ export class Drawing3D {
     this._disposeSelectionRingResources();
     this._disposeErrorFlashRingResources();
 
+    if (this._lightXrayMaterial) {
+      this._lightXrayMaterial.dispose();
+      this._lightXrayMaterial = null;
+    }
+    if (this._lightSphereGeom) {
+      this._lightSphereGeom.dispose();
+      this._lightSphereGeom = null;
+    }
+
     if (this._templates) {
       disposeTokenTemplate(this._templates['pawn-glb']);
       disposeTokenTemplate(this._templates.sentinel);
@@ -1071,6 +1197,7 @@ export class Drawing3D {
     this._rebuildExplicitGeometryIfNeeded(snapshot, needsOccRebuild);
     this._rebuildDefaultFloorMeshIfNeeded(snapshot, needsFloorWindowRecenter || needsOccRebuild);
     this._syncViewerAndDisplayUniforms(snapshot);
+    this._syncLights(snapshot);
     this._rebuildTokensAndNotes(snapshot);
     this._rebuildPreviews(snapshot);
     this._syncActiveGrid(snapshot.gridType, snapshot.showActiveYGrid ?? true);
@@ -1250,6 +1377,7 @@ export class Drawing3D {
     this._lastExplicitGeomSignature = nextSig;
 
     this._clearExplicitGeometries();
+    this._geometryVersion++;
     if (solidPlacements.length === 0) return;
 
     // Visual-only OccupancyGrid3D (defaultFloor=false) spanning the bounding box of placed
@@ -1378,6 +1506,9 @@ export class Drawing3D {
     if (!scene || !materials) return;
 
     if (!snapshot.options3d.defaultFloor) {
+      if (this._defaultFloorMesh !== null) {
+        this._geometryVersion++;
+      }
       this._disposeDefaultFloorMesh();
       return;
     }
@@ -1397,6 +1528,7 @@ export class Drawing3D {
       return;
     }
     this._lastDefaultFloorSignature = sig;
+    this._geometryVersion++;
 
     const hexCells =
       snapshot.gridType === 'hex3d'
@@ -1521,20 +1653,13 @@ export class Drawing3D {
     const uniforms = this._uniforms;
     if (!uniforms) return;
 
+    const lightCount = snapshot.lights?.length ?? 0;
+    const resolved = resolveLightingUniforms3D(snapshot.losMode, lightCount);
     uniforms.uStyleMode.value = 0; // diorama
-    uniforms.uLosMethod.value = 0; // grid-dda
+    uniforms.uLightingMode.value = resolved.lightingMode;
+    uniforms.uLosMethod.value = resolved.losMethod;
+    uniforms.uLosDimFloor.value = resolved.losDimFloor;
     uniforms.uSoftMode.value = 0; // octahedral-pcss
-
-    if (snapshot.losMode === 'all') {
-      uniforms.uLightingMode.value = 0; // see-everything
-      uniforms.uLosDimFloor.value = 0.0;
-    } else if (snapshot.losMode === 'dim') {
-      uniforms.uLightingMode.value = 2; // los-only with dimmed owner floor
-      uniforms.uLosDimFloor.value = DEFAULT_LOS_DIM_FLOOR;
-    } else {
-      uniforms.uLightingMode.value = 2; // los-only pitch black umbra
-      uniforms.uLosDimFloor.value = 0.0;
-    }
 
     if (this._displaySettings) {
       uniforms.uStippleMode.value = stippleMode3DToIndex(this._displaySettings.stippleMode);
@@ -1577,6 +1702,316 @@ export class Drawing3D {
     if (this._scene && this._scene.background instanceof THREE.Color) {
       this._scene.background.set(resolveSceneBackgroundHex3D(snapshot.losMode));
     }
+  }
+
+  private _ensureLightSphereGeom(): THREE.SphereGeometry {
+    if (!this._lightSphereGeom) {
+      this._lightSphereGeom = new THREE.SphereGeometry(LIGHT_SPHERE_RADIUS, 16, 12);
+    }
+    return this._lightSphereGeom;
+  }
+
+  private _ensureLightXrayMaterial(): MeshBasicNodeMaterial {
+    if (!this._lightXrayMaterial) {
+      this._lightXrayMaterial = createLightXrayMaterial();
+    }
+    return this._lightXrayMaterial;
+  }
+
+  private _getMaxShadowCastingLights(): number {
+    return Math.min(MAX_LIGHTS, this._rendererCore?.maxShadowCastingLights ?? 8);
+  }
+
+  private _ensureLightPool(shadowMapSize: ShadowMapSize3D): void {
+    const scene = this._scene;
+    if (!scene || this._lightPool.length > 0) return;
+
+    const maxShadowCastingLights = this._getMaxShadowCastingLights();
+    for (let i = 0; i < MAX_LIGHTS; i++) {
+      const pl = new THREE.PointLight(0xffffff, 0, 18, LIGHT_DECAY);
+      pl.castShadow = i < maxShadowCastingLights;
+      pl.shadow.mapSize.set(shadowMapSize, shadowMapSize);
+      pl.shadow.bias = LIGHT_SHADOW_BIAS;
+      pl.shadow.normalBias = LIGHT_SHADOW_NORMAL_BIAS;
+      pl.shadow.camera.near = LIGHT_SHADOW_NEAR;
+      pl.shadow.camera.far = 22;
+      pl.shadow.autoUpdate = false;
+      pl.shadow.needsUpdate = false;
+      pl.visible = false;
+      scene.add(pl);
+      this._lightPool.push({
+        light: pl,
+        anchorKey: null,
+        posX: NaN,
+        posY: NaN,
+        posZ: NaN,
+        distance: NaN,
+        shadowMapSize,
+        bakedGeoVersion: -1,
+      });
+    }
+  }
+
+  private _assignLightsToSlotRange(
+    gridType: GridType3D,
+    tierLights: readonly ILight3D[],
+    startIdx: number,
+    endIdx: number,
+    shadowMapSize: ShadowMapSize3D
+  ): void {
+    const remaining = new Map<string, ILight3D>();
+    for (let i = 0; i < tierLights.length; i++) {
+      const l = tierLights[i];
+      remaining.set(lightAnchor3DString(l.position), l);
+    }
+
+    // Pass 1: keep already-assigned lights in their existing slots to avoid spurious shadow re-bakes.
+    const freeSlots: LightSlotState[] = [];
+    const activeEntries: { slot: LightSlotState; light: ILight3D; key: string }[] = [];
+    for (let i = startIdx; i < endIdx; i++) {
+      const slot = this._lightPool[i];
+      if (slot.anchorKey !== null && remaining.has(slot.anchorKey)) {
+        const light = remaining.get(slot.anchorKey)!;
+        remaining.delete(slot.anchorKey);
+        activeEntries.push({ slot, light, key: slot.anchorKey });
+      } else {
+        freeSlots.push(slot);
+      }
+    }
+
+    // Pass 2: assign newly active lights to free slots; deactivate unused slots.
+    let freeIdx = 0;
+    for (const [key, light] of remaining) {
+      if (freeIdx >= freeSlots.length) break;
+      activeEntries.push({ slot: freeSlots[freeIdx++], light, key });
+    }
+    for (let i = freeIdx; i < freeSlots.length; i++) {
+      const slot = freeSlots[i];
+      slot.light.visible = false;
+      slot.light.intensity = 0;
+      slot.anchorKey = null;
+    }
+
+    for (const { slot, light, key } of activeEntries) {
+      const pl = slot.light;
+      const worldPos = getLight3DWorldPosition(gridType, light.position);
+      const nextDist = light.radius * LIGHT_DISTANCE_SCALE;
+      const sizeChanged = slot.shadowMapSize !== shadowMapSize;
+      const posChanged =
+        Math.abs(slot.posX - worldPos.x) > 1e-5 ||
+        Math.abs(slot.posY - worldPos.y) > 1e-5 ||
+        Math.abs(slot.posZ - worldPos.z) > 1e-5;
+      const distChanged = Math.abs(slot.distance - nextDist) > 1e-5;
+      const slotChanged = !pl.visible || slot.anchorKey !== key;
+      const geoDirty = slot.bakedGeoVersion !== this._geometryVersion;
+
+      if (sizeChanged) {
+        pl.shadow.mapSize.set(shadowMapSize, shadowMapSize);
+        slot.shadowMapSize = shadowMapSize;
+      }
+      if (distChanged) {
+        pl.distance = nextDist;
+        pl.shadow.camera.far = Math.max(LIGHT_SHADOW_NEAR + 0.5, nextDist);
+        pl.shadow.camera.updateProjectionMatrix();
+        slot.distance = nextDist;
+      }
+      if (posChanged) {
+        pl.position.set(worldPos.x, worldPos.y, worldPos.z);
+        slot.posX = worldPos.x;
+        slot.posY = worldPos.y;
+        slot.posZ = worldPos.z;
+      }
+
+      getLightEmissionColor(light.colour, pl.color);
+      pl.intensity = LIGHT_POINT_INTENSITY;
+      pl.visible = true;
+      slot.anchorKey = key;
+
+      if (pl.castShadow && (slotChanged || sizeChanged || posChanged || distChanged || geoDirty)) {
+        pl.shadow.needsUpdate = true;
+        slot.bakedGeoVersion = this._geometryVersion;
+      }
+    }
+  }
+
+  private _syncLights(snapshot: Drawing3DSnapshot): void {
+    const scene = this._scene;
+    const materials = this._materials;
+    if (!scene || !materials) return;
+
+    const lights = snapshot.lights ?? [];
+    const shadowMapSize: ShadowMapSize3D =
+      this._displaySettings?.shadowMapSize ?? DEFAULT_DISPLAY_SETTINGS_3D.shadowMapSize;
+    const maxShadowCastingLights = this._getMaxShadowCastingLights();
+
+    if (this._uniforms) {
+      this._uniforms.uLightCount.value = Math.min(MAX_LIGHTS, lights.length);
+    }
+
+    if (lights.length === 0) {
+      for (let i = 0; i < this._lightPool.length; i++) {
+        const slot = this._lightPool[i];
+        slot.light.visible = false;
+        slot.light.intensity = 0;
+        slot.anchorKey = null;
+      }
+      if (this._lightFixtureMesh) {
+        this._lightFixtureMesh.visible = false;
+        this._lightFixtureMesh.count = 0;
+      }
+      if (this._lightXrayMesh) {
+        this._lightXrayMesh.visible = false;
+        this._lightXrayMesh.count = 0;
+      }
+      this._lastLightsSignature = '';
+      this._lastLightSelectionTarget.set(NaN, NaN, NaN);
+      return;
+    }
+
+    this._ensureLightPool(shadowMapSize);
+
+    const camTarget = this._cameraController.target;
+    this._lastLightSelectionTarget.copy(camTarget);
+
+    const activeLights =
+      lights.length <= maxShadowCastingLights
+        ? lights
+        : selectActiveLights3D(
+            lights,
+            snapshot.gridType,
+            { x: camTarget.x, y: camTarget.y, z: camTarget.z },
+            MAX_LIGHTS
+          );
+    const shadowTier = activeLights.slice(0, maxShadowCastingLights);
+    const unshadowedTier = activeLights.slice(maxShadowCastingLights);
+
+    this._assignLightsToSlotRange(
+      snapshot.gridType,
+      shadowTier,
+      0,
+      Math.min(maxShadowCastingLights, this._lightPool.length),
+      shadowMapSize
+    );
+    this._assignLightsToSlotRange(
+      snapshot.gridType,
+      unshadowedTier,
+      Math.min(maxShadowCastingLights, this._lightPool.length),
+      this._lightPool.length,
+      shadowMapSize
+    );
+
+    if (this._uniforms) {
+      const lightPosArr = this._uniforms.uLightPos.array;
+      const lightColArr = this._uniforms.uLightColorRadius.array;
+      for (let i = 0; i < activeLights.length; i++) {
+        const l = activeLights[i];
+        const pos = getLight3DWorldPosition(snapshot.gridType, l.position);
+        const posSlot = lightPosArr?.[i];
+        if (posSlot instanceof THREE.Vector3) {
+          posSlot.set(pos.x, pos.y, pos.z);
+        }
+        const colSlot = lightColArr?.[i];
+        if (colSlot instanceof THREE.Vector4) {
+          getLightEmissionColor(l.colour, SCRATCH_COLOR);
+          colSlot.set(SCRATCH_COLOR.r, SCRATCH_COLOR.g, SCRATCH_COLOR.b, l.radius);
+        }
+      }
+    }
+
+    // Build / update instanced fixture spheres & GreaterDepth X-ray spheres
+    let recreated = false;
+    if (!this._lightFixtureMesh || this._lightFixtureMesh.instanceMatrix.count < lights.length) {
+      if (this._lightFixtureMesh) {
+        this._lightFixtureMesh.removeFromParent();
+        this._lightFixtureMesh.dispose();
+      }
+      const cap = Math.max(MAX_LIGHTS, lights.length);
+      const mesh = new THREE.InstancedMesh(
+        this._ensureLightSphereGeom(),
+        materials.lightFixtureMaterial,
+        cap
+      );
+      mesh.castShadow = false;
+      mesh.receiveShadow = false;
+      mesh.frustumCulled = false;
+      scene.add(mesh);
+      this._lightFixtureMesh = mesh;
+      recreated = true;
+    }
+
+    if (!this._lightXrayMesh || this._lightXrayMesh.instanceMatrix.count < lights.length) {
+      if (this._lightXrayMesh) {
+        this._lightXrayMesh.removeFromParent();
+        this._lightXrayMesh.dispose();
+      }
+      const cap = Math.max(MAX_LIGHTS, lights.length);
+      const xrayMesh = new THREE.InstancedMesh(
+        this._ensureLightSphereGeom(),
+        this._ensureLightXrayMaterial(),
+        cap
+      );
+      xrayMesh.castShadow = false;
+      xrayMesh.receiveShadow = false;
+      xrayMesh.frustumCulled = false;
+      xrayMesh.renderOrder = LIGHT_XRAY_RENDER_ORDER;
+      scene.add(xrayMesh);
+      this._lightXrayMesh = xrayMesh;
+      recreated = true;
+    }
+
+    const sigParts: string[] = [snapshot.gridType];
+    for (let i = 0; i < lights.length; i++) {
+      const l = lights[i];
+      sigParts.push(`${lightAnchor3DString(l.position)}:${l.colour}`);
+    }
+    const nextSig = sigParts.join('|');
+
+    if (recreated || nextSig !== this._lastLightsSignature) {
+      this._lastLightsSignature = nextSig;
+      SCRATCH_QUAT.identity();
+      SCRATCH_SCALE.set(1, 1, 1);
+      for (let i = 0; i < lights.length; i++) {
+        const l = lights[i];
+        const pos = getLight3DWorldPosition(snapshot.gridType, l.position);
+        SCRATCH_POS.set(pos.x, pos.y, pos.z);
+        SCRATCH_MATRIX.compose(SCRATCH_POS, SCRATCH_QUAT, SCRATCH_SCALE);
+        this._lightFixtureMesh.setMatrixAt(i, SCRATCH_MATRIX);
+        this._lightXrayMesh.setMatrixAt(i, SCRATCH_MATRIX);
+        getLightFixtureColor(l.colour, SCRATCH_COLOR);
+        this._lightFixtureMesh.setColorAt(i, SCRATCH_COLOR);
+        this._lightXrayMesh.setColorAt(i, SCRATCH_COLOR);
+      }
+      this._lightFixtureMesh.count = lights.length;
+      this._lightFixtureMesh.instanceMatrix.needsUpdate = true;
+      if (this._lightFixtureMesh.instanceColor) {
+        this._lightFixtureMesh.instanceColor.needsUpdate = true;
+      }
+      this._lightXrayMesh.count = lights.length;
+      this._lightXrayMesh.instanceMatrix.needsUpdate = true;
+      if (this._lightXrayMesh.instanceColor) {
+        this._lightXrayMesh.instanceColor.needsUpdate = true;
+      }
+    }
+
+    this._lightFixtureMesh.visible = true;
+    this._lightXrayMesh.visible = Boolean(snapshot.showLightXray && lights.length > 0);
+  }
+
+  private _maybeRefreshActiveLights(): void {
+    const snapshot = this._snapshot;
+    if (!snapshot?.lights || snapshot.lights.length <= this._getMaxShadowCastingLights()) {
+      return;
+    }
+    const t = this._cameraController.target;
+    const prev = this._lastLightSelectionTarget;
+    if (
+      !Number.isNaN(prev.x) &&
+      (t.x - prev.x) ** 2 + (t.y - prev.y) ** 2 + (t.z - prev.z) ** 2 <
+        LIGHT_SELECTION_MOVE_THRESHOLD_SQ
+    ) {
+      return;
+    }
+    this._syncLights(snapshot);
   }
 
   private _rebuildTokensAndNotes(snapshot: Drawing3DSnapshot): void {
@@ -1754,6 +2189,7 @@ export class Drawing3D {
     const walls: Drawing3DPreviewWall[] = [];
     const floors: Drawing3DPreviewFloor[] = [];
     const tokens: Drawing3DPreviewToken[] = [];
+    const lights: Drawing3DPreviewLight[] = [];
 
     for (const src of [snapshot.hoverPreview, snapshot.dragPreview]) {
       if (!src) continue;
@@ -1772,12 +2208,15 @@ export class Drawing3D {
       }
       if (src.floors) floors.push(...src.floors);
       if (src.tokens) tokens.push(...src.tokens);
+      if (src.lights) lights.push(...src.lights);
     }
 
-    if (walls.length === 0 && floors.length === 0 && tokens.length === 0) {
+    if (walls.length === 0 && floors.length === 0 && tokens.length === 0 && lights.length === 0) {
       if (this._previewWallMesh) this._previewWallMesh.visible = false;
       if (this._previewFloorPair) this._previewFloorPair.mesh.visible = false;
       if (this._previewTokenGroup) this._previewTokenGroup.clear();
+      if (this._previewLightMesh) this._previewLightMesh.visible = false;
+      if (this._previewLightXrayMesh) this._previewLightXrayMesh.visible = false;
       return;
     }
 
@@ -1915,6 +2354,85 @@ export class Drawing3D {
         this._previewTokenGroup.add(group);
       }
     }
+
+    // 4. Preview light spheres + GreaterDepth X-ray spheres (for Shift-flipped far-side placement)
+    if (lights.length > 0) {
+      if (!this._previewLightMat) {
+        this._previewLightMat = new THREE.MeshBasicMaterial({
+          transparent: true,
+          opacity: 0.92,
+          depthWrite: false,
+        });
+      }
+      if (!this._previewLightMesh || this._previewLightMesh.instanceMatrix.count < lights.length) {
+        if (this._previewLightMesh) {
+          this._previewLightMesh.removeFromParent();
+          this._previewLightMesh.dispose();
+        }
+        const cap = Math.max(4, lights.length);
+        const mesh = new THREE.InstancedMesh(
+          this._ensureLightSphereGeom(),
+          this._previewLightMat,
+          cap
+        );
+        mesh.frustumCulled = false;
+        mesh.renderOrder = LIGHT_PREVIEW_RENDER_ORDER;
+        previewGroup.add(mesh);
+        this._previewLightMesh = mesh;
+      }
+      if (
+        !this._previewLightXrayMesh ||
+        this._previewLightXrayMesh.instanceMatrix.count < lights.length
+      ) {
+        if (this._previewLightXrayMesh) {
+          this._previewLightXrayMesh.removeFromParent();
+          this._previewLightXrayMesh.dispose();
+        }
+        const cap = Math.max(4, lights.length);
+        const xrayMesh = new THREE.InstancedMesh(
+          this._ensureLightSphereGeom(),
+          this._ensureLightXrayMaterial(),
+          cap
+        );
+        xrayMesh.frustumCulled = false;
+        xrayMesh.renderOrder = LIGHT_PREVIEW_XRAY_RENDER_ORDER;
+        previewGroup.add(xrayMesh);
+        this._previewLightXrayMesh = xrayMesh;
+      }
+
+      SCRATCH_QUAT.identity();
+      SCRATCH_SCALE.set(1, 1, 1);
+      for (let i = 0; i < lights.length; i++) {
+        const l = lights[i];
+        const pos = getLight3DWorldPosition(snapshot.gridType, l.anchor);
+        SCRATCH_POS.set(pos.x, pos.y, pos.z);
+        SCRATCH_MATRIX.compose(SCRATCH_POS, SCRATCH_QUAT, SCRATCH_SCALE);
+        this._previewLightMesh.setMatrixAt(i, SCRATCH_MATRIX);
+        this._previewLightXrayMesh.setMatrixAt(i, SCRATCH_MATRIX);
+        if (l.valid) {
+          getLightFixtureColor(l.colour, SCRATCH_COLOR);
+        } else {
+          SCRATCH_COLOR.set(INVALID_PREVIEW_HEX);
+        }
+        this._previewLightMesh.setColorAt(i, SCRATCH_COLOR);
+        this._previewLightXrayMesh.setColorAt(i, SCRATCH_COLOR);
+      }
+      this._previewLightMesh.count = lights.length;
+      this._previewLightMesh.visible = true;
+      this._previewLightMesh.instanceMatrix.needsUpdate = true;
+      if (this._previewLightMesh.instanceColor) {
+        this._previewLightMesh.instanceColor.needsUpdate = true;
+      }
+      this._previewLightXrayMesh.count = lights.length;
+      this._previewLightXrayMesh.visible = true;
+      this._previewLightXrayMesh.instanceMatrix.needsUpdate = true;
+      if (this._previewLightXrayMesh.instanceColor) {
+        this._previewLightXrayMesh.instanceColor.needsUpdate = true;
+      }
+    } else {
+      if (this._previewLightMesh) this._previewLightMesh.visible = false;
+      if (this._previewLightXrayMesh) this._previewLightXrayMesh.visible = false;
+    }
   }
 
   private _syncActiveGrid(gridType: GridType3D, visible: boolean): void {
@@ -2002,7 +2520,10 @@ export class Drawing3D {
       );
       this._rebuildDefaultFloorMeshIfNeeded(snapshot, true);
       this._rebuildExplicitGeometryIfNeeded(snapshot, false);
+      this._syncLights(snapshot);
+      return;
     }
+    this._maybeRefreshActiveLights();
   }
 
   private _bakeOctahedralAtlasIfNeeded(): void {
@@ -2333,6 +2854,20 @@ export class Drawing3D {
       this._previewTokenGroup.removeFromParent();
       this._previewTokenGroup = null;
     }
+    if (this._previewLightMesh) {
+      this._previewLightMesh.removeFromParent();
+      this._previewLightMesh.dispose();
+      this._previewLightMesh = null;
+    }
+    if (this._previewLightXrayMesh) {
+      this._previewLightXrayMesh.removeFromParent();
+      this._previewLightXrayMesh.dispose();
+      this._previewLightXrayMesh = null;
+    }
+    if (this._previewLightMat) {
+      this._previewLightMat.dispose();
+      this._previewLightMat = null;
+    }
     for (const mat of this._previewTokenMaterials.values()) {
       mat.dispose();
     }
@@ -2343,10 +2878,31 @@ export class Drawing3D {
     }
   }
 
+  private _disposeLightResources(): void {
+    for (const slot of this._lightPool) {
+      slot.light.removeFromParent();
+      slot.light.dispose();
+    }
+    this._lightPool = [];
+    if (this._lightFixtureMesh) {
+      this._lightFixtureMesh.removeFromParent();
+      this._lightFixtureMesh.dispose();
+      this._lightFixtureMesh = null;
+    }
+    if (this._lightXrayMesh) {
+      this._lightXrayMesh.removeFromParent();
+      this._lightXrayMesh.dispose();
+      this._lightXrayMesh = null;
+    }
+    this._lastLightsSignature = '';
+    this._lastLightSelectionTarget.set(NaN, NaN, NaN);
+  }
+
   private _disposeSceneBindings(): void {
     this._rendererCore?.disposePipeline();
     this._clearExplicitGeometries();
     this._disposeDefaultFloorMesh();
+    this._disposeLightResources();
 
     if (this._tokenGroup) {
       this._tokenGroup.clear();

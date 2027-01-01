@@ -167,6 +167,7 @@ export class RendererCore3D {
 
   private _activeBackend: 'webgpu' | 'webgl2' | 'unknown' = 'unknown';
   private _maxShadowCasters = DEFAULT_MAX_SHADOW_CASTERS;
+  private _negotiatedMinStageBindings = 0;
   private _renderScale: RenderScaleMode = '100';
   private _upscaler: UpscalerMode = 'bilinear';
   private _diagnostics: AdapterDiagnostics = createInitialDiagnostics('webgpu');
@@ -196,6 +197,18 @@ export class RendererCore3D {
     return this._maxShadowCasters;
   }
 
+  /**
+   * Shadow-casting PointLight cap for `Drawing3D`: allows up to `MAX_LIGHTS` (16) on WebGPU
+   * when both sampled textures and samplers per stage negotiated >= 24; caps at 8 on WebGL2
+   * and strict-16 drivers to avoid texture-unit overflow.
+   */
+  get maxShadowCastingLights(): number {
+    if (this._activeBackend === 'webgpu' && this._negotiatedMinStageBindings >= 24) {
+      return Math.min(MAX_LIGHTS, this._maxShadowCasters);
+    }
+    return Math.min(8, this._maxShadowCasters);
+  }
+
   get diagnostics(): AdapterDiagnostics {
     return this._diagnostics;
   }
@@ -223,6 +236,7 @@ export class RendererCore3D {
     let forceWebGL = options.backend === 'webgl2';
     let requiredLimits: Record<string, number> | undefined;
     let maxShadowCasters = DEFAULT_MAX_SHADOW_CASTERS;
+    let negotiatedMinStageBindings = 0;
 
     if (!forceWebGL) {
       const probe = await this._probeWebGpuLimits();
@@ -232,6 +246,7 @@ export class RendererCore3D {
       if (probe.available) {
         requiredLimits = probe.requiredLimits;
         maxShadowCasters = probe.maxShadowCasters;
+        negotiatedMinStageBindings = probe.negotiatedMinStageBindings;
       } else if (options.backend === 'auto') {
         forceWebGL = true;
         maxShadowCasters = probeWebGl2MaxShadowCasters();
@@ -255,6 +270,7 @@ export class RendererCore3D {
         console.warn('WebGPU renderer init failed; falling back to WebGL2:', err);
         usedForceWebGL = true;
         maxShadowCasters = probeWebGl2MaxShadowCasters();
+        negotiatedMinStageBindings = 0;
         renderer = this._constructConfiguredRenderer(true, undefined);
         try {
           await renderer.init();
@@ -286,6 +302,7 @@ export class RendererCore3D {
 
     this._renderer = renderer;
     this._maxShadowCasters = maxShadowCasters;
+    this._negotiatedMinStageBindings = negotiatedMinStageBindings;
     this._activeBackend = detectActiveBackend(renderer, usedForceWebGL);
     this._syncRenderResolutionAndPipeline(options.scene, options.camera);
 
@@ -452,19 +469,29 @@ export class RendererCore3D {
     available: boolean;
     requiredLimits?: Record<string, number>;
     maxShadowCasters: number;
+    negotiatedMinStageBindings: number;
   }> {
     if (typeof navigator === 'undefined' || !('gpu' in navigator) || !navigator.gpu) {
-      return { available: false, maxShadowCasters: DEFAULT_MAX_SHADOW_CASTERS };
+      return {
+        available: false,
+        maxShadowCasters: DEFAULT_MAX_SHADOW_CASTERS,
+        negotiatedMinStageBindings: 0,
+      };
     }
     try {
       const adapter = await navigator.gpu.requestAdapter();
       if (!adapter) {
-        return { available: false, maxShadowCasters: DEFAULT_MAX_SHADOW_CASTERS };
+        return {
+          available: false,
+          maxShadowCasters: DEFAULT_MAX_SHADOW_CASTERS,
+          negotiatedMinStageBindings: 0,
+        };
       }
       const maxTex = Math.min(32, adapter.limits.maxSampledTexturesPerShaderStage);
       const maxSamp = Math.min(32, adapter.limits.maxSamplersPerShaderStage);
+      const negotiatedMinStageBindings = Math.min(maxTex, maxSamp);
       // Reserve 4 bindings for occupancy texture + internal renderer textures
-      const maxShadowCasters = Math.min(MAX_LIGHTS, Math.max(0, Math.min(maxTex, maxSamp) - 4));
+      const maxShadowCasters = Math.min(MAX_LIGHTS, Math.max(0, negotiatedMinStageBindings - 4));
       return {
         available: true,
         requiredLimits: {
@@ -472,10 +499,15 @@ export class RendererCore3D {
           maxSamplersPerShaderStage: maxSamp,
         },
         maxShadowCasters,
+        negotiatedMinStageBindings,
       };
     } catch (err) {
       console.warn('Failed to request WebGPU adapter limits:', err);
-      return { available: false, maxShadowCasters: DEFAULT_MAX_SHADOW_CASTERS };
+      return {
+        available: false,
+        maxShadowCasters: DEFAULT_MAX_SHADOW_CASTERS,
+        negotiatedMinStageBindings: 0,
+      };
     }
   }
 
@@ -553,5 +585,6 @@ export class RendererCore3D {
     }
     this._activeBackend = 'unknown';
     this._maxShadowCasters = DEFAULT_MAX_SHADOW_CASTERS;
+    this._negotiatedMinStageBindings = 0;
   }
 }
