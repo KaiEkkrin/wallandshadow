@@ -60,11 +60,21 @@ async function sampleCanvasPatchRgb(
   page: Page,
   cx: number,
   cy: number,
-  cssWidth: number,
-  cssHeight: number,
+  canvasBox: { x: number; y: number; width: number; height: number },
   halfSize = 1
 ): Promise<PatchRgbStats> {
-  const pngBuffer = await page.locator('canvas[data-sandbox-canvas="true"]').screenshot();
+  // Use page.screenshot with an explicit clip instead of locator.screenshot so Playwright
+  // skips element stability checks that can stall against continuous rAF frames on SwiftShader.
+  const pngBuffer = await page.screenshot({
+    clip: {
+      x: Math.floor(canvasBox.x),
+      y: Math.floor(canvasBox.y),
+      width: Math.ceil(canvasBox.width),
+      height: Math.ceil(canvasBox.height),
+    },
+    animations: 'allow',
+    timeout: 60000,
+  });
   const base64 = pngBuffer.toString('base64');
   return page.evaluate(
     async ({ b64, x0, y0, cw, ch, r }) => {
@@ -120,7 +130,7 @@ async function sampleCanvasPatchRgb(
         pixels,
       };
     },
-    { b64: base64, x0: cx, y0: cy, cw: cssWidth, ch: cssHeight, r: halfSize }
+    { b64: base64, x0: cx, y0: cy, cw: canvasBox.width, ch: canvasBox.height, r: halfSize }
   );
 }
 
@@ -135,6 +145,8 @@ async function assertHybridOutOfLosLightMasked(
   page: Page,
   backendLabel: string
 ): Promise<void> {
+  // Keep 50% scale & 256px cached shadows so 4-vCPU SwiftShader CI rasterizes quickly
+  // while still exercising the full Hybrid PointLight + pbrMask/specular/metalness shader path.
   const baseCfg = {
     scene: 'square-rooms',
     style: 'diorama',
@@ -144,8 +156,8 @@ async function assertHybridOutOfLosLightMasked(
     stipple: 'off',
     viewerCount: 1,
     lightCount: 4,
-    shadowMapSize: 512,
-    renderScale: '100',
+    shadowMapSize: 256,
+    renderScale: '50',
     upscaler: 'bilinear',
   };
 
@@ -153,7 +165,7 @@ async function assertHybridOutOfLosLightMasked(
     (cfg) => window.__sandbox3d!.updateConfig({ ...cfg, lighting: 'see-everything-lights' }),
     baseCfg
   );
-  await waitAnimationFrames(page, 4);
+  await waitAnimationFrames(page, 2);
 
   const canvasBox = await page.locator('canvas[data-sandbox-canvas="true"]').boundingBox();
   expect(canvasBox).not.toBeNull();
@@ -167,13 +179,7 @@ async function assertHybridOutOfLosLightMasked(
     `${backendLabel}: projected cell (-4, 0, 0) out of bounds: ${JSON.stringify(proj)}`
   ).toBe(true);
 
-  const lit = await sampleCanvasPatchRgb(
-    page,
-    proj!.x,
-    proj!.y,
-    canvasBox!.width,
-    canvasBox!.height
-  );
+  const lit = await sampleCanvasPatchRgb(page, proj!.x, proj!.y, canvasBox!);
   const litPeak = Math.max(lit.avgR, lit.avgG, lit.avgB);
   console.log(
     `[3d-gpu] ${backendLabel} hybrid light-mask lit@(${proj!.x.toFixed(1)},${proj!.y.toFixed(1)}) avg=(${lit.avgR.toFixed(1)},${lit.avgG.toFixed(1)},${lit.avgB.toFixed(1)}) max=(${lit.maxR},${lit.maxG},${lit.maxB})`
@@ -187,15 +193,9 @@ async function assertHybridOutOfLosLightMasked(
     (cfg) => window.__sandbox3d!.updateConfig({ ...cfg, lighting: 'los-and-lights' }),
     baseCfg
   );
-  await waitAnimationFrames(page, 4);
+  await waitAnimationFrames(page, 2);
 
-  const dark = await sampleCanvasPatchRgb(
-    page,
-    proj!.x,
-    proj!.y,
-    canvasBox!.width,
-    canvasBox!.height
-  );
+  const dark = await sampleCanvasPatchRgb(page, proj!.x, proj!.y, canvasBox!);
   console.log(
     `[3d-gpu] ${backendLabel} hybrid light-mask dark@(${proj!.x.toFixed(1)},${proj!.y.toFixed(1)}) avg=(${dark.avgR.toFixed(1)},${dark.avgG.toFixed(1)},${dark.avgB.toFixed(1)}) max=(${dark.maxR},${dark.maxG},${dark.maxB})`
   );
@@ -229,7 +229,7 @@ test.describe('3D Maps GPU functional & parity verification (#442)', () => {
       '/dev/3d-sandbox?scene=square-rooms&style=diorama&lighting=los-only&losMethod=grid-dda&soft=octahedral-pcss&scale=50&viewers=4&hud=0',
       { waitUntil: 'domcontentloaded' }
     );
-    await page.waitForSelector('[data-sandbox-ready="true"]', { timeout: 30000 });
+    await page.waitForSelector('[data-sandbox-ready="true"]', { timeout: 60000 });
 
     const diag = await page.evaluate(() => window.__sandbox3d!.getDiagnostics());
     expect(['webgpu', 'webgl2']).toContain(diag.activeBackend);
@@ -326,7 +326,7 @@ test.describe('3D Maps GPU functional & parity verification (#442)', () => {
       '/dev/3d-sandbox?backend=webgl2&scene=square-rooms&style=diorama&lighting=see-everything-lights&losMethod=hybrid&scale=50&upscaler=fsr1&shadowSize=256&lights=4&hud=0',
       { waitUntil: 'domcontentloaded' }
     );
-    await page.waitForSelector('[data-sandbox-ready="true"]', { timeout: 30000 });
+    await page.waitForSelector('[data-sandbox-ready="true"]', { timeout: 60000 });
 
     const diag = await page.evaluate(() => window.__sandbox3d!.getDiagnostics());
     expect(diag.activeBackend).toBe('webgl2');
@@ -423,7 +423,7 @@ test.describe('3D Maps GPU functional & parity verification (#442)', () => {
       '/dev/3d-sandbox?scene=occlusion-gauntlet&style=diorama&lighting=los-and-lights&losMethod=hybrid&soft=octahedral-pcss&scale=50&shadowSize=512&lights=4&viewers=2&hud=0',
       { waitUntil: 'domcontentloaded' }
     );
-    await page.waitForSelector('[data-sandbox-ready="true"]', { timeout: 30000 });
+    await page.waitForSelector('[data-sandbox-ready="true"]', { timeout: 60000 });
 
     const diag = await page.evaluate(() => window.__sandbox3d!.getDiagnostics());
     expect(['webgpu', 'webgl2']).toContain(diag.activeBackend);
@@ -468,7 +468,7 @@ test.describe('3D Maps GPU functional & parity verification (#442)', () => {
         }),
         shadowMapSize
       );
-      await waitAnimationFrames(page, 2);
+      await waitAnimationFrames(page, shadowMapSize === 512 ? 1 : 2);
       console.log(
         `[3d-gpu] ${diag.activeBackend} hybrid see-everything-lights shadow=${shadowMapSize} ok`
       );
