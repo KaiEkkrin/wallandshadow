@@ -189,14 +189,18 @@ export class RenderScheduler3D {
     this._renderedFrames++;
   }
 
-  dispose(): void {
-    this._disposed = true;
+  cancelPending(): void {
     this._needsRender = false;
     if (this._rafId !== null) {
       const id = this._rafId;
       this._rafId = null;
       this._cancelFrame(id);
     }
+  }
+
+  dispose(): void {
+    this._disposed = true;
+    this.cancelPending();
   }
 
   private readonly _tick = (): void => {
@@ -1012,6 +1016,9 @@ export class Drawing3D {
   private _initGen = 0;
   private _initializing = false;
   private _initialized = false;
+  private _warmingUp = false;
+  private _warmupPromise: Promise<void> | null = null;
+  private _renderRequestedDuringWarmup = false;
   private _disposed = false;
   private _hasInitialCameraTarget = false;
 
@@ -1187,95 +1194,125 @@ export class Drawing3D {
       this._disposed ||
       !this._initialized ||
       !this._rendererCore?.renderer ||
-      !this._scene
+      !this._scene ||
+      !this._snapshot
     ) {
       return;
     }
+    if (this._warmupPromise !== null) {
+      return this._warmupPromise;
+    }
 
+    const warmupPromise = this._runWarmupAndRenderFirstFrame();
+    this._warmupPromise = warmupPromise;
+    try {
+      await warmupPromise;
+    } finally {
+      if (this._warmupPromise === warmupPromise) {
+        this._warmupPromise = null;
+      }
+    }
+  }
+
+  private async _runWarmupAndRenderFirstFrame(): Promise<void> {
     const myGen = this._initGen;
     const rendererCore = this._rendererCore;
     const scene = this._scene;
     const snapshot = this._snapshot;
-    if (!snapshot) {
+    if (!rendererCore?.renderer || !scene || !snapshot) {
       return;
     }
 
-    if (!this._materials || !this._viewerAtlasBaker || !this._lightAtlasBaker) {
-      this._syncAllFromSnapshot(snapshot, true);
-    }
-    const materials = this._materials;
-    const viewerBaker = this._viewerAtlasBaker;
-    const lightBaker = this._lightAtlasBaker;
-    if (!materials || !viewerBaker || !lightBaker) {
-      return;
-    }
+    // Cancel any pre-existing rAF queued before warmup and suppress renders until
+    // prewarm meshes are restored and all shader pipelines + bakers have compiled.
+    this._warmingUp = true;
+    this._renderRequestedDuringWarmup = false;
+    this._scheduler.cancelPending();
 
-    const warmupRestore: WarmupMeshRestoreState[] = [];
-    const prewarmMeshes: readonly { mesh: THREE.InstancedMesh | null | undefined; isPreview: boolean }[] = [
-      { mesh: this._lightFixtureMesh, isPreview: false },
-      { mesh: this._lightXrayMesh, isPreview: false },
-      { mesh: this._selectionRingMesh, isPreview: false },
-      { mesh: this._previewWallMesh, isPreview: true },
-      { mesh: this._previewLightMesh, isPreview: true },
-      { mesh: this._previewLightXrayMesh, isPreview: true },
-      { mesh: this._tokenMeshes.get('pawn-glb'), isPreview: false },
-    ];
-    for (const { mesh, isPreview } of prewarmMeshes) {
-      if (!mesh) continue;
-      if (!mesh.visible || mesh.count === 0) {
-        warmupRestore.push({ mesh, visible: mesh.visible, count: mesh.count, isPreview });
-        mesh.visible = true;
-        mesh.count = Math.max(1, mesh.count);
-      }
-    }
-
-    const syncGenBefore = this._syncGen;
-    const previewSyncGenBefore = this._previewSyncGen;
     try {
-      await rendererCore.compileAsync(scene, this._cameraController.activeCamera);
-    } finally {
-      if (!this._disposed && myGen === this._initGen) {
-        for (const entry of warmupRestore) {
-          const unchanged = entry.isPreview
-            ? this._previewSyncGen === previewSyncGenBefore
-            : this._syncGen === syncGenBefore;
-          if (unchanged) {
-            entry.mesh.visible = entry.visible;
-            entry.mesh.count = entry.count;
+      if (!this._materials || !this._viewerAtlasBaker || !this._lightAtlasBaker) {
+        this._syncAllFromSnapshot(snapshot, true);
+      }
+      const materials = this._materials;
+      const viewerBaker = this._viewerAtlasBaker;
+      const lightBaker = this._lightAtlasBaker;
+      if (!materials || !viewerBaker || !lightBaker) {
+        return;
+      }
+
+      const warmupRestore: WarmupMeshRestoreState[] = [];
+      const prewarmMeshes: readonly { mesh: THREE.InstancedMesh | null | undefined; isPreview: boolean }[] = [
+        { mesh: this._lightFixtureMesh, isPreview: false },
+        { mesh: this._lightXrayMesh, isPreview: false },
+        { mesh: this._selectionRingMesh, isPreview: false },
+        { mesh: this._previewWallMesh, isPreview: true },
+        { mesh: this._previewLightMesh, isPreview: true },
+        { mesh: this._previewLightXrayMesh, isPreview: true },
+        { mesh: this._tokenMeshes.get('pawn-glb'), isPreview: false },
+      ];
+      for (const { mesh, isPreview } of prewarmMeshes) {
+        if (!mesh) continue;
+        if (!mesh.visible || mesh.count === 0) {
+          warmupRestore.push({ mesh, visible: mesh.visible, count: mesh.count, isPreview });
+          mesh.visible = true;
+          mesh.count = Math.max(1, mesh.count);
+        }
+      }
+
+      const syncGenBefore = this._syncGen;
+      const previewSyncGenBefore = this._previewSyncGen;
+      try {
+        await rendererCore.compileAsync(scene, this._cameraController.activeCamera);
+      } finally {
+        if (!this._disposed && myGen === this._initGen) {
+          for (const entry of warmupRestore) {
+            const unchanged = entry.isPreview
+              ? this._previewSyncGen === previewSyncGenBefore
+              : this._syncGen === syncGenBefore;
+            if (unchanged) {
+              entry.mesh.visible = entry.visible;
+              entry.mesh.count = entry.count;
+            }
           }
         }
       }
-    }
 
-    if (this._disposed || myGen !== this._initGen) {
-      return;
-    }
-
-    if (this._viewerAtlasBaker && this._materials) {
-      const viewerBake = this._viewerAtlasBaker.getBakeSceneAndCamera(
-        this._materials.viewerBakerMaterial
-      );
-      await rendererCore.compileAsync(viewerBake.scene, viewerBake.camera);
       if (this._disposed || myGen !== this._initGen) {
         return;
       }
-    }
 
-    if (this._lightAtlasBaker && this._materials) {
-      const lightBake = this._lightAtlasBaker.getBakeSceneAndCamera(
-        this._materials.lightBakerMaterial
-      );
-      await rendererCore.compileAsync(lightBake.scene, lightBake.camera);
-      if (this._disposed || myGen !== this._initGen) {
-        return;
+      if (this._viewerAtlasBaker && this._materials) {
+        const viewerBake = this._viewerAtlasBaker.getBakeSceneAndCamera(
+          this._materials.viewerBakerMaterial
+        );
+        await rendererCore.compileAsync(viewerBake.scene, viewerBake.camera);
+        if (this._disposed || myGen !== this._initGen) {
+          return;
+        }
       }
-    }
 
-    this._renderSingleFrame(true);
-    this._scheduler.recordExternalRender();
+      if (this._lightAtlasBaker && this._materials) {
+        const lightBake = this._lightAtlasBaker.getBakeSceneAndCamera(
+          this._materials.lightBakerMaterial
+        );
+        await rendererCore.compileAsync(lightBake.scene, lightBake.camera);
+        if (this._disposed || myGen !== this._initGen) {
+          return;
+        }
+      }
 
-    if (this._hasPendingRenderWork()) {
-      this._requestRender();
+      this._renderSingleFrame(true, true);
+      this._scheduler.recordExternalRender();
+      const followUpRender =
+        this._renderRequestedDuringWarmup || this._hasPendingRenderWork();
+      this._warmingUp = false;
+      this._renderRequestedDuringWarmup = false;
+      if (!this._disposed && myGen === this._initGen && followUpRender) {
+        this._requestRender();
+      }
+    } finally {
+      this._warmingUp = false;
+      this._renderRequestedDuringWarmup = false;
     }
   }
 
@@ -1555,6 +1592,10 @@ export class Drawing3D {
 
   private _requestRender(): void {
     if (this._disposed || !this._initialized) {
+      return;
+    }
+    if (this._warmingUp) {
+      this._renderRequestedDuringWarmup = true;
       return;
     }
     this._scheduler.requestRender();
@@ -3190,10 +3231,17 @@ export class Drawing3D {
     return tokenId;
   }
 
-  private _renderSingleFrame(bakeAllLights: boolean): void {
+  private _renderSingleFrame(bakeAllLights: boolean, allowDuringWarmup = false): void {
     const rendererCore = this._rendererCore;
     const scene = this._scene;
-    if (!rendererCore?.renderer || !scene || this._disposed) return;
+    if (
+      !rendererCore?.renderer ||
+      !scene ||
+      this._disposed ||
+      (this._warmingUp && !allowDuringWarmup)
+    ) {
+      return;
+    }
 
     const frameStart = performance.now();
     this._maybeRecenterWindows();

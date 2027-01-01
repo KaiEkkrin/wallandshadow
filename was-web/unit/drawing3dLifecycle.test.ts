@@ -304,4 +304,35 @@ describe('RenderScheduler3D', () => {
     expect(raf.queue.size).toBe(0);
     expect(raf.scheduleFrame).toHaveBeenCalledTimes(2);
   });
+
+  test('cancelPending() cancels queued rAF and resets to idle without disposing future requestRender()', () => {
+    const raf = createFakeRaf();
+    const onFrame = vi.fn();
+    const scheduler = new RenderScheduler3D({
+      onFrame,
+      hasPendingWork: () => false,
+      scheduleFrame: raf.scheduleFrame,
+      cancelFrame: raf.cancelFrame,
+    });
+
+    scheduler.requestRender();
+    expect(scheduler.state).toBe('active');
+    expect(raf.queue.size).toBe(1);
+
+    scheduler.cancelPending();
+    expect(raf.cancelFrame).toHaveBeenCalledTimes(1);
+    expect(raf.queue.size).toBe(0);
+    expect(scheduler.state).toBe('idle');
+    expect(raf.flushOne()).toBe(false);
+    expect(onFrame).not.toHaveBeenCalled();
+
+    // Unlike dispose(), cancelPending() allows future requestRender() calls to run normally
+    scheduler.requestRender();
+    expect(scheduler.state).toBe('active');
+    expect(raf.scheduleFrame).toHaveBeenCalledTimes(2);
+    expect(raf.flushOne()).toBe(true);
+    expect(onFrame).toHaveBeenCalledTimes(1);
+    expect(scheduler.renderedFrames).toBe(1);
+    expect(scheduler.state).toBe('idle');
+  });
 });
