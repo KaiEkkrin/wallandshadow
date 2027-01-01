@@ -7,7 +7,20 @@ import {
   defaultMapOptions3D,
 } from './map';
 import { IUserPolicy, basicUser } from './policy';
-import { FeatureDictionary3D, IFace3D, IToken3D, TokenAnchor3D, TokenSize3D } from './feature3d';
+import {
+  DEFAULT_LIGHT_RADIUS_3D,
+  FeatureDictionary3D,
+  IFace3D,
+  ILight3D,
+  IToken3D,
+  LightAnchor3D,
+  MAX_LIGHT_RADIUS_3D,
+  MIN_LIGHT_RADIUS_3D,
+  TokenAnchor3D,
+  TokenSize3D,
+  lightAnchor3DString,
+  lightAnchors3DEqual,
+} from './feature3d';
 import { face3DString, GridFace3D } from './coord3d';
 import {
   CHANGES_3D_VERSION,
@@ -15,6 +28,8 @@ import {
   Change3D,
   createFace3DAdd,
   createFace3DRemove,
+  createLight3DAdd,
+  createLight3DRemove,
   createNote3DAdd,
   createNote3DRemove,
   createToken3DAdd,
@@ -587,5 +602,340 @@ describe('SimpleChangeTracker3D', () => {
       createFace3DAdd({ position: y0Base[y0Base.length - 1], colour: 0, kind: 'absent' }),
     ], map.owner)).toBe(false);
     expect(tracker.isFaceSolid(y0Base[y0Base.length - 1])).toBe(true);
+  });
+});
+
+function makeLight(
+  face: GridFace3D,
+  side: 1 | -1 = 1,
+  colour = 0xFFCC66,
+  radius = DEFAULT_LIGHT_RADIUS_3D,
+): ILight3D {
+  return {
+    position: { face, side },
+    colour,
+    radius,
+  };
+}
+
+describe('3D placed lights', () => {
+  test('light helpers and validateChange3D accept valid lights and reject invalid payloads', () => {
+    const sqWall: GridFace3D = { x: 1, y: 0, z: 2, face: 'f0' };
+    const hexF2: GridFace3D = { x: 0, y: 1, z: -1, face: 'f2' };
+
+    expect(lightAnchor3DString({ face: sqWall, side: 1 })).toBe('1,0,2:f0:+');
+    expect(lightAnchor3DString({ face: sqWall, side: -1 })).toBe('1,0,2:f0:-');
+    expect(lightAnchors3DEqual({ face: sqWall, side: 1 }, { face: { ...sqWall }, side: 1 })).toBe(true);
+    expect(lightAnchors3DEqual({ face: sqWall, side: 1 }, { face: sqWall, side: -1 })).toBe(false);
+    expect(lightAnchors3DEqual({ face: sqWall, side: 1 }, undefined)).toBe(false);
+
+    // Valid lightAdd / lightRemove on square3d and hex3d (including f2 on hex3d)
+    const addSq = validateChange3D(MapType.Square3D, {
+      ...createLight3DAdd(makeLight(sqWall, 1, 0xFFAA00, MIN_LIGHT_RADIUS_3D)),
+      extra: 'strip-me',
+    });
+    expect(addSq.ok).toBe(true);
+    if (addSq.ok) {
+      expect('extra' in addSq.value).toBe(false);
+    }
+    expect(validateChange3D(MapType.Square3D, createLight3DRemove({ face: sqWall, side: -1 })).ok).toBe(true);
+    expect(validateChange3D(MapType.Hex3D, createLight3DAdd(makeLight(hexF2, -1, 0, MAX_LIGHT_RADIUS_3D))).ok).toBe(true);
+    expect(validateChange3D(MapType.Hex3D, createLight3DRemove({ face: hexF2, side: 1 })).ok).toBe(true);
+
+    // Invalid side
+    expect(validateChange3D(MapType.Square3D, {
+      kind: 'lightAdd',
+      feature: { position: { face: sqWall, side: 0 }, colour: 0xFFFFFF, radius: 8 },
+    }).ok).toBe(false);
+    expect(validateChange3D(MapType.Square3D, {
+      kind: 'lightAdd',
+      feature: { position: { face: sqWall, side: 2 }, colour: 0xFFFFFF, radius: 8 },
+    }).ok).toBe(false);
+    expect(validateChange3D(MapType.Square3D, {
+      kind: 'lightRemove',
+      position: { face: sqWall, side: 0 },
+    }).ok).toBe(false);
+
+    // Invalid radius
+    for (const badRadius of [0, 33, NaN, Infinity, -Infinity]) {
+      expect(validateChange3D(MapType.Square3D, createLight3DAdd(makeLight(sqWall, 1, 0xFFFFFF, badRadius))).ok).toBe(false);
+    }
+
+    // Negative colour
+    expect(validateChange3D(MapType.Square3D, createLight3DAdd(makeLight(sqWall, 1, -1, 8))).ok).toBe(false);
+
+    // Invalid face channel (f2 on square3d)
+    expect(validateChange3D(MapType.Square3D, createLight3DAdd(makeLight(hexF2, 1, 0xFFFFFF, 8))).ok).toBe(false);
+    expect(validateChange3D(MapType.Square3D, createLight3DRemove({ face: hexF2, side: 1 })).ok).toBe(false);
+
+    // -0 normalized to +0 in light anchor coordinates
+    const negZero = validateChange3D(MapType.Square3D, createLight3DRemove({
+      face: { x: -0, y: -0, z: -0, face: 'floor' },
+      side: 1,
+    }));
+    expect(negZero.ok).toBe(true);
+    if (negZero.ok && negZero.value.kind === 'lightRemove') {
+      expect(Object.is(negZero.value.position.face.x, 0)).toBe(true);
+      expect(Object.is(negZero.value.position.face.y, 0)).toBe(true);
+      expect(Object.is(negZero.value.position.face.z, 0)).toBe(true);
+    }
+  });
+
+  test('supports both sides of a solid wall/floor and implicit Y=0 defaultFloor rules', () => {
+    const mapDefault = makeMap(MapType.Square3D, { options3d: { defaultFloor: true } });
+    const tracker = new SimpleChangeTracker3D(MapType.Square3D, mapDefault.options3d, basicUser);
+
+    const wall: GridFace3D = { x: 2, y: 0, z: 0, face: 'f0' };
+    const y0Floor: GridFace3D = { x: 3, y: 0, z: 4, face: 'floor' };
+    const holeFloor: GridFace3D = { x: 5, y: 0, z: 5, face: 'floor' };
+
+    const lightPos = makeLight(wall, 1, 0xFF8800, 10);
+    const lightNeg = makeLight(wall, -1, 0x4488FF, 6);
+    const floorLight = makeLight(y0Floor, 1, 0xFFEEAA, 8);
+
+    // Solid wall accepts lights on both +1 and -1 sides
+    expect(trackChanges3D(mapDefault, tracker, [
+      createFace3DAdd({ position: wall, colour: 0, kind: 'solid' }),
+      createLight3DAdd(lightPos),
+      createLight3DAdd(lightNeg),
+    ], mapDefault.owner)).toBe(true);
+
+    expect(tracker.getLight(lightPos.position)).toEqual(lightPos);
+    expect(tracker.getLight(lightNeg.position)).toEqual(lightNeg);
+    expect(tracker.getLightsOnFace(wall)).toEqual([lightPos, lightNeg]);
+
+    // Implicit Y=0 defaultFloor accepts lights when defaultFloor === true (both sides)
+    const floorLightNeg = makeLight(y0Floor, -1, 0x223344, 5);
+    expect(trackChanges3D(mapDefault, tracker, [
+      createLight3DAdd(floorLight),
+      createLight3DAdd(floorLightNeg),
+    ], mapDefault.owner)).toBe(true);
+    expect(tracker.getLightsOnFace(y0Floor)).toEqual([floorLight, floorLightNeg]);
+
+    // Absent Y=0 cell rejects lights
+    expect(trackChanges3D(mapDefault, tracker, [
+      createFace3DAdd({ position: holeFloor, colour: 0, kind: 'absent' }),
+    ], mapDefault.owner)).toBe(true);
+    expect(trackChanges3D(mapDefault, tracker, [
+      createLight3DAdd(makeLight(holeFloor, 1)),
+    ], mapDefault.owner)).toBe(false);
+
+    // defaultFloor === false rejects lights on unset Y=0 floor
+    const mapOpen = makeMap(MapType.Square3D, { options3d: { defaultFloor: false } });
+    const openTracker = new SimpleChangeTracker3D(MapType.Square3D, mapOpen.options3d, basicUser);
+    expect(trackChanges3D(mapOpen, openTracker, [
+      createLight3DAdd(floorLight),
+    ], mapOpen.owner)).toBe(false);
+    expect(openTracker.lights.size).toBe(0);
+  });
+
+  test('adding a wall and attaching a light in the same batch succeeds in either order', () => {
+    const map = makeMap(MapType.Hex3D, { options3d: { defaultFloor: false } });
+    const wall: GridFace3D = { x: 0, y: 1, z: 0, face: 'f2' };
+    const faceAdd = createFace3DAdd({ position: wall, colour: 0x333333, kind: 'solid' });
+    const light = makeLight(wall, 1, 0xFFCC88, 12);
+    const lightAdd = createLight3DAdd(light);
+
+    const trackerA = new SimpleChangeTracker3D(MapType.Hex3D, map.options3d, basicUser);
+    expect(trackChanges3D(map, trackerA, [lightAdd, faceAdd], map.owner)).toBe(true);
+    expect(trackerA.getFace(wall)?.kind).toBe('solid');
+    expect(trackerA.getLight(light.position)).toEqual(light);
+
+    const trackerB = new SimpleChangeTracker3D(MapType.Hex3D, map.options3d, basicUser);
+    expect(trackChanges3D(map, trackerB, [faceAdd, lightAdd], map.owner)).toBe(true);
+    expect(trackerB.getFace(wall)?.kind).toBe('solid');
+    expect(trackerB.getLight(light.position)).toEqual(light);
+  });
+
+  test('repainting a wall or floor with an attached light succeeds and preserves the light', () => {
+    const map = makeMap(MapType.Square3D, { options3d: { defaultFloor: false } });
+    const tracker = new SimpleChangeTracker3D(MapType.Square3D, map.options3d, basicUser);
+
+    const wall: GridFace3D = { x: 1, y: 0, z: 0, face: 'f1' };
+    const floor: GridFace3D = { x: 1, y: 1, z: 0, face: 'floor' };
+    const wallLight = makeLight(wall, 1, 0xFFAA44, 9);
+    const floorLight = makeLight(floor, -1, 0x88CCFF, 7);
+
+    expect(trackChanges3D(map, tracker, [
+      createFace3DAdd({ position: wall, colour: 0x111111, kind: 'solid' }),
+      createFace3DAdd({ position: floor, colour: 0x222222, kind: 'solid' }),
+      createLight3DAdd(wallLight),
+      createLight3DAdd(floorLight),
+    ], map.owner)).toBe(true);
+
+    // Repaint wall and floor in a single batch
+    expect(trackChanges3D(map, tracker, [
+      createFace3DRemove(wall),
+      createFace3DAdd({ position: wall, colour: 0x999999, kind: 'solid' }),
+      createFace3DRemove(floor),
+      createFace3DAdd({ position: floor, colour: 0xAAAAAA, kind: 'solid' }),
+    ], map.owner)).toBe(true);
+
+    expect(tracker.getFace(wall)?.colour).toBe(0x999999);
+    expect(tracker.getFace(floor)?.colour).toBe(0xAAAAAA);
+    expect(tracker.getLight(wallLight.position)).toEqual(wallLight);
+    expect(tracker.getLight(floorLight.position)).toEqual(floorLight);
+  });
+
+  test('removing a host face or opening a Y=0 hole with attached lights fails atomically unless lights are also removed', () => {
+    const map = makeMap(MapType.Square3D, { options3d: { defaultFloor: true } });
+    const tracker = new SimpleChangeTracker3D(MapType.Square3D, map.options3d, basicUser);
+
+    const wall: GridFace3D = { x: 0, y: 0, z: 0, face: 'f0' };
+    const wallLightPos = makeLight(wall, 1, 0xFFAA00, 8);
+    const wallLightNeg = makeLight(wall, -1, 0x00AAFF, 6);
+    const y0Floor: GridFace3D = { x: 4, y: 0, z: 4, face: 'floor' };
+    const y0Light = makeLight(y0Floor, 1, 0xFFFFFF, 10);
+
+    expect(trackChanges3D(map, tracker, [
+      createFace3DAdd({ position: wall, colour: 0x444444, kind: 'solid' }),
+      createLight3DAdd(wallLightPos),
+      createLight3DAdd(wallLightNeg),
+      createFace3DAdd({ position: y0Floor, colour: 0x555555, kind: 'solid' }),
+      createLight3DAdd(y0Light),
+    ], map.owner)).toBe(true);
+
+    const countBefore = tracker.objectCount;
+
+    // Removing host wall without removing its lights fails and rolls back
+    expect(trackChanges3D(map, tracker, [createFace3DRemove(wall)], map.owner)).toBe(false);
+    expect(tracker.getFace(wall)?.colour).toBe(0x444444);
+    expect(tracker.getLightsOnFace(wall)).toEqual([wallLightPos, wallLightNeg]);
+    expect(tracker.objectCount).toBe(countBefore);
+
+    // Removing only one of two lights while removing the wall fails and rolls back both
+    expect(trackChanges3D(map, tracker, [
+      createFace3DRemove(wall),
+      createLight3DRemove(wallLightPos.position),
+    ], map.owner)).toBe(false);
+    expect(tracker.getFace(wall)?.colour).toBe(0x444444);
+    expect(tracker.getLightsOnFace(wall)).toEqual([wallLightPos, wallLightNeg]);
+    expect(tracker.objectCount).toBe(countBefore);
+
+    // Adding an absent hole on Y=0 with an attached light fails and rolls back (including explicit face removal)
+    expect(trackChanges3D(map, tracker, [
+      createFace3DRemove(y0Floor),
+      createFace3DAdd({ position: y0Floor, colour: 0, kind: 'absent' }),
+    ], map.owner)).toBe(false);
+    expect(tracker.getFace(y0Floor)).toEqual({ position: y0Floor, colour: 0x555555, kind: 'solid' });
+    expect(tracker.getLight(y0Light.position)).toEqual(y0Light);
+    expect(tracker.objectCount).toBe(countBefore);
+
+    // Removing both lights and host wall succeeds in either order
+    expect(trackChanges3D(map, tracker, [
+      createFace3DRemove(wall),
+      createLight3DRemove(wallLightPos.position),
+      createLight3DRemove(wallLightNeg.position),
+    ], map.owner)).toBe(true);
+    expect(tracker.getFace(wall)).toBeUndefined();
+    expect(tracker.getLightsOnFace(wall)).toEqual([]);
+
+    const wall2: GridFace3D = { x: 2, y: 0, z: 2, face: 'f1' };
+    const wall2Light = makeLight(wall2, 1);
+    expect(trackChanges3D(map, tracker, [
+      createFace3DAdd({ position: wall2, colour: 0, kind: 'solid' }),
+      createLight3DAdd(wall2Light),
+    ], map.owner)).toBe(true);
+    expect(trackChanges3D(map, tracker, [
+      createLight3DRemove(wall2Light.position),
+      createFace3DRemove(wall2),
+    ], map.owner)).toBe(true);
+    expect(tracker.getFace(wall2)).toBeUndefined();
+    expect(tracker.getLight(wall2Light.position)).toBeUndefined();
+
+    // Removing Y=0 light and opening absent hole in same batch succeeds
+    expect(trackChanges3D(map, tracker, [
+      createFace3DRemove(y0Floor),
+      createFace3DAdd({ position: y0Floor, colour: 0, kind: 'absent' }),
+      createLight3DRemove(y0Light.position),
+    ], map.owner)).toBe(true);
+    expect(tracker.isFaceSolid(y0Floor)).toBe(false);
+    expect(tracker.getLight(y0Light.position)).toBeUndefined();
+  });
+
+  test('enforces permissions, objectCount / policy caps, and netObjectCount3D for lights', () => {
+    const map = makeMap(MapType.Square3D, { ffa: false, owner: 'gm', options3d: { defaultFloor: true } });
+    const policy: IUserPolicy = { ...basicUser, objects: 2 };
+    const tracker = new SimpleChangeTracker3D(MapType.Square3D, map.options3d, policy);
+
+    const floorA: GridFace3D = { x: 0, y: 0, z: 0, face: 'floor' };
+    const floorB: GridFace3D = { x: 1, y: 0, z: 0, face: 'floor' };
+    const floorC: GridFace3D = { x: 2, y: 0, z: 0, face: 'floor' };
+    const lA = makeLight(floorA, 1);
+    const lB = makeLight(floorB, 1);
+    const lC = makeLight(floorC, 1);
+
+    // Non-owner cannot add on non-FFA map
+    expect(trackChanges3D(map, tracker, [createLight3DAdd(lA)], 'player-1')).toBe(false);
+    expect(tracker.objectCount).toBe(0);
+
+    // Owner adds 2 lights (reaches cap)
+    expect(trackChanges3D(map, tracker, [createLight3DAdd(lA), createLight3DAdd(lB)], 'gm')).toBe(true);
+    expect(tracker.objectCount).toBe(2);
+
+    // 3rd light exceeds policy cap
+    expect(trackChanges3D(map, tracker, [createLight3DAdd(lC)], 'gm')).toBe(false);
+    expect(tracker.objectCount).toBe(2);
+
+    // Non-owner cannot remove on non-FFA map
+    expect(trackChanges3D(map, tracker, [createLight3DRemove(lA.position)], 'player-1')).toBe(false);
+    expect(tracker.objectCount).toBe(2);
+
+    expect(netObjectCount3D([
+      createLight3DAdd(lA),
+      createLight3DAdd(lB),
+      createLight3DRemove(lA.position),
+    ])).toBe(1);
+    expect(netObjectCount3D([createLight3DRemove(lB.position)])).toBe(-1);
+
+    // Pre-populated lights dictionary seeds objectCount
+    const seededLights = new FeatureDictionary3D<LightAnchor3D, ILight3D>(lightAnchor3DString);
+    seededLights.add(lA);
+    const seededTracker = new SimpleChangeTracker3D(
+      MapType.Square3D,
+      map.options3d,
+      policy,
+      undefined,
+      undefined,
+      undefined,
+      seededLights,
+    );
+    expect(seededTracker.objectCount).toBe(1);
+    expect(seededTracker.getLight(lA.position)).toEqual(lA);
+  });
+
+  test('getConsolidated emits faces before lights and replays cleanly into a fresh tracker', () => {
+    const map = makeMap(MapType.Hex3D, { options3d: { defaultFloor: false } });
+    const tracker = new SimpleChangeTracker3D(MapType.Hex3D, map.options3d, basicUser);
+
+    const wall: GridFace3D = { x: 1, y: 0, z: -1, face: 'f2' };
+    const floor: GridFace3D = { x: 0, y: 0, z: 0, face: 'floor' };
+    const light1 = makeLight(wall, 1, 0xFF9933, 10);
+    const light2 = makeLight(floor, 1, 0x99CCFF, 6);
+
+    expect(trackChanges3D(map, tracker, [
+      createFace3DAdd({ position: wall, colour: 0x333333, kind: 'solid' }),
+      createFace3DAdd({ position: floor, colour: 0x444444, kind: 'solid' }),
+      createLight3DAdd(light1),
+      createLight3DAdd(light2),
+    ], map.owner)).toBe(true);
+
+    const consolidated = tracker.getConsolidated();
+    const firstLightIdx = consolidated.findIndex(c => c.kind === 'lightAdd');
+    const lastFaceIdx = consolidated.map(c => c.kind).lastIndexOf('faceAdd');
+    expect(lastFaceIdx).toBeGreaterThanOrEqual(0);
+    expect(firstLightIdx).toBeGreaterThan(lastFaceIdx);
+
+    const fresh = new SimpleChangeTracker3D(MapType.Hex3D, map.options3d, basicUser);
+    expect(trackChanges3D(map, fresh, consolidated, map.owner)).toBe(true);
+    expect(fresh.objectCount).toBe(tracker.objectCount);
+    expect(fresh.getFace(wall)).toEqual(tracker.getFace(wall));
+    expect(fresh.getFace(floor)).toEqual(tracker.getFace(floor));
+    expect(fresh.getLight(light1.position)).toEqual(light1);
+    expect(fresh.getLight(light2.position)).toEqual(light2);
+
+    fresh.clear();
+    expect(fresh.lights.size).toBe(0);
+    expect(fresh.objectCount).toBe(0);
   });
 });

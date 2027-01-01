@@ -3,6 +3,8 @@ import {
   GridFace3D,
   coords3DEqual,
   coord3DString,
+  face3DString,
+  faces3DEqual,
   isValidVertexIndex3D,
 } from './coord3d';
 import { IMapOptions3D, MapType3D } from './map';
@@ -117,6 +119,42 @@ export interface IAnnotation3D {
   colour: number;
   text: string;
   visibleToPlayers: boolean;
+}
+
+/**
+ * Side of a canonical face that a placed 3D light attaches to:
+ * `+1` along the face's outward normal, `-1` opposite it.
+ */
+export type LightSide3D = 1 | -1;
+
+export type LightAnchor3D = {
+  face: GridFace3D;
+  side: LightSide3D;
+};
+
+/**
+ * Face-mounted 3D light source anchored to one side of a solid wall or floor.
+ */
+export interface ILight3D {
+  position: LightAnchor3D;
+  colour: number;
+  radius: number;
+}
+
+export const DEFAULT_LIGHT_RADIUS_3D = 8;
+export const MIN_LIGHT_RADIUS_3D = 1;
+export const MAX_LIGHT_RADIUS_3D = 32;
+
+export function isValidLightSide3D(v: unknown): v is LightSide3D {
+  return v === 1 || v === -1;
+}
+
+export function lightAnchor3DString(anchor: LightAnchor3D): string {
+  return `${face3DString(anchor.face)}:${anchor.side > 0 ? '+' : '-'}`;
+}
+
+export function lightAnchors3DEqual(a: LightAnchor3D, b: LightAnchor3D | undefined): boolean {
+  return b !== undefined && a.side === b.side && faces3DEqual(a.face, b.face);
 }
 
 /**

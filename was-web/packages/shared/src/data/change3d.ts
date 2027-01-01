@@ -8,8 +8,13 @@ import {
   FaceKind3D,
   IAnnotation3D,
   IFace3D,
+  ILight3D,
   IToken3D,
+  LightAnchor3D,
+  MAX_LIGHT_RADIUS_3D,
+  MIN_LIGHT_RADIUS_3D,
   TokenAnchor3D,
+  isValidLightSide3D,
   isValidTokenAnchorForSize3D,
   isValidTokenSize3D,
 } from './feature3d';
@@ -69,10 +74,19 @@ export type Note3DRemove = {
   position: GridCoord3D;
 };
 
+export type Light3DAdd = {
+  kind: 'lightAdd';
+  feature: ILight3D;
+};
+
+export type Light3DRemove = {
+  kind: 'lightRemove';
+  position: LightAnchor3D;
+};
+
 /**
  * Discriminated union of 3D map changes.
- * Extensible for future phases (e.g. `lightAdd`/`lightRemove` in Phase 3,
- * decals in Phase 4) via additive `kind` variants.
+ * Extensible for future phases (e.g. decals in Phase 4) via additive `kind` variants.
  */
 export type Change3D =
   | Face3DAdd
@@ -81,7 +95,9 @@ export type Change3D =
   | Token3DMove
   | Token3DRemove
   | Note3DAdd
-  | Note3DRemove;
+  | Note3DRemove
+  | Light3DAdd
+  | Light3DRemove;
 
 export function isChanges3D(raw: unknown): raw is Changes3D {
   if (typeof raw !== 'object' || raw === null) {
@@ -123,6 +139,14 @@ export function createNote3DAdd(feature: IAnnotation3D): Note3DAdd {
 
 export function createNote3DRemove(position: GridCoord3D): Note3DRemove {
   return { kind: 'noteRemove', position };
+}
+
+export function createLight3DAdd(feature: ILight3D): Light3DAdd {
+  return { kind: 'lightAdd', feature };
+}
+
+export function createLight3DRemove(position: LightAnchor3D): Light3DRemove {
+  return { kind: 'lightRemove', position };
 }
 
 // ── Boundary validation ──────────────────────────────────────────────────────
@@ -386,6 +410,52 @@ function validateAnnotation3D(raw: unknown): ValidationResult<IAnnotation3D> {
   };
 }
 
+function validateLightAnchor3D(ty: MapType3D, raw: unknown): ValidationResult<LightAnchor3D> {
+  if (!isRecord(raw)) {
+    return { ok: false, error: 'LightAnchor3D must be an object' };
+  }
+  const face = validateGridFace3D(ty, raw.face);
+  if (!face.ok) {
+    return face;
+  }
+  if (!isValidLightSide3D(raw.side)) {
+    return { ok: false, error: 'LightAnchor3D side must be 1 or -1' };
+  }
+  return { ok: true, value: { face: face.value, side: raw.side } };
+}
+
+function validateLight3D(ty: MapType3D, raw: unknown): ValidationResult<ILight3D> {
+  if (!isRecord(raw)) {
+    return { ok: false, error: 'Light3D feature must be an object' };
+  }
+  const position = validateLightAnchor3D(ty, raw.position);
+  if (!position.ok) {
+    return position;
+  }
+  if (!isNonNegativeColour(raw.colour)) {
+    return { ok: false, error: 'Light3D colour must be a bounded non-negative integer' };
+  }
+  if (
+    typeof raw.radius !== 'number' ||
+    !Number.isFinite(raw.radius) ||
+    raw.radius < MIN_LIGHT_RADIUS_3D ||
+    raw.radius > MAX_LIGHT_RADIUS_3D
+  ) {
+    return {
+      ok: false,
+      error: `Light3D radius must be a finite number in [${MIN_LIGHT_RADIUS_3D}, ${MAX_LIGHT_RADIUS_3D}]`,
+    };
+  }
+  return {
+    ok: true,
+    value: {
+      position: position.value,
+      colour: raw.colour,
+      radius: raw.radius,
+    },
+  };
+}
+
 export function validateChange3D(ty: MapType3D, raw: unknown): ValidationResult<Change3D> {
   if (!isRecord(raw)) {
     return { ok: false, error: 'Change3D must be an object' };
@@ -452,6 +522,16 @@ export function validateChange3D(ty: MapType3D, raw: unknown): ValidationResult<
       const position = validateGridCoord3D(raw.position);
       if (!position.ok) return position;
       return { ok: true, value: { kind: 'noteRemove', position: position.value } };
+    }
+    case 'lightAdd': {
+      const feature = validateLight3D(ty, raw.feature);
+      if (!feature.ok) return feature;
+      return { ok: true, value: { kind: 'lightAdd', feature: feature.value } };
+    }
+    case 'lightRemove': {
+      const position = validateLightAnchor3D(ty, raw.position);
+      if (!position.ok) return position;
+      return { ok: true, value: { kind: 'lightRemove', position: position.value } };
     }
     default:
       return { ok: false, error: `Unsupported Change3D kind: ${String(raw.kind)}` };
