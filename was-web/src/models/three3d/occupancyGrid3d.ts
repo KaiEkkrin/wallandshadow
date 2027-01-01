@@ -56,13 +56,13 @@ const CHANNEL_OFFSET: Record<CanonicalFaceChannel, number> = {
 export class OccupancyGrid3D {
   readonly gridType: GridType3D;
   readonly defaultFloor: boolean;
-  readonly minX: number;
-  readonly minY: number;
-  readonly minZ: number;
   readonly sizeX: number;
   readonly sizeY: number;
   readonly sizeZ: number;
 
+  private _minX: number;
+  private _minY: number;
+  private _minZ: number;
   private readonly _data: Uint8Array;
   private _texture: THREE.DataTexture | null = null;
 
@@ -76,9 +76,9 @@ export class OccupancyGrid3D {
     this.gridType = gridType;
     this.defaultFloor = defaultFloor;
     // Pad bounds by +1 on max axes so canonical negative faces of max-boundary cells fit cleanly
-    this.minX = boundsMin.x;
-    this.minY = boundsMin.y;
-    this.minZ = boundsMin.z;
+    this._minX = boundsMin.x;
+    this._minY = boundsMin.y;
+    this._minZ = boundsMin.z;
     this.sizeX = Math.max(1, boundsMax.x - boundsMin.x + 2);
     this.sizeY = Math.max(1, boundsMax.y - boundsMin.y + 2);
     this.sizeZ = Math.max(1, boundsMax.z - boundsMin.z + 2);
@@ -86,26 +86,68 @@ export class OccupancyGrid3D {
     const texWidth = this.sizeX;
     const texHeight = this.sizeY * this.sizeZ;
     this._data = new Uint8Array(texWidth * texHeight * 4);
+    this.populate(faces);
+  }
 
+  get minX(): number { return this._minX; }
+  get minY(): number { return this._minY; }
+  get minZ(): number { return this._minZ; }
+
+  private writeFace(coord: GridCoord3D, channel: CanonicalFaceChannel, occupancy: FaceOccupancy): boolean {
+    const base = this.texelIndex(coord.x, coord.y, coord.z);
+    if (base < 0) return false;
+    this._data[base + CHANNEL_OFFSET[channel]] = encodeOccupancyByte(occupancy);
+    return true;
+  }
+
+  private populate(faces: readonly FacePlacement3D[]): void {
     // Pre-populate Y=0 default floor for all in-bounds cells when enabled
-    if (defaultFloor && 0 >= this.minY && 0 < this.minY + this.sizeY) {
-      for (let x = this.minX; x < this.minX + this.sizeX; x++) {
-        for (let z = this.minZ; z < this.minZ + this.sizeZ; z++) {
-          this.setFace({ x, y: 0, z }, 'floor', 1);
+    if (this.defaultFloor && 0 >= this._minY && 0 < this._minY + this.sizeY) {
+      for (let x = this._minX; x < this._minX + this.sizeX; x++) {
+        for (let z = this._minZ; z < this._minZ + this.sizeZ; z++) {
+          this.writeFace({ x, y: 0, z }, 'floor', 1);
         }
       }
     }
 
     // Apply explicit wall, floor, and hole (`occupancy: 0` at y=0) placements
     for (const face of faces) {
-      this.setFace(face.coord, face.channel, face.occupancy);
+      this.writeFace(face.coord, face.channel, face.occupancy);
     }
   }
 
+  /**
+   * Re-populates the occupancy buffer and shifts window bounds in place when
+   * `(sizeX, sizeY, sizeZ)` match, reusing the existing `THREE.DataTexture`.
+   * Returns `false` without mutating state if the texture dimensions differ.
+   */
+  resetInPlace(
+    boundsMin: GridCoord3D,
+    boundsMax: GridCoord3D,
+    faces: readonly FacePlacement3D[]
+  ): boolean {
+    const nextSizeX = Math.max(1, boundsMax.x - boundsMin.x + 2);
+    const nextSizeY = Math.max(1, boundsMax.y - boundsMin.y + 2);
+    const nextSizeZ = Math.max(1, boundsMax.z - boundsMin.z + 2);
+    if (nextSizeX !== this.sizeX || nextSizeY !== this.sizeY || nextSizeZ !== this.sizeZ) {
+      return false;
+    }
+
+    this._minX = boundsMin.x;
+    this._minY = boundsMin.y;
+    this._minZ = boundsMin.z;
+    this._data.fill(0);
+    this.populate(faces);
+    if (this._texture !== null) {
+      this._texture.needsUpdate = true;
+    }
+    return true;
+  }
+
   private texelIndex(x: number, y: number, z: number): number {
-    const lx = x - this.minX;
-    const ly = y - this.minY;
-    const lz = z - this.minZ;
+    const lx = x - this._minX;
+    const ly = y - this._minY;
+    const lz = z - this._minZ;
     if (
       lx < 0 || lx >= this.sizeX ||
       ly < 0 || ly >= this.sizeY ||
@@ -118,10 +160,7 @@ export class OccupancyGrid3D {
   }
 
   setFace(coord: GridCoord3D, channel: CanonicalFaceChannel, occupancy: FaceOccupancy): void {
-    const base = this.texelIndex(coord.x, coord.y, coord.z);
-    if (base < 0) return;
-    this._data[base + CHANNEL_OFFSET[channel]] = encodeOccupancyByte(occupancy);
-    if (this._texture !== null) {
+    if (this.writeFace(coord, channel, occupancy) && this._texture !== null) {
       this._texture.needsUpdate = true;
     }
   }
