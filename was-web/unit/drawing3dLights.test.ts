@@ -9,6 +9,8 @@ import {
   assignActiveLightsToPool3D,
   assignLightsToSlotRange3D,
   filterInBoundsViewerEyes3D,
+  getViewerOccupancyCells3D,
+  hasOutOfRangeOccupancyY3D,
   resolveLightingUniforms3D,
   selectActiveLights3D,
   shouldShowLightXray3D,
@@ -17,10 +19,15 @@ import {
 } from '../src/models/three3d/drawing3d';
 import { isCellVisibleToAnyViewer } from '../src/models/three3d/gridDda3d';
 import { OccupancyGrid3D } from '../src/models/three3d/occupancyGrid3d';
-import { buildOccupancyFacePlacements } from '../src/models/three3d/slidingWindow3d';
+import {
+  buildOccupancyFacePlacements,
+  computeSlidingOccupancyBounds,
+  shouldExpandOccupancyY,
+} from '../src/models/three3d/slidingWindow3d';
 import {
   LIGHT_SHADOW_NEAR,
   getLight3DWorldPosition,
+  getToken3DEyeWorldPosition,
 } from '../src/models/three3d/grid3d';
 
 function makeSquareFloorLight(x: number, y: number, z: number, colour = 6, radius = 8): ILight3D {
@@ -447,5 +454,192 @@ describe('filterInBoundsViewerEyes3D', () => {
 
     grid.dispose();
     boundaryGrid.dispose();
+  });
+
+  test('keeps size 1..4 viewers in bounds on square3d maps with height-2 walls or only default floor (#485)', () => {
+    // 3-square enclosed area at x=0..2, z=0 with height-2 walls (y=0, 1) and no explicit floors
+    const height2Walls: IFace3D[] = [];
+    for (let y = 0; y <= 1; y++) {
+      height2Walls.push({ position: { x: 0, y, z: 0, face: 'f0' }, colour: 0, kind: 'solid' });
+      height2Walls.push({ position: { x: 3, y, z: 0, face: 'f0' }, colour: 0, kind: 'solid' });
+      for (let x = 0; x <= 2; x++) {
+        height2Walls.push({ position: { x, y, z: 0, face: 'f1' }, colour: 0, kind: 'solid' });
+        height2Walls.push({ position: { x, y, z: 1, face: 'f1' }, colour: 0, kind: 'solid' });
+      }
+    }
+
+    const squareViewers: ReadonlyArray<{
+      readonly viewer: Drawing3DViewerInput;
+      readonly visibleCell: { readonly x: number; readonly y: number; readonly z: number };
+      readonly blockedCell?: { readonly x: number; readonly y: number; readonly z: number };
+    }> = [
+      {
+        viewer: { anchor: { kind: 'cell', x: 1, y: 0, z: 0 }, size: 1 },
+        visibleCell: { x: 2, y: 0, z: 0 },
+        blockedCell: { x: 5, y: 0, z: 6 },
+      },
+      {
+        viewer: { anchor: { kind: 'vertex', x: 5, y: 0, z: 5, v: 0 }, size: 2 },
+        visibleCell: { x: 5, y: 0, z: 6 },
+      },
+      {
+        viewer: { anchor: { kind: 'cell', x: 5, y: 0, z: 5 }, size: 3 },
+        visibleCell: { x: 5, y: 0, z: 6 },
+      },
+      {
+        viewer: { anchor: { kind: 'vertex', x: 5, y: 0, z: 5, v: 0 }, size: 4 },
+        visibleCell: { x: 5, y: 0, z: 6 },
+      },
+    ];
+
+    for (const faces of [height2Walls, [] as IFace3D[]]) {
+      const faceCoords = faces.map((f) => ({
+        x: f.position.x,
+        y: f.position.y,
+        z: f.position.z,
+      }));
+      for (const { viewer, visibleCell, blockedCell } of squareViewers) {
+        const viewerCells = getViewerOccupancyCells3D('square3d', [viewer]);
+        const bounds = computeSlidingOccupancyBounds({
+          cameraTarget: { x: 0, y: 0, z: 0 },
+          viewerCells,
+          faceCoords,
+          defaultFloor: true,
+        });
+
+        const eyes = filterInBoundsViewerEyes3D('square3d', [viewer], bounds);
+        const expectedEye = getToken3DEyeWorldPosition('square3d', viewer.anchor, viewer.size);
+        expect(eyes).toEqual([expectedEye]);
+
+        // Verify CPU Grid-DDA against the built OccupancyGrid3D sees reachable cells
+        const grid = new OccupancyGrid3D(
+          'square3d',
+          true,
+          bounds.min,
+          bounds.max,
+          buildOccupancyFacePlacements(faces, bounds)
+        );
+        try {
+          expect(isCellVisibleToAnyViewer(grid, eyes, visibleCell, 1)).toBe(true);
+          if (blockedCell && faces.length > 0) {
+            expect(isCellVisibleToAnyViewer(grid, eyes, blockedCell, 1)).toBe(false);
+          }
+        } finally {
+          grid.dispose();
+        }
+      }
+    }
+  });
+
+  test('keeps size 1..4 viewers (including v=0 and v=1 vertices) in bounds on hex3d maps (#485)', () => {
+    const height2Walls: IFace3D[] = [
+      { position: { x: 0, y: 0, z: 0, face: 'f0' }, colour: 0, kind: 'solid' },
+      { position: { x: 0, y: 1, z: 0, face: 'f0' }, colour: 0, kind: 'solid' },
+    ];
+    const faceCoords = height2Walls.map((f) => ({
+      x: f.position.x,
+      y: f.position.y,
+      z: f.position.z,
+    }));
+
+    const hexViewers: Drawing3DViewerInput[] = [
+      { anchor: { kind: 'cell', x: 0, y: 0, z: 0 }, size: 1 },
+      { anchor: { kind: 'vertex', x: 2, y: 0, z: 1, v: 0 }, size: 2 },
+      { anchor: { kind: 'vertex', x: 2, y: 0, z: 1, v: 1 }, size: 2 },
+      { anchor: { kind: 'cell', x: 2, y: 0, z: 1 }, size: 3 },
+      { anchor: { kind: 'vertex', x: 2, y: 0, z: 1, v: 0 }, size: 4 },
+      { anchor: { kind: 'vertex', x: 2, y: 0, z: 1, v: 1 }, size: 4 },
+    ];
+
+    for (const viewer of hexViewers) {
+      const viewerCells = getViewerOccupancyCells3D('hex3d', [viewer]);
+      const bounds = computeSlidingOccupancyBounds({
+        cameraTarget: { x: 0, y: 0, z: 0 },
+        viewerCells,
+        faceCoords,
+        defaultFloor: true,
+      });
+
+      const eyes = filterInBoundsViewerEyes3D('hex3d', [viewer], bounds);
+      expect(eyes).toEqual([getToken3DEyeWorldPosition('hex3d', viewer.anchor, viewer.size)]);
+    }
+  });
+
+  test('hasOutOfRangeOccupancyY3D triggers vertical expansion when a size 3 or 4 viewer appears on an existing Y=0..1 map and stops once expanded', () => {
+    const height2Walls: IFace3D[] = [
+      { position: { x: 0, y: 0, z: 0, face: 'f0' }, colour: 0, kind: 'solid' },
+      { position: { x: 0, y: 1, z: 0, face: 'f0' }, colour: 0, kind: 'solid' },
+    ];
+    const faceCoords = height2Walls.map((f) => ({
+      x: f.position.x,
+      y: f.position.y,
+      z: f.position.z,
+    }));
+
+    // Initial bounds built with a size-1 viewer: max.y = 1
+    const size1Viewer: Drawing3DViewerInput = { anchor: { kind: 'cell', x: 1, y: 0, z: 1 }, size: 1 };
+    const initialBounds = computeSlidingOccupancyBounds({
+      cameraTarget: { x: 0, y: 0, z: 0 },
+      viewerCells: getViewerOccupancyCells3D('square3d', [size1Viewer]),
+      faceCoords,
+      defaultFloor: true,
+    });
+    expect(initialBounds.max.y).toBe(1);
+
+    // Selecting/adding a size-3 or size-4 viewer at anchor.y = 0 must signal out-of-range Y
+    for (const largeViewer of [
+      { anchor: { kind: 'cell', x: 5, y: 0, z: 5 }, size: 3 } as Drawing3DViewerInput,
+      { anchor: { kind: 'vertex', x: 5, y: 0, z: 5, v: 0 }, size: 4 } as Drawing3DViewerInput,
+    ]) {
+      expect(
+        hasOutOfRangeOccupancyY3D('square3d', [largeViewer], height2Walls, initialBounds)
+      ).toBe(true);
+
+      const expandedBounds = computeSlidingOccupancyBounds({
+        cameraTarget: { x: 0, y: 0, z: 0 },
+        viewerCells: getViewerOccupancyCells3D('square3d', [largeViewer]),
+        faceCoords,
+        defaultFloor: true,
+      });
+      expect(shouldExpandOccupancyY(initialBounds, expandedBounds)).toBe(true);
+      expect(expandedBounds.max.y).toBe(largeViewer.size - 1);
+
+      // Once expanded, no further rebuild should be triggered
+      expect(
+        hasOutOfRangeOccupancyY3D('square3d', [largeViewer], height2Walls, expandedBounds)
+      ).toBe(false);
+    }
+
+    // A distant out-of-XZ-window size-4 viewer must not trigger vertical expansion
+    const distantSize4: Drawing3DViewerInput = {
+      anchor: { kind: 'vertex', x: 100, y: 0, z: 100, v: 0 },
+      size: 4,
+    };
+    expect(
+      hasOutOfRangeOccupancyY3D('square3d', [distantSize4], height2Walls, initialBounds)
+    ).toBe(false);
+    expect(filterInBoundsViewerEyes3D('square3d', [distantSize4], initialBounds)).toEqual([]);
+  });
+
+  test('getViewerOccupancyCells3D preserves both base anchor Y and eye Y for negative-elevation large tokens', () => {
+    const undergroundSize3: Drawing3DViewerInput = {
+      anchor: { kind: 'cell', x: 0, y: -3, z: 0 },
+      size: 3,
+    };
+    const cells = getViewerOccupancyCells3D('square3d', [undergroundSize3]);
+    expect(cells).toContainEqual({ x: 0, y: -3, z: 0 });
+    expect(cells).toContainEqual({ x: 0, y: -1, z: 0 });
+
+    const bounds = computeSlidingOccupancyBounds({
+      cameraTarget: { x: 0, y: 0, z: 0 },
+      viewerCells: cells,
+      faceCoords: [],
+      defaultFloor: true,
+    });
+    expect(bounds.min.y).toBeLessThanOrEqual(-3);
+    expect(bounds.max.y).toBeGreaterThanOrEqual(0);
+    expect(filterInBoundsViewerEyes3D('square3d', [undergroundSize3], bounds)).toEqual([
+      getToken3DEyeWorldPosition('square3d', undergroundSize3.anchor, undergroundSize3.size),
+    ]);
   });
 });
