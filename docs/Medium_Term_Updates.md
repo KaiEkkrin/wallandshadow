@@ -45,13 +45,6 @@ When stable ships:
 4. Run `npm run test:server`.
 5. Remove the `@esbuild-kit/core-utils` [override](#overrides).
 
-### Hono 5
-
-Hono 5 is out, while Hono 4 receives security fixes until the end of April 2027.
-Upgrading is a major-version migration across `was-web/server/` (plus checking
-`hono-rate-limiter` and `@hono/node-server` compatibility). Plan and run the full
-server integration and E2E suites before cutting over.
-
 ### React Compiler lint rules
 
 `eslint-plugin-react-hooks` folds the React Compiler rules into `recommended`. Most pass
