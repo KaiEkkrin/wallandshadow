@@ -36,6 +36,12 @@ on:
       - '.github/workflows/deploy-server-test.yml'
   workflow_dispatch:
 
+# Run test deploys strictly sequentially: never interrupt an active deploy,
+# and let GitHub Actions cancel any intermediate un-started queued runs.
+concurrency:
+  group: deploy-server-test
+  cancel-in-progress: false
+
 permissions:
   contents: read
   packages: write
