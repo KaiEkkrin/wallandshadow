@@ -4,6 +4,7 @@ import '../App.css';
 import MapCards from './MapCards';
 import MapCloneModal from './MapCloneModal';
 import MapEditorModal from './MapEditorModal';
+import MapImportModal from './MapImportModal';
 import { StatusContext } from './StatusContext';
 import { UserContext } from './UserContext';
 
@@ -33,6 +34,7 @@ function MapCollection({ adventures, maps, showNewMap, deleteMap, pickImage }: I
   const [showCloneMap, setShowCloneMap] = useState(false);
   const [showDeleteMap, setShowDeleteMap] = useState(false);
   const [showEditMap, setShowEditMap] = useState(false);
+  const [showImportMap, setShowImportMap] = useState(false);
 
   // Clone map state
   const cloneAdventure = useMemo(
@@ -50,6 +52,10 @@ function MapCollection({ adventures, maps, showNewMap, deleteMap, pickImage }: I
   const handleNewMapClick = useCallback(() => {
     setShowEditMap(true);
   }, [setShowEditMap]);
+
+  const handleImportMapClick = useCallback(() => {
+    setShowImportMap(true);
+  }, [setShowImportMap]);
 
   const handleCloneMapClick = useCallback((m: IMapSummary) => {
     setCloneSourceMap(m);
@@ -99,7 +105,8 @@ function MapCollection({ adventures, maps, showNewMap, deleteMap, pickImage }: I
     setShowCloneMap(false);
     setShowDeleteMap(false);
     setShowEditMap(false);
-  }, [setEditId, setShowCloneMap, setShowDeleteMap, setShowEditMap]);
+    setShowImportMap(false);
+  }, [setEditId, setShowCloneMap, setShowDeleteMap, setShowEditMap, setShowImportMap]);
 
   const handleNewMapSave = useCallback(async (adventureId: string, map: IMap) => {
     if (api === undefined) {
@@ -145,6 +152,7 @@ function MapCollection({ adventures, maps, showNewMap, deleteMap, pickImage }: I
   return (
     <div>
       <MapCards showNewMapCard={showNewMap} createMap={handleNewMapClick}
+        importMap={handleImportMapClick}
         adventures={adventures} maps={maps}
         cloneMap={canDeleteMap ? handleCloneMapClick : undefined}
         exportMap={canDeleteMap ? handleExportMapClick : undefined}
@@ -154,6 +162,8 @@ function MapCollection({ adventures, maps, showNewMap, deleteMap, pickImage }: I
         handleClose={handleModalClose} />
       <MapEditorModal show={showEditMap} adventures={newMapAdventures} map={undefined}
         handleClose={handleModalClose} handleSave={handleNewMapSave} />
+      <MapImportModal show={showImportMap} adventures={newMapAdventures}
+        handleClose={handleModalClose} />
       <Modal show={showDeleteMap} onHide={handleModalClose}>
         <Modal.Header closeButton>
           <Modal.Title>Delete map</Modal.Title>

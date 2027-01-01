@@ -39,21 +39,29 @@ function formatMapType(ty: MapType): string {
 interface INewMapCardProps {
   collapsing: boolean;
   handleNewMapClick: (() => void) | undefined;
+  handleImportMapClick: (() => void) | undefined;
 }
 
-function NewMapCard({ collapsing, handleNewMapClick }: INewMapCardProps) {
+function NewMapCard({ collapsing, handleNewMapClick, handleImportMapClick }: INewMapCardProps) {
+  const buttons = (
+    <Fragment>
+      <Button onClick={() => handleNewMapClick?.()}>New map</Button>
+      {handleImportMapClick !== undefined && (
+        <Button variant="secondary" className="ms-2" onClick={handleImportMapClick}>
+          Import map
+        </Button>
+      )}
+    </Fragment>
+  );
+
   return collapsing ? (
     <Card bg="dark" text="white">
-      <Card.Header>
-        <Button onClick={() => handleNewMapClick?.()}>New map</Button>
-      </Card.Header>
+      <Card.Header>{buttons}</Card.Header>
     </Card>
   ) : (
     <div className="col">
       <Card className="h-100" bg="dark" text="white">
-        <Card.Body>
-          <Button onClick={() => handleNewMapClick?.()}>New map</Button>
-        </Card.Body>
+        <Card.Body>{buttons}</Card.Body>
       </Card>
     </div>
   );
@@ -93,7 +101,7 @@ function MapCard({ collapsing, adventures, map, cloneMap, exportMap, deleteMap, 
       <OverlayTrigger key={key} placement="top" overlay={
         <Tooltip id={key + "-tooltip"}>Export map</Tooltip>
       }>
-        <Button variant="secondary" onClick={() => exportMap?.(map)}>
+        <Button variant="secondary" aria-label="Export map" onClick={() => exportMap?.(map)}>
           <FontAwesomeIcon icon={faDownload} color="white" />
         </Button>
       </OverlayTrigger>
@@ -181,6 +189,7 @@ export interface IMapCardsProps {
   adventures: IAdventureSummary[];
   maps: IMapSummary[];
   createMap: (() => void) | undefined;
+  importMap: (() => void) | undefined;
   cloneMap: ((map: IMapSummary) => void) | undefined;
   exportMap: ((map: IMapSummary) => void) | undefined;
   deleteMap: ((map: IMapSummary) => void) | undefined;
@@ -202,7 +211,9 @@ function MapCards(props: IMapCardsProps) {
 
     if (props.showNewMapCard && props.createMap !== undefined) {
       cardList.splice(0, 0, (
-        <NewMapCard collapsing={collapsing} key="new" handleNewMapClick={props.createMap} />
+        <NewMapCard collapsing={collapsing} key="new"
+          handleNewMapClick={props.createMap}
+          handleImportMapClick={props.importMap} />
       ));
     }
 
