@@ -1,14 +1,16 @@
 import { IAnnotation } from "./annotation";
 import { Change, ChangeCategory, ChangeType, AreaAdd, AreaRemove, PlayerAreaAdd, PlayerAreaRemove, TokenAdd, WallAdd, WallRemove, TokenRemove, TokenMove, NoteAdd, NoteRemove, createAreaAdd, createWallAdd, createNoteAdd, createTokenAdd, ImageAdd, ImageRemove, createImageAdd, createPlayerAreaAdd } from "./change";
-import { GridCoord, GridEdge } from "./coord";
-import { IFeature, IToken, IFeatureDictionary, ITokenDictionary, IAreaDictionary, StripedArea } from "./feature";
+import { IFeature, IToken, IFeatureDictionary, ITokenDictionary, IAreaDictionary, StripedArea, FeatureDictionary } from "./feature";
+import { coordString, edgeString, GridCoord, GridEdge } from "./coord";
 import { IMapImage } from "./image";
-import { IMap } from "./map";
+import { IMap, MapType2D } from "./map";
 import { IUserPolicy } from "./policy";
+import { getTokenGeometry } from "./tokenGeometry";
+import { SimpleTokenDrawing, Tokens } from "./tokens";
 
 import { v7 as uuidv7 } from 'uuid';
 import fluent from "fluent-iterable";
-import { IIdDictionary } from "./identified";
+import { IdDictionary, IIdDictionary } from "./identified";
 
 export interface IChangeTracker {
   objectCount: number;
@@ -34,6 +36,25 @@ export interface IChangeTracker {
 
   // Gets a minimal collection of changes to add everything in this tracker.
   getConsolidated: () => Change[];
+}
+
+export function createChangeTracker2D(
+  ty: MapType2D,
+  userPolicy: IUserPolicy | undefined,
+): { tracker: SimpleChangeTracker; tokens: ITokenDictionary } {
+  const tokens = new Tokens(getTokenGeometry(ty), new SimpleTokenDrawing());
+  const outlineTokens = new Tokens(getTokenGeometry(ty), new SimpleTokenDrawing());
+  const tracker = new SimpleChangeTracker(
+    new FeatureDictionary<GridCoord, StripedArea>(coordString),
+    new FeatureDictionary<GridCoord, StripedArea>(coordString),
+    tokens,
+    outlineTokens,
+    new FeatureDictionary<GridEdge, IFeature<GridEdge>>(edgeString),
+    new FeatureDictionary<GridCoord, IAnnotation>(coordString),
+    new IdDictionary<IMapImage>(),
+    userPolicy,
+  );
+  return { tracker, tokens };
 }
 
 // A simple implementation for testing, etc.

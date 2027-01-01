@@ -7,23 +7,13 @@ import {
   Changes3D,
   CHANGES_3D_VERSION,
   MAX_CHANGES_3D_BATCH,
-  SimpleChangeTracker,
   SimpleChangeTracker3D,
+  createChangeTracker2D,
   trackChanges,
   trackChanges3D,
   validateChanges3D,
   validateChanges3DArray,
-  GridCoord,
-  GridEdge,
-  coordString,
-  edgeString,
-  FeatureDictionary,
-  IFeature,
   ITokenDictionary,
-  StripedArea,
-  IdDictionary,
-  IMapImage,
-  IAnnotation,
   IMap,
   IMapOptions3D,
   MapType,
@@ -37,9 +27,6 @@ import {
   getUserPolicy,
   IInviteExpiryPolicy,
   defaultInviteExpiryPolicy,
-  getTokenGeometry,
-  Tokens,
-  SimpleTokenDrawing,
   createChangesConverter,
   createTokenAdd,
   createTokenRemove,
@@ -86,19 +73,10 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 // ─── Shared query helpers ────────────────────────────────────────────────────
 
 function buildMapChangeTracker(m: IMap, ownerPolicy: IUserPolicy | undefined) {
-  const tokens = new Tokens(getTokenGeometry(m.ty), new SimpleTokenDrawing());
-  const outlineTokens = new Tokens(getTokenGeometry(m.ty), new SimpleTokenDrawing());
-  const tracker = new SimpleChangeTracker(
-    new FeatureDictionary<GridCoord, StripedArea>(coordString),
-    new FeatureDictionary<GridCoord, StripedArea>(coordString),
-    tokens,
-    outlineTokens,
-    new FeatureDictionary<GridEdge, IFeature<GridEdge>>(edgeString),
-    new FeatureDictionary<GridCoord, IAnnotation>(coordString),
-    new IdDictionary<IMapImage>(),
-    ownerPolicy,
-  );
-  return { tracker, tokens };
+  if (is3DMapType(m.ty)) {
+    throwApiError('internal', `Expected 2D map type, got ${m.ty}`);
+  }
+  return createChangeTracker2D(m.ty, ownerPolicy);
 }
 
 async function reconcileTokenSprites(
