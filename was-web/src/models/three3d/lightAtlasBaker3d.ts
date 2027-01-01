@@ -170,6 +170,14 @@ export class TileSelectiveAtlasBaker3D {
     if (this._quadMesh.material !== bakeMaterial) {
       this._quadMesh.material = bakeMaterial;
     }
+    if (this._quadMesh.count === 0) {
+      this._tmpMatrix.identity();
+      this._quadMesh.setMatrixAt(0, this._tmpMatrix);
+      this._tileIndexAttr.setX(0, 0);
+      this._quadMesh.count = 1;
+      this._quadMesh.instanceMatrix.needsUpdate = true;
+      this._tileIndexAttr.needsUpdate = true;
+    }
     return {
       scene: this._bakeScene,
       camera: this._bakeCamera,

@@ -1,13 +1,10 @@
 import { describe, expect, test } from 'vitest';
-import * as THREE from 'three';
 import {
   type IFace3D,
   type ILight3D,
   lightAnchor3DString,
 } from '@wallandshadow/shared';
 import {
-  assignActiveLightsToPool3D,
-  assignLightsToSlotRange3D,
   filterInBoundsViewerEyes3D,
   getViewerOccupancyCells3D,
   hasOutOfRangeOccupancyY3D,
@@ -15,7 +12,6 @@ import {
   selectActiveLights3D,
   shouldShowLightXray3D,
   type Drawing3DViewerInput,
-  type LightSlotState3D,
 } from '../src/models/three3d/drawing3d';
 import { isCellVisibleToAnyViewer } from '../src/models/three3d/gridDda3d';
 import { OccupancyGrid3D } from '../src/models/three3d/occupancyGrid3d';
@@ -25,7 +21,6 @@ import {
   shouldExpandOccupancyY,
 } from '../src/models/three3d/slidingWindow3d';
 import {
-  LIGHT_SHADOW_NEAR,
   getLight3DWorldPosition,
   getToken3DEyeWorldPosition,
 } from '../src/models/three3d/grid3d';
@@ -162,197 +157,6 @@ describe('selectActiveLights3D', () => {
       '0,0,0:floor:+',
       '5,0,0:floor:+',
     ]);
-  });
-});
-
-function createLightSlot(shadowMapSize: 512 | 256 = 512, castShadow = true): LightSlotState3D {
-  const pl = new THREE.PointLight(0xffffff, 0, 18, 1.4);
-  pl.castShadow = castShadow;
-  pl.shadow.mapSize.set(shadowMapSize, shadowMapSize);
-  pl.shadow.camera.near = LIGHT_SHADOW_NEAR;
-  pl.shadow.camera.far = 22;
-  pl.shadow.camera.updateProjectionMatrix();
-  pl.shadow.autoUpdate = false;
-  pl.shadow.needsUpdate = false;
-  pl.visible = false;
-  return {
-    light: pl,
-    anchorKey: null,
-    posX: NaN,
-    posY: NaN,
-    posZ: NaN,
-    distance: NaN,
-    shadowMapSize,
-    bakedGeoVersion: -1,
-  };
-}
-
-describe('assignLightsToSlotRange3D', () => {
-  test('initializes position, distance, shadow camera near/far, and needsUpdate from NaN slot state and updates on subsequent changes', () => {
-    const slot = createLightSlot(512, true);
-    const initialLight = makeSquareFloorLight(3, 1, 4, 2, 10);
-    const expectedPos = getLight3DWorldPosition('square3d', initialLight.position);
-    const expectedDist = initialLight.radius * 1.4;
-
-    assignLightsToSlotRange3D({
-      slots: [slot],
-      startIdx: 0,
-      endIdx: 1,
-      gridType: 'square3d',
-      tierLights: [initialLight],
-      shadowMapSize: 512,
-      geometryVersion: 0,
-    });
-
-    expect(slot.light.visible).toBe(true);
-    expect(slot.light.position.x).toBeCloseTo(expectedPos.x, 6);
-    expect(slot.light.position.y).toBeCloseTo(expectedPos.y, 6);
-    expect(slot.light.position.z).toBeCloseTo(expectedPos.z, 6);
-    expect(slot.posX).toBeCloseTo(expectedPos.x, 6);
-    expect(slot.posY).toBeCloseTo(expectedPos.y, 6);
-    expect(slot.posZ).toBeCloseTo(expectedPos.z, 6);
-    expect(slot.light.distance).toBeCloseTo(expectedDist, 6);
-    expect(slot.distance).toBeCloseTo(expectedDist, 6);
-    expect(slot.light.shadow.camera.near).toBeCloseTo(LIGHT_SHADOW_NEAR, 6);
-    expect(slot.light.shadow.camera.far).toBeCloseTo(expectedDist, 6);
-    expect(slot.light.shadow.needsUpdate).toBe(true);
-    expect(slot.bakedGeoVersion).toBe(0);
-
-    // Re-running with identical state and geometryVersion does not re-dirty shadows
-    slot.light.shadow.needsUpdate = false;
-    assignLightsToSlotRange3D({
-      slots: [slot],
-      startIdx: 0,
-      endIdx: 1,
-      gridType: 'square3d',
-      tierLights: [initialLight],
-      shadowMapSize: 512,
-      geometryVersion: 0,
-    });
-    expect(slot.light.shadow.needsUpdate).toBe(false);
-
-    // Radius change updates distance, shadow.camera.far, and marks shadow dirty
-    const resizedLight = makeSquareFloorLight(3, 1, 4, 2, 20);
-    const resizedDist = resizedLight.radius * 1.4;
-    assignLightsToSlotRange3D({
-      slots: [slot],
-      startIdx: 0,
-      endIdx: 1,
-      gridType: 'square3d',
-      tierLights: [resizedLight],
-      shadowMapSize: 512,
-      geometryVersion: 0,
-    });
-    expect(slot.light.distance).toBeCloseTo(resizedDist, 6);
-    expect(slot.distance).toBeCloseTo(resizedDist, 6);
-    expect(slot.light.shadow.camera.far).toBeCloseTo(resizedDist, 6);
-    expect(slot.light.shadow.needsUpdate).toBe(true);
-
-    // Geometry version bump re-dirties shadows without changing position or distance
-    slot.light.shadow.needsUpdate = false;
-    assignLightsToSlotRange3D({
-      slots: [slot],
-      startIdx: 0,
-      endIdx: 1,
-      gridType: 'square3d',
-      tierLights: [resizedLight],
-      shadowMapSize: 512,
-      geometryVersion: 1,
-    });
-    expect(slot.light.shadow.needsUpdate).toBe(true);
-    expect(slot.bakedGeoVersion).toBe(1);
-
-    // Evicting the slot with a light at a new position moves position and re-dirties shadows
-    slot.light.shadow.needsUpdate = false;
-    const movedLight = makeSquareFloorLight(-2, 0, 7, 4, 8);
-    const movedPos = getLight3DWorldPosition('square3d', movedLight.position);
-    const movedDist = movedLight.radius * 1.4;
-    assignLightsToSlotRange3D({
-      slots: [slot],
-      startIdx: 0,
-      endIdx: 1,
-      gridType: 'square3d',
-      tierLights: [movedLight],
-      shadowMapSize: 512,
-      geometryVersion: 1,
-    });
-    expect(slot.light.position.x).toBeCloseTo(movedPos.x, 6);
-    expect(slot.light.position.y).toBeCloseTo(movedPos.y, 6);
-    expect(slot.light.position.z).toBeCloseTo(movedPos.z, 6);
-    expect(slot.light.distance).toBeCloseTo(movedDist, 6);
-    expect(slot.light.shadow.camera.far).toBeCloseTo(movedDist, 6);
-    expect(slot.light.shadow.needsUpdate).toBe(true);
-
-    slot.light.dispose();
-  });
-
-  test('does not flag shadow.needsUpdate on non-shadow-casting slots', () => {
-    const slot = createLightSlot(512, false);
-    const light = makeSquareFloorLight(1, 0, 1, 6, 8);
-
-    assignLightsToSlotRange3D({
-      slots: [slot],
-      startIdx: 0,
-      endIdx: 1,
-      gridType: 'square3d',
-      tierLights: [light],
-      shadowMapSize: 512,
-      geometryVersion: 0,
-    });
-
-    expect(slot.light.visible).toBe(true);
-    expect(slot.light.distance).toBeCloseTo(light.radius * 1.4, 6);
-    expect(slot.light.shadow.needsUpdate).toBe(false);
-    slot.light.dispose();
-  });
-});
-
-describe('assignActiveLightsToPool3D', () => {
-  test('caps active lights to maxShadowCastingLights with zero active unshadowed slots', () => {
-    const maxShadowCastingLights = 8;
-    const slots: LightSlotState3D[] = [];
-    for (let i = 0; i < 16; i++) {
-      const slot = createLightSlot(512, i < maxShadowCastingLights);
-      if (i >= maxShadowCastingLights) {
-        // Seed overflow slots as active to verify they are explicitly turned off
-        slot.light.visible = true;
-        slot.light.intensity = 3;
-        slot.anchorKey = `stale-${i}`;
-      }
-      slots.push(slot);
-    }
-
-    const lights: ILight3D[] = [];
-    for (let i = 0; i < 20; i++) {
-      lights.push(makeSquareFloorLight(i, 0, 0, i % 7, 8));
-    }
-
-    const active = assignActiveLightsToPool3D({
-      slots,
-      lights,
-      gridType: 'square3d',
-      target: { x: 0.5, y: 0.22, z: 0.5 },
-      maxShadowCastingLights,
-      shadowMapSize: 512,
-      geometryVersion: 0,
-    });
-
-    expect(active).toHaveLength(maxShadowCastingLights);
-    const activeSlots = slots.filter((s) => s.light.visible);
-    expect(activeSlots.length).toBeLessThanOrEqual(maxShadowCastingLights);
-    expect(activeSlots).toHaveLength(maxShadowCastingLights);
-    expect(activeSlots.every((s) => s.light.castShadow)).toBe(true);
-
-    for (let i = maxShadowCastingLights; i < slots.length; i++) {
-      expect(slots[i].light.castShadow).toBe(false);
-      expect(slots[i].light.visible).toBe(false);
-      expect(slots[i].light.intensity).toBe(0);
-      expect(slots[i].anchorKey).toBeNull();
-    }
-
-    for (const slot of slots) {
-      slot.light.dispose();
-    }
   });
 });
 

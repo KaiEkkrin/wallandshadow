@@ -1,5 +1,6 @@
 import { describe, expect, test, vi } from 'vitest';
 import { CameraController3D } from '../src/models/three3d/camera3d';
+import { RenderScheduler3D } from '../src/models/three3d/drawing3d';
 import { OccupancyGrid3D } from '../src/models/three3d/occupancyGrid3d';
 import {
   DEFAULT_FLOOR_RECENTER_MARGIN_XZ,
@@ -146,5 +147,161 @@ describe('drawing3dLifecycle primitives', () => {
     expect(
       shouldRecenterWindowXZ(floorWindow, { x: 0, y: 0, z: -13 }, DEFAULT_FLOOR_RECENTER_MARGIN_XZ)
     ).toBe(true);
+  });
+});
+
+describe('RenderScheduler3D', () => {
+  function createFakeRaf() {
+    let nextId = 1;
+    const queue = new Map<number, () => void>();
+    const scheduleFrame = vi.fn((cb: () => void) => {
+      const id = nextId++;
+      queue.set(id, cb);
+      return id;
+    });
+    const cancelFrame = vi.fn((id: number) => {
+      queue.delete(id);
+    });
+    const flushOne = () => {
+      const next = queue.entries().next();
+      if (next.done) return false;
+      const [id, cb] = next.value;
+      queue.delete(id);
+      cb();
+      return true;
+    };
+    return { queue, scheduleFrame, cancelFrame, flushOne };
+  }
+
+  test('schedules zero rAF callbacks before first requestRender()', () => {
+    const raf = createFakeRaf();
+    const onFrame = vi.fn();
+    const scheduler = new RenderScheduler3D({
+      onFrame,
+      hasPendingWork: () => false,
+      scheduleFrame: raf.scheduleFrame,
+      cancelFrame: raf.cancelFrame,
+    });
+
+    expect(scheduler.state).toBe('idle');
+    expect(scheduler.renderedFrames).toBe(0);
+    expect(raf.scheduleFrame).not.toHaveBeenCalled();
+    expect(onFrame).not.toHaveBeenCalled();
+  });
+
+  test('coalesces multiple requestRender() calls in the same tick into 1 rAF callback', () => {
+    const raf = createFakeRaf();
+    const onFrame = vi.fn();
+    const scheduler = new RenderScheduler3D({
+      onFrame,
+      hasPendingWork: () => false,
+      scheduleFrame: raf.scheduleFrame,
+      cancelFrame: raf.cancelFrame,
+    });
+
+    scheduler.requestRender();
+    scheduler.requestRender();
+    scheduler.requestRender();
+
+    expect(scheduler.state).toBe('active');
+    expect(raf.scheduleFrame).toHaveBeenCalledTimes(1);
+    expect(raf.queue.size).toBe(1);
+
+    expect(raf.flushOne()).toBe(true);
+    expect(onFrame).toHaveBeenCalledTimes(1);
+    expect(scheduler.renderedFrames).toBe(1);
+    expect(scheduler.state).toBe('idle');
+    expect(raf.queue.size).toBe(0);
+  });
+
+  test('keeps scheduling across consecutive frames while hasPendingWork() is true, then goes idle', () => {
+    const raf = createFakeRaf();
+    let remainingWork = 3;
+    const onFrame = vi.fn(() => {
+      if (remainingWork > 0) {
+        remainingWork--;
+      }
+    });
+    const scheduler = new RenderScheduler3D({
+      onFrame,
+      hasPendingWork: () => remainingWork > 0,
+      scheduleFrame: raf.scheduleFrame,
+      cancelFrame: raf.cancelFrame,
+    });
+
+    scheduler.requestRender();
+    expect(scheduler.state).toBe('active');
+
+    // Frame 1: remaining 3 -> 2 (reschedules)
+    expect(raf.flushOne()).toBe(true);
+    expect(scheduler.state).toBe('active');
+    expect(scheduler.renderedFrames).toBe(1);
+    expect(raf.queue.size).toBe(1);
+
+    // Frame 2: remaining 2 -> 1 (reschedules)
+    expect(raf.flushOne()).toBe(true);
+    expect(scheduler.state).toBe('active');
+    expect(scheduler.renderedFrames).toBe(2);
+    expect(raf.queue.size).toBe(1);
+
+    // Frame 3: remaining 1 -> 0 (transitions to idle)
+    expect(raf.flushOne()).toBe(true);
+    expect(scheduler.state).toBe('idle');
+    expect(scheduler.renderedFrames).toBe(3);
+    expect(raf.queue.size).toBe(0);
+    expect(raf.scheduleFrame).toHaveBeenCalledTimes(3);
+  });
+
+  test('dispose() cancels any queued rAF and ignores subsequent requestRender() calls', () => {
+    const raf = createFakeRaf();
+    const onFrame = vi.fn();
+    const scheduler = new RenderScheduler3D({
+      onFrame,
+      hasPendingWork: () => true,
+      scheduleFrame: raf.scheduleFrame,
+      cancelFrame: raf.cancelFrame,
+    });
+
+    scheduler.requestRender();
+    expect(raf.scheduleFrame).toHaveBeenCalledTimes(1);
+    expect(raf.queue.size).toBe(1);
+
+    scheduler.dispose();
+    expect(raf.cancelFrame).toHaveBeenCalledTimes(1);
+    expect(raf.queue.size).toBe(0);
+    expect(scheduler.state).toBe('idle');
+
+    scheduler.requestRender();
+    expect(raf.scheduleFrame).toHaveBeenCalledTimes(1);
+    expect(raf.flushOne()).toBe(false);
+    expect(onFrame).not.toHaveBeenCalled();
+  });
+
+  test('handles requestRender() and dispose() invoked re-entrantly from onFrame()', () => {
+    const raf = createFakeRaf();
+    let triggerRequeue = true;
+    const scheduler = new RenderScheduler3D({
+      onFrame: () => {
+        if (triggerRequeue) {
+          triggerRequeue = false;
+          scheduler.requestRender();
+        } else {
+          scheduler.dispose();
+        }
+      },
+      hasPendingWork: () => true,
+      scheduleFrame: raf.scheduleFrame,
+      cancelFrame: raf.cancelFrame,
+    });
+
+    scheduler.requestRender();
+    expect(raf.flushOne()).toBe(true);
+    expect(raf.scheduleFrame).toHaveBeenCalledTimes(2);
+    expect(scheduler.state).toBe('active');
+
+    expect(raf.flushOne()).toBe(true);
+    expect(scheduler.state).toBe('idle');
+    expect(raf.queue.size).toBe(0);
+    expect(raf.scheduleFrame).toHaveBeenCalledTimes(2);
   });
 });
