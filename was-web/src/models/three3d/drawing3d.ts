@@ -704,6 +704,61 @@ export function shouldShowLightXray3D(
 }
 
 /**
+ * Returns the occupancy grid cells that must be covered for `viewers`: each
+ * viewer's base anchor cell plus its resolved LoS eye cell (which rises up to
+ * `anchor.y + size - 1` for size 2..4 tokens and may differ in X/Z on hex
+ * vertex anchors).
+ */
+export function getViewerOccupancyCells3D(
+  gridType: GridType3D,
+  viewers: readonly Drawing3DViewerInput[]
+): GridCoord3D[] {
+  const cells: GridCoord3D[] = [];
+  for (let i = 0; i < viewers.length; i++) {
+    const v = viewers[i];
+    const anchorCell: GridCoord3D = { x: v.anchor.x, y: v.anchor.y, z: v.anchor.z };
+    cells.push(anchorCell);
+    const eye = getToken3DEyeWorldPosition(gridType, v.anchor, v.size);
+    const eyeCell = worldToCellCoord(gridType, eye.x, eye.y, eye.z);
+    if (
+      eyeCell.x !== anchorCell.x ||
+      eyeCell.y !== anchorCell.y ||
+      eyeCell.z !== anchorCell.z
+    ) {
+      cells.push(eyeCell);
+    }
+  }
+  return cells;
+}
+
+/**
+ * Returns true if any in-window face or viewer occupancy cell (including large
+ * token eye heights) extends vertically beyond `bounds.min.y..bounds.max.y`.
+ */
+export function hasOutOfRangeOccupancyY3D(
+  gridType: GridType3D,
+  viewers: readonly Drawing3DViewerInput[],
+  faces: readonly IFace3D[],
+  bounds: WindowBounds3D
+): boolean {
+  const { min, max } = bounds;
+  const viewerCells = getViewerOccupancyCells3D(gridType, viewers);
+  for (let i = 0; i < viewerCells.length; i++) {
+    const c = viewerCells[i];
+    if (c.x >= min.x && c.x <= max.x && c.z >= min.z && c.z <= max.z) {
+      if (c.y < min.y || c.y > max.y) return true;
+    }
+  }
+  for (let i = 0; i < faces.length; i++) {
+    const p = faces[i].position;
+    if (p.x >= min.x && p.x <= max.x && p.z >= min.z && p.z <= max.z) {
+      if (p.y < min.y || p.y > max.y) return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Resolves active viewer eye positions for GPU/CPU Grid-DDA, excluding any viewer
  * whose eye cell lies outside `occupancyBounds`. An out-of-window viewer's surrounding
  * walls are not populated in `OccupancyGrid3D`, so tracing rays from it would see
@@ -1364,20 +1419,12 @@ export class Drawing3D {
   }
 
   private _hasOutOfRangeY(snapshot: Drawing3DSnapshot, bounds: WindowBounds3D): boolean {
-    const { min, max } = bounds;
-    for (let i = 0; i < snapshot.viewers.length; i++) {
-      const a = snapshot.viewers[i].anchor;
-      if (a.x >= min.x && a.x <= max.x && a.z >= min.z && a.z <= max.z) {
-        if (a.y < min.y || a.y > max.y) return true;
-      }
-    }
-    for (let i = 0; i < snapshot.faces.length; i++) {
-      const p = snapshot.faces[i].position;
-      if (p.x >= min.x && p.x <= max.x && p.z >= min.z && p.z <= max.z) {
-        if (p.y < min.y || p.y > max.y) return true;
-      }
-    }
-    return false;
+    return hasOutOfRangeOccupancyY3D(
+      snapshot.gridType,
+      snapshot.viewers,
+      snapshot.faces,
+      bounds
+    );
   }
 
   private _syncAllFromSnapshot(snapshot: Drawing3DSnapshot, forceOccupancyRebuild: boolean): void {
@@ -1398,11 +1445,7 @@ export class Drawing3D {
     ) {
       const desired = computeSlidingOccupancyBounds({
         cameraTarget: camCell,
-        viewerCells: snapshot.viewers.map((v) => ({
-          x: v.anchor.x,
-          y: v.anchor.y,
-          z: v.anchor.z,
-        })),
+        viewerCells: getViewerOccupancyCells3D(snapshot.gridType, snapshot.viewers),
         faceCoords: snapshot.faces.map((f) => ({
           x: f.position.x,
           y: f.position.y,
@@ -1471,11 +1514,7 @@ export class Drawing3D {
       precomputedBounds ??
       computeSlidingOccupancyBounds({
         cameraTarget: camCell,
-        viewerCells: snapshot.viewers.map((v) => ({
-          x: v.anchor.x,
-          y: v.anchor.y,
-          z: v.anchor.z,
-        })),
+        viewerCells: getViewerOccupancyCells3D(snapshot.gridType, snapshot.viewers),
         faceCoords: snapshot.faces.map((f) => ({
           x: f.position.x,
           y: f.position.y,
