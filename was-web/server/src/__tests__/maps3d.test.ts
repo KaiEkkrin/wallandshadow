@@ -4,10 +4,13 @@ import { WebSocketServer } from 'ws';
 import { v7 as uuidv7 } from 'uuid';
 import {
   CHANGES_3D_VERSION,
+  DEFAULT_LIGHT_RADIUS_3D,
   MAX_CHANGES_3D_BATCH,
   MapType,
   createFace3DAdd,
   createFace3DRemove,
+  createLight3DAdd,
+  createLight3DRemove,
   createNote3DAdd,
   createNote3DRemove,
   createToken3DAdd,
@@ -15,6 +18,7 @@ import {
   type Change3D,
   type Changes,
   type Changes3D,
+  type ILight3D,
   type IMapOptions3D,
   type IToken3D,
   type MapType3D,
@@ -644,4 +648,352 @@ describe('3D Maps server integration (square3d & hex3d)', () => {
     expect(openBase!.resync).toBe(true);
     expect(openBase!.chs).toEqual([]);
   });
+});
+
+describe('3D placed lights', () => {
+  test.each<MapType3D>([MapType.Square3D, MapType.Hex3D])(
+    'persists, consolidates (faces before lights), and clones lights on wall, floor, and Y=0 defaultFloor for %s',
+    async (ty) => {
+      const owner = await registerUser(app, `Light Owner ${ty}`);
+      const advId = await createAdventure(app, owner.token, `Light Adv ${ty}`);
+
+      const mapRes = await apiPost(app, `/api/adventures/${advId}/maps`, {
+        name: `Lights ${ty}`, ty, options3d: { defaultFloor: true },
+      }, owner.token);
+      expect(mapRes.status).toBe(201);
+      const { id: mapId } = (await mapRes.json()) as { id: string };
+
+      const wallFace = ty === MapType.Hex3D ? 'f2' as const : 'f0' as const;
+      const wallPos = { x: 0, y: 0, z: 0, face: wallFace };
+      const upperFloorPos = { x: 1, y: 1, z: 1, face: 'floor' as const };
+      const y0FloorPos = { x: 2, y: 0, z: 2, face: 'floor' as const };
+
+      const wallLight: ILight3D = {
+        position: { face: wallPos, side: -1 },
+        colour: 0,
+        radius: DEFAULT_LIGHT_RADIUS_3D,
+      };
+      const floorLight: ILight3D = {
+        position: { face: upperFloorPos, side: 1 },
+        colour: 2,
+        radius: 12,
+      };
+      const y0Light: ILight3D = {
+        position: { face: y0FloorPos, side: 1 },
+        colour: 6,
+        radius: 6,
+      };
+
+      const wsOwner = await connectWs(port, owner.token);
+      const wsReader = await connectWs(port, owner.token);
+      try {
+        const initSnapPromise = waitForFrame(wsOwner, f => f.type === 'snapshot' && f.subId === 1);
+        send(wsOwner, { type: 'subscribe', subId: 1, scope: 'mapChanges', id: mapId });
+        await initSnapPromise;
+
+        // Include lightAdd before its host faceAdd to verify order-independent replay
+        const ackPromise = waitForFrame(wsOwner, f => f.type === 'mapChangeAck' && f.ackId === 201);
+        send(wsOwner, {
+          type: 'mapChange',
+          ackId: 201,
+          adventureId: advId,
+          mapId,
+          chs: [
+            createLight3DAdd(wallLight),
+            createFace3DAdd({ position: wallPos, colour: 1, kind: 'solid' }),
+            createFace3DAdd({ position: upperFloorPos, colour: 3, kind: 'solid' }),
+            createLight3DAdd(floorLight),
+            createLight3DAdd(y0Light),
+          ],
+          idempotencyKey: uuidv7(),
+        });
+        const ack = await ackPromise;
+        expect(ack.error).toBeUndefined();
+
+        const consRes = await apiPost(
+          app,
+          `/api/adventures/${advId}/maps/${mapId}/consolidate`,
+          { resync: false },
+          owner.token,
+        );
+        expect(consRes.status).toBe(204);
+        expect(await countMapChanges(mapId)).toBe(1);
+
+        const base = await getBaseChange3D(mapId);
+        expect(base).toBeDefined();
+        expect(base!.v).toBe(CHANGES_3D_VERSION);
+        expect(base!.resync).toBe(false);
+
+        const faceIndices = base!.chs
+          .map((c, idx) => (c.kind === 'faceAdd' ? idx : -1))
+          .filter(idx => idx >= 0);
+        const lightIndices = base!.chs
+          .map((c, idx) => (c.kind === 'lightAdd' ? idx : -1))
+          .filter(idx => idx >= 0);
+        expect(faceIndices).toHaveLength(2);
+        expect(lightIndices).toHaveLength(3);
+        expect(Math.max(...faceIndices)).toBeLessThan(Math.min(...lightIndices));
+
+        const lightFeatures = base!.chs
+          .filter((c): c is Extract<Change3D, { kind: 'lightAdd' }> => c.kind === 'lightAdd')
+          .map(c => c.feature);
+        expect(lightFeatures).toEqual(expect.arrayContaining([wallLight, floorLight, y0Light]));
+
+        // Re-reading consolidated changes via WS snapshot returns faces before lights
+        const rereadPromise = waitForFrame(wsReader, f => f.type === 'snapshot' && f.subId === 2);
+        send(wsReader, { type: 'subscribe', subId: 2, scope: 'mapChanges', id: mapId });
+        const reread = await rereadPromise;
+        const rereadDocs = (reread.data as { changes: Changes3D[] }).changes;
+        expect(rereadDocs).toHaveLength(1);
+        expect(rereadDocs[0].chs).toEqual(base!.chs);
+
+        // Clone preserves consolidated lights identically
+        const cloneRes = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/clone`, {
+          name: `Cloned Lights ${ty}`,
+          description: 'Light copy',
+        }, owner.token);
+        expect(cloneRes.status).toBe(201);
+        const { id: cloneId } = (await cloneRes.json()) as { id: string };
+
+        const cloneBase = await getBaseChange3D(cloneId);
+        expect(cloneBase).toBeDefined();
+        expect(cloneBase!.v).toBe(CHANGES_3D_VERSION);
+        expect(cloneBase!.chs).toEqual(base!.chs);
+      } finally {
+        wsOwner.close();
+        wsReader.close();
+      }
+    },
+  );
+
+  test.each<MapType3D>([MapType.Square3D, MapType.Hex3D])(
+    'rejects orphaned lights on faceRemove or Y=0 absent hole and allows atomic [lightRemove, faceRemove] for %s',
+    async (ty) => {
+      const owner = await registerUser(app, `Orphan Owner ${ty}`);
+      const advId = await createAdventure(app, owner.token, `Orphan Adv ${ty}`);
+
+      const mapRes = await apiPost(app, `/api/adventures/${advId}/maps`, {
+        name: `Orphan ${ty}`, ty, options3d: { defaultFloor: true },
+      }, owner.token);
+      expect(mapRes.status).toBe(201);
+      const { id: mapId } = (await mapRes.json()) as { id: string };
+
+      const wallFace = ty === MapType.Hex3D ? 'f2' as const : 'f0' as const;
+      const wallPos = { x: 0, y: 0, z: 0, face: wallFace };
+      const upperFloorPos = { x: 1, y: 1, z: 1, face: 'floor' as const };
+      const y0FloorPos = { x: 2, y: 0, z: 2, face: 'floor' as const };
+
+      const wallLightPos = { face: wallPos, side: 1 as const };
+      const upperFloorLightPos = { face: upperFloorPos, side: -1 as const };
+      const y0LightPos = { face: y0FloorPos, side: 1 as const };
+
+      const seedRes = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
+        chs: [
+          createFace3DAdd({ position: wallPos, colour: 1, kind: 'solid' }),
+          createFace3DAdd({ position: upperFloorPos, colour: 2, kind: 'solid' }),
+          createLight3DAdd({ position: wallLightPos, colour: 1, radius: 8 }),
+          createLight3DAdd({ position: upperFloorLightPos, colour: 2, radius: 8 }),
+          createLight3DAdd({ position: y0LightPos, colour: 6, radius: 8 }),
+        ],
+      }, owner.token);
+      expect(seedRes.status).toBe(201);
+
+      const initConsRes = await apiPost(
+        app,
+        `/api/adventures/${advId}/maps/${mapId}/consolidate`,
+        { resync: false },
+        owner.token,
+      );
+      expect(initConsRes.status).toBe(204);
+
+      // Removing host faces or punching a Y=0 hole WITHOUT lightRemove must fail apply on consolidation
+      const orphanWallRes = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
+        chs: [createFace3DRemove(wallPos)],
+      }, owner.token);
+      expect(orphanWallRes.status).toBe(201);
+
+      const orphanFloorRes = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
+        chs: [createFace3DRemove(upperFloorPos)],
+      }, owner.token);
+      expect(orphanFloorRes.status).toBe(201);
+
+      const orphanHoleRes = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
+        chs: [createFace3DAdd({ position: y0FloorPos, colour: 0, kind: 'absent' })],
+      }, owner.token);
+      expect(orphanHoleRes.status).toBe(201);
+
+      const orphanConsRes = await apiPost(
+        app,
+        `/api/adventures/${advId}/maps/${mapId}/consolidate`,
+        { resync: false },
+        owner.token,
+      );
+      expect(orphanConsRes.status).toBe(204);
+
+      const intactBase = await getBaseChange3D(mapId);
+      expect(intactBase).toBeDefined();
+      expect(intactBase!.resync).toBe(true);
+      expect(intactBase!.chs.filter(c => c.kind === 'faceAdd')).toHaveLength(2);
+      expect(intactBase!.chs.filter(c => c.kind === 'lightAdd')).toHaveLength(3);
+
+      // Atomic [lightRemove, faceRemove] (in either order) and [lightRemove, absent hole] succeed
+      const cascadeWallRes = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
+        chs: [createLight3DRemove(wallLightPos), createFace3DRemove(wallPos)],
+      }, owner.token);
+      expect(cascadeWallRes.status).toBe(201);
+
+      const cascadeFloorRes = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
+        chs: [createFace3DRemove(upperFloorPos), createLight3DRemove(upperFloorLightPos)],
+      }, owner.token);
+      expect(cascadeFloorRes.status).toBe(201);
+
+      const cascadeHoleRes = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
+        chs: [
+          createLight3DRemove(y0LightPos),
+          createFace3DAdd({ position: y0FloorPos, colour: 0, kind: 'absent' }),
+        ],
+      }, owner.token);
+      expect(cascadeHoleRes.status).toBe(201);
+
+      const cascadeConsRes = await apiPost(
+        app,
+        `/api/adventures/${advId}/maps/${mapId}/consolidate`,
+        { resync: false },
+        owner.token,
+      );
+      expect(cascadeConsRes.status).toBe(204);
+
+      const afterBase = await getBaseChange3D(mapId);
+      expect(afterBase).toBeDefined();
+      expect(afterBase!.resync).toBe(false);
+      expect(afterBase!.chs.filter(c => c.kind === 'lightAdd')).toEqual([]);
+      expect(afterBase!.chs.filter(c => c.kind === 'faceAdd')).toEqual([
+        createFace3DAdd({ position: y0FloorPos, colour: 0, kind: 'absent' }),
+      ]);
+    },
+  );
+
+  test.each<MapType3D>([MapType.Square3D, MapType.Hex3D])(
+    'rejects invalid light payloads with 400 and denies non-owner light edits on non-FFA %s maps',
+    async (ty) => {
+      const owner = await registerUser(app, `Auth Owner ${ty}`);
+      const player = await registerUser(app, `Auth Player ${ty}`);
+      const outsider = await registerUser(app, `Auth Outsider ${ty}`);
+      const advId = await createAdventure(app, owner.token, `Auth Adv ${ty}`);
+      await joinAdventure(app, owner.token, player.token, advId);
+
+      const mapRes = await apiPost(app, `/api/adventures/${advId}/maps`, {
+        name: `Auth ${ty}`, ty, ffa: false, options3d: { defaultFloor: true },
+      }, owner.token);
+      expect(mapRes.status).toBe(201);
+      const { id: mapId } = (await mapRes.json()) as { id: string };
+
+      const floorFace = { x: 0, y: 0, z: 0, face: 'floor' as const };
+
+      // Invalid light payloads rejected with 400 at REST boundary
+      for (const badCh of [
+        { kind: 'lightAdd', feature: { position: { face: floorFace, side: 0 }, colour: 1, radius: 8 } },
+        { kind: 'lightAdd', feature: { position: { face: floorFace, side: 1 }, colour: 1, radius: 100 } },
+        { kind: 'lightAdd', feature: { position: { face: floorFace, side: 1 }, colour: 1, radius: 0 } },
+        { kind: 'lightRemove', position: { face: floorFace, side: 0 } },
+      ]) {
+        const res = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
+          chs: [badCh],
+        }, owner.token);
+        expect(res.status).toBe(400);
+      }
+
+      if (ty === MapType.Square3D) {
+        const badChannelRes = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
+          chs: [{
+            kind: 'lightAdd',
+            feature: { position: { face: { x: 0, y: 0, z: 0, face: 'f2' }, side: 1 }, colour: 1, radius: 8 },
+          }],
+        }, owner.token);
+        expect(badChannelRes.status).toBe(400);
+      }
+
+      // Invalid WS light payload receives an error ack
+      const wsOwner = await connectWs(port, owner.token);
+      try {
+        const errAckPromise = waitForFrame(wsOwner, f => f.type === 'mapChangeAck' && f.ackId === 301);
+        send(wsOwner, {
+          type: 'mapChange',
+          ackId: 301,
+          adventureId: advId,
+          mapId,
+          chs: [{
+            kind: 'lightAdd',
+            feature: { position: { face: floorFace, side: 0 }, colour: 1, radius: 8 },
+          }],
+        });
+        const errAck = await errAckPromise;
+        expect(errAck.error).toBeDefined();
+      } finally {
+        wsOwner.close();
+      }
+
+      // Owner seeds a light on the Y=0 defaultFloor
+      const ownerLight: ILight3D = {
+        position: { face: floorFace, side: 1 },
+        colour: 6,
+        radius: 8,
+      };
+      const seedRes = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
+        chs: [createLight3DAdd(ownerLight)],
+      }, owner.token);
+      expect(seedRes.status).toBe(201);
+
+      const seedCons = await apiPost(
+        app,
+        `/api/adventures/${advId}/maps/${mapId}/consolidate`,
+        { resync: false },
+        owner.token,
+      );
+      expect(seedCons.status).toBe(204);
+
+      // Non-member cannot submit lightAdd or lightRemove (404)
+      const outsiderAdd = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
+        chs: [createLight3DAdd({
+          position: { face: { x: 1, y: 0, z: 1, face: 'floor' }, side: 1 },
+          colour: 1,
+          radius: 8,
+        })],
+      }, outsider.token);
+      expect(outsiderAdd.status).toBe(404);
+
+      const outsiderRem = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
+        chs: [createLight3DRemove(ownerLight.position)],
+      }, outsider.token);
+      expect(outsiderRem.status).toBe(404);
+
+      // Non-owner player on non-FFA map: lightAdd and lightRemove fail apply at consolidation
+      const playerAdd = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
+        chs: [createLight3DAdd({
+          position: { face: { x: 1, y: 0, z: 1, face: 'floor' }, side: 1 },
+          colour: 1,
+          radius: 8,
+        })],
+      }, player.token);
+      expect(playerAdd.status).toBe(201);
+
+      const playerRem = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
+        chs: [createLight3DRemove(ownerLight.position)],
+      }, player.token);
+      expect(playerRem.status).toBe(201);
+
+      const consRes = await apiPost(
+        app,
+        `/api/adventures/${advId}/maps/${mapId}/consolidate`,
+        { resync: false },
+        owner.token,
+      );
+      expect(consRes.status).toBe(204);
+
+      const base = await getBaseChange3D(mapId);
+      expect(base).toBeDefined();
+      expect(base!.resync).toBe(true);
+      expect(base!.chs).toEqual([createLight3DAdd(ownerLight)]);
+    },
+  );
 });
