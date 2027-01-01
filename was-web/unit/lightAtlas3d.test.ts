@@ -1,4 +1,6 @@
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
+import * as THREE from 'three';
+import type { WebGPURenderer } from 'three/webgpu';
 import { type ILight3D, lightAnchor3DString } from '@wallandshadow/shared';
 import {
   LIGHT_ATLAS_COLS,
@@ -15,6 +17,16 @@ import {
   markAllActiveLightsDirty3D,
   markLightsDirtyInBox3D,
 } from '../src/models/three3d/lightAtlas3d';
+import { TileSelectiveAtlasBaker3D } from '../src/models/three3d/lightAtlasBaker3d';
+import {
+  createProductionMaterialBundle,
+  createProductionUniforms,
+} from '../src/models/three3d/materials3dProd';
+import { OccupancyGrid3D } from '../src/models/three3d/occupancyGrid3d';
+import {
+  buildProceduralTokenTemplates,
+  disposeTokenTemplate,
+} from '../src/models/three3d/tokenLoader3d';
 import { getLight3DWorldPosition } from '../src/models/three3d/grid3d';
 import { MAX_LIGHTS } from '../src/models/three3d/materials3d';
 
@@ -563,4 +575,217 @@ describe('computeTileNdcRect', () => {
     expect(() => computeTileNdcRect(16, 4, 4)).toThrow(RangeError);
     expect(() => computeTileNdcRect(0, 0, 4)).toThrow(RangeError);
   });
+});
+
+describe('buildProceduralTokenTemplates mergedBodyGeometry', () => {
+  test('builds non-indexed mergedBodyGeometry with position, normal, uv and disposes it cleanly', () => {
+    const templates = buildProceduralTokenTemplates();
+    const kinds = ['sentinel', 'tower', 'behemoth'] as const;
+
+    for (const kind of kinds) {
+      const tpl = templates[kind];
+      const merged = tpl.mergedBodyGeometry;
+      expect(merged).toBeInstanceOf(THREE.BufferGeometry);
+      expect(merged.index).toBeNull();
+
+      const pos = merged.getAttribute('position');
+      const norm = merged.getAttribute('normal');
+      const uv = merged.getAttribute('uv');
+      expect(pos).toBeDefined();
+      expect(norm).toBeDefined();
+      expect(uv).toBeDefined();
+      expect(pos.count).toBeGreaterThan(0);
+      expect(norm.count).toBe(pos.count);
+      expect(uv.count).toBe(pos.count);
+
+      const expectedVertexCount = tpl.bodyGeometries.reduce((sum, g) => {
+        if (g.index !== null) {
+          return sum + g.index.count;
+        }
+        return sum + g.getAttribute('position').count;
+      }, 0);
+      expect(pos.count).toBe(expectedVertexCount);
+
+      const mergedDisposeSpy = vi.spyOn(merged, 'dispose');
+      disposeTokenTemplate(tpl);
+      expect(mergedDisposeSpy).toHaveBeenCalledTimes(1);
+    }
+  });
+});
+
+describe('TileSelectiveAtlasBaker3D', () => {
+  function createMockRenderer(initialRt: THREE.RenderTarget | null, initialAutoClear = true) {
+    let currentRt = initialRt;
+    const renderCalls: Array<{
+      scene: THREE.Scene;
+      camera: THREE.OrthographicCamera;
+      rt: THREE.RenderTarget | null;
+      autoClear: boolean;
+      instanceCount: number;
+      tileIndices: number[];
+    }> = [];
+
+    const renderer = {
+      autoClear: initialAutoClear,
+      getRenderTarget: vi.fn(() => currentRt),
+      setRenderTarget: vi.fn((rt: THREE.RenderTarget | null) => {
+        currentRt = rt;
+      }),
+      render: vi.fn((scene: THREE.Scene, camera: THREE.OrthographicCamera) => {
+        const mesh = scene.children[0] as THREE.InstancedMesh;
+        const attr = mesh.geometry.getAttribute('aTileIndex') as THREE.InstancedBufferAttribute;
+        const tileIndices = Array.from({ length: mesh.count }, (_, i) => attr.getX(i));
+        renderCalls.push({
+          scene,
+          camera,
+          rt: currentRt,
+          autoClear: renderer.autoClear,
+          instanceCount: mesh.count,
+          tileIndices,
+        });
+      }),
+    };
+
+    return { renderer, renderCalls, getCurrentRt: () => currentRt };
+  }
+
+  test('creates cols*tileSize x rows*tileSize RenderTarget, skips empty bakes, preserves untouched tiles, and restores state', () => {
+    const baker = new TileSelectiveAtlasBaker3D(4, 4, 512);
+    const initialImg = baker.texture.image as { width: number; height: number };
+    expect(baker.cols).toBe(4);
+    expect(baker.rows).toBe(4);
+    expect(baker.tileSize).toBe(512);
+    expect(initialImg.width).toBe(2048);
+    expect(initialImg.height).toBe(2048);
+
+    const prevRt = new THREE.RenderTarget(64, 64);
+    const mock = createMockRenderer(prevRt, true);
+    const bakeMat = new THREE.MeshBasicMaterial();
+
+    // Empty dirtyTileIndices skips render() entirely.
+    baker.bakeTiles(mock.renderer as unknown as WebGPURenderer, bakeMat, []);
+    expect(mock.renderer.render).not.toHaveBeenCalled();
+
+    // Selective bake uses autoClear = false and restores prev autoClear & renderTarget.
+    baker.bakeTiles(mock.renderer as unknown as WebGPURenderer, bakeMat, [2, 9]);
+    expect(mock.renderCalls).toHaveLength(1);
+    expect(mock.renderCalls[0].autoClear).toBe(false);
+    expect(mock.renderCalls[0].rt?.texture).toBe(baker.texture);
+    expect(mock.renderCalls[0].instanceCount).toBe(2);
+    expect(mock.renderCalls[0].tileIndices).toEqual([2, 9]);
+    expect(mock.renderer.autoClear).toBe(true);
+    expect(mock.getCurrentRt()).toBe(prevRt);
+
+    // clearAll = true forces autoClear = true and restores previous false autoClear in finally even on throw.
+    mock.renderer.autoClear = false;
+    mock.renderer.render.mockImplementationOnce((scene: THREE.Scene, camera: THREE.OrthographicCamera) => {
+      mock.renderCalls.push({
+        scene,
+        camera,
+        rt: mock.getCurrentRt(),
+        autoClear: mock.renderer.autoClear,
+        instanceCount: (scene.children[0] as THREE.InstancedMesh).count,
+        tileIndices: [],
+      });
+      throw new Error('simulated render error');
+    });
+    expect(() =>
+      baker.bakeTiles(mock.renderer as unknown as WebGPURenderer, bakeMat, [0], true)
+    ).toThrow('simulated render error');
+    expect(mock.renderCalls[1].autoClear).toBe(true);
+    expect(mock.renderer.autoClear).toBe(false);
+    expect(mock.getCurrentRt()).toBe(prevRt);
+
+    // getBakeSceneAndCamera exposes scene & camera with the given material bound.
+    const { scene, camera } = baker.getBakeSceneAndCamera(bakeMat);
+    expect(scene).toBeInstanceOf(THREE.Scene);
+    expect(camera).toBeInstanceOf(THREE.OrthographicCamera);
+    expect((scene.children[0] as THREE.InstancedMesh).material).toBe(bakeMat);
+
+    bakeMat.dispose();
+    prevRt.dispose();
+    baker.dispose();
+  });
+
+  test('resize(256) disposes old RenderTarget and returns a new 1024x1024 texture', () => {
+    const baker = new TileSelectiveAtlasBaker3D(4, 4, 512);
+    const oldTex = baker.texture;
+    const rtDisposeSpy = vi.spyOn(THREE.RenderTarget.prototype, 'dispose');
+
+    const newTex = baker.resize(256);
+    const newImg = newTex.image as { width: number; height: number };
+    expect(newTex).not.toBe(oldTex);
+    expect(baker.texture).toBe(newTex);
+    expect(baker.tileSize).toBe(256);
+    expect(newImg.width).toBe(1024);
+    expect(newImg.height).toBe(1024);
+    expect(rtDisposeSpy).toHaveBeenCalledTimes(1);
+    const disposedRt = rtDisposeSpy.mock.instances[0] as THREE.RenderTarget;
+    expect(disposedRt.texture).toBe(oldTex);
+
+    rtDisposeSpy.mockRestore();
+    baker.dispose();
+  });
+});
+
+describe('materials3dProd', () => {
+  test.each(['square3d', 'hex3d'] as const)(
+    'creates all 9 production materials for %s, supports texture node swaps, and disposes cleanly',
+    (gridType) => {
+      const grid = new OccupancyGrid3D(
+        gridType,
+        true,
+        { x: 0, y: 0, z: 0 },
+        { x: 4, y: 2, z: 4 },
+        []
+      );
+      const octRt = new THREE.RenderTarget(2048, 1024);
+      const lightRt1 = new THREE.RenderTarget(2048, 2048);
+      const lightRt2 = new THREE.RenderTarget(1024, 1024);
+      const grid2 = new OccupancyGrid3D(
+        gridType,
+        true,
+        { x: 0, y: 0, z: 0 },
+        { x: 6, y: 2, z: 6 },
+        []
+      );
+
+      const uniforms = createProductionUniforms(grid, octRt.texture, lightRt1.texture, 512);
+      const bundle = createProductionMaterialBundle(gridType, uniforms);
+
+      const materials = [
+        bundle.wallMaterial,
+        bundle.floorMaterial,
+        bundle.wallJointMaterial,
+        bundle.floorJointMaterial,
+        bundle.tokenMaterial,
+        bundle.lightFixtureMaterial,
+        bundle.lightXrayMaterial,
+        bundle.viewerBakerMaterial,
+        bundle.lightBakerMaterial,
+      ];
+      expect(materials).toHaveLength(9);
+      const disposeSpies = materials.map((m) => vi.spyOn(m, 'dispose'));
+
+      // Swapping TextureNode values must not throw.
+      expect(() => {
+        uniforms.occTexNode.value = grid2.getTexture();
+        uniforms.lightAtlasTexNode.value = lightRt2.texture;
+        uniforms.uLightAtlasTileSize.value = 256;
+      }).not.toThrow();
+      expect(uniforms.occTexNode.value).toBe(grid2.getTexture());
+      expect(uniforms.lightAtlasTexNode.value).toBe(lightRt2.texture);
+
+      bundle.dispose();
+      for (const spy of disposeSpies) {
+        expect(spy).toHaveBeenCalledTimes(1);
+      }
+
+      octRt.dispose();
+      lightRt1.dispose();
+      lightRt2.dispose();
+      grid.dispose();
+      grid2.dispose();
+    }
+  );
 });

@@ -1086,6 +1086,7 @@ export class Drawing3D {
         glbPawn = {
           kind: 'pawn-glb',
           bodyGeometries: procedural.sentinel.bodyGeometries.map((g) => g.clone()),
+          mergedBodyGeometry: procedural.sentinel.mergedBodyGeometry.clone(),
           anchorCenter: procedural.sentinel.anchorCenter.clone(),
           anchorRadius: procedural.sentinel.anchorRadius,
           source: 'procedural',

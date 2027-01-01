@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 
 import pawnGlbUrl from './assets/token-pawn.glb?url';
@@ -7,10 +8,51 @@ import { TokenModelKind, TokenSpec3D } from './types';
 export interface LoadedTokenTemplate {
   readonly kind: TokenModelKind;
   readonly bodyGeometries: readonly THREE.BufferGeometry[];
+  /** Single non-indexed merged geometry containing only `position`, `normal`, and `uv`. */
+  readonly mergedBodyGeometry: THREE.BufferGeometry;
   /** Local-space center & radius of the discovered AnchorSphere (unit scale for size=1). */
   readonly anchorCenter: THREE.Vector3;
   readonly anchorRadius: number;
   readonly source: 'glb' | 'procedural';
+}
+
+const MERGE_ATTRIBUTES = new Set(['position', 'normal', 'uv']);
+
+function prepareGeometryForMerge(geom: THREE.BufferGeometry): THREE.BufferGeometry {
+  const nonIndexed = geom.index !== null ? geom.toNonIndexed() : geom.clone();
+  if (!nonIndexed.getAttribute('normal')) {
+    nonIndexed.computeVertexNormals();
+  }
+  if (!nonIndexed.getAttribute('uv')) {
+    const pos = nonIndexed.getAttribute('position');
+    const uvs = new Float32Array(pos.count * 2);
+    for (let i = 0; i < pos.count; i++) {
+      uvs[i * 2] = 0.5;
+      uvs[i * 2 + 1] = 0.5;
+    }
+    nonIndexed.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  }
+  for (const attrName of Object.keys(nonIndexed.attributes)) {
+    if (!MERGE_ATTRIBUTES.has(attrName)) {
+      nonIndexed.deleteAttribute(attrName);
+    }
+  }
+  return nonIndexed;
+}
+
+function buildMergedBodyGeometry(bodyGeometries: readonly THREE.BufferGeometry[]): THREE.BufferGeometry {
+  const prepared = bodyGeometries.map(prepareGeometryForMerge);
+  try {
+    const merged = mergeGeometries(prepared, false);
+    if (!merged) {
+      throw new Error('Failed to merge token body geometries');
+    }
+    return merged;
+  } finally {
+    for (const g of prepared) {
+      g.dispose();
+    }
+  }
 }
 
 function normalizeGeometry(geom: THREE.BufferGeometry, matrix?: THREE.Matrix4): THREE.BufferGeometry {
@@ -86,6 +128,7 @@ export async function loadGlbPawnTemplate(): Promise<LoadedTokenTemplate> {
   return {
     kind: 'pawn-glb',
     bodyGeometries,
+    mergedBodyGeometry: buildMergedBodyGeometry(bodyGeometries),
     anchorCenter,
     anchorRadius,
     source: 'glb',
@@ -122,24 +165,31 @@ export function buildProceduralTokenTemplates(): Record<Exclude<TokenModelKind, 
   const behemothAnchor = new THREE.SphereGeometry(0.23, 18, 12);
   behemothAnchor.translate(0, 0.78, 0);
 
+  const sentinelGeometries = [sentinelBase, sentinelCrest, sentinelAnchor];
+  const towerGeometries = [towerBase, towerCollar, towerAnchor];
+  const behemothGeometries = [behemothBase, behemothTorso, behemothAnchor];
+
   return {
     sentinel: {
       kind: 'sentinel',
-      bodyGeometries: [sentinelBase, sentinelCrest, sentinelAnchor],
+      bodyGeometries: sentinelGeometries,
+      mergedBodyGeometry: buildMergedBodyGeometry(sentinelGeometries),
       anchorCenter: new THREE.Vector3(0, 0.72, 0),
       anchorRadius: 0.21,
       source: 'procedural',
     },
     tower: {
       kind: 'tower',
-      bodyGeometries: [towerBase, towerCollar, towerAnchor],
+      bodyGeometries: towerGeometries,
+      mergedBodyGeometry: buildMergedBodyGeometry(towerGeometries),
       anchorCenter: new THREE.Vector3(0, 0.76, 0),
       anchorRadius: 0.24,
       source: 'procedural',
     },
     behemoth: {
       kind: 'behemoth',
-      bodyGeometries: [behemothBase, behemothTorso, behemothAnchor],
+      bodyGeometries: behemothGeometries,
+      mergedBodyGeometry: buildMergedBodyGeometry(behemothGeometries),
       anchorCenter: new THREE.Vector3(0, 0.78, 0),
       anchorRadius: 0.23,
       source: 'procedural',
@@ -216,4 +266,5 @@ export function disposeTokenTemplate(tpl: LoadedTokenTemplate): void {
   for (const g of tpl.bodyGeometries) {
     g.dispose();
   }
+  tpl.mergedBodyGeometry.dispose();
 }
