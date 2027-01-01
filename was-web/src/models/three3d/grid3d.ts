@@ -1,4 +1,4 @@
-import type { TokenAnchor3D } from '@wallandshadow/shared';
+import type { GridFace3D, LightAnchor3D, TokenAnchor3D } from '@wallandshadow/shared';
 
 import {
   CanonicalFaceChannel,
@@ -24,6 +24,18 @@ export const HEX_APOTHEM = 0.5;
 export const HEX_RADIUS = INV_SQRT3;
 export const WALL_THICKNESS = 0.08;
 export const FLOOR_THICKNESS = 0.08;
+
+/**
+ * Placed 3D light geometry constants:
+ * - `LIGHT_FACE_OFFSET`: emission center distance from host face center plane.
+ *   Clears `WALL_THICKNESS / 2 = FLOOR_THICKNESS / 2 = 0.04` by `0.18`.
+ * - `LIGHT_SPHERE_RADIUS`: visible fixture sphere radius (`0.07` clear of host surface).
+ * - `LIGHT_SHADOW_NEAR`: shadow camera near clip, strictly `< 0.18` so host faces
+ *   do not clip out of the shadow frustum or self-shadow inside the light gap.
+ */
+export const LIGHT_FACE_OFFSET = 0.22;
+export const LIGHT_SPHERE_RADIUS = 0.11;
+export const LIGHT_SHADOW_NEAR = 0.14;
 
 /**
  * The 3 canonical positive-direction outward unit normals on the X-Z plane
@@ -399,6 +411,57 @@ export function getToken3DEyeWorldPosition(
   const base = tokenAnchor3DToWorldBase(gridType, anchor, size);
   const eyeY = base.y + Math.max(0.55, size - 0.35);
   return { x: base.x, y: eyeY, z: base.z };
+}
+
+/**
+ * Returns the canonical outward unit normal for `face`:
+ * - `floor`: `(0, 1, 0)` on both grids
+ * - `square3d`: `f0 -> (1, 0, 0)`, `f1 -> (0, 0, 1)`
+ * - `hex3d`: `f0/f1/f2 -> HEX_CANONICAL_NORMALS[0/1/2]` on the X-Z plane
+ */
+export function getFace3DNormal(gridType: GridType3D, face: GridFace3D): WorldPoint3D {
+  switch (face.face) {
+    case 'floor':
+      return { x: 0, y: 1, z: 0 };
+    case 'f0':
+      return gridType === 'square3d'
+        ? { x: 1, y: 0, z: 0 }
+        : { x: HEX_CANONICAL_NORMALS[0][0], y: 0, z: HEX_CANONICAL_NORMALS[0][1] };
+    case 'f1':
+      return gridType === 'square3d'
+        ? { x: 0, y: 0, z: 1 }
+        : { x: HEX_CANONICAL_NORMALS[1][0], y: 0, z: HEX_CANONICAL_NORMALS[1][1] };
+    case 'f2':
+      if (gridType === 'square3d') {
+        throw new Error('Invalid square3d face channel: f2');
+      }
+      return { x: HEX_CANONICAL_NORMALS[2][0], y: 0, z: HEX_CANONICAL_NORMALS[2][1] };
+    default: {
+      const exhaustive: never = face.face;
+      throw new Error(`Invalid face channel: ${String(exhaustive)}`);
+    }
+  }
+}
+
+/**
+ * Returns the world-space emission center of a face-mounted 3D light, offset
+ * `anchor.side * LIGHT_FACE_OFFSET` along the host face's canonical normal.
+ */
+export function getLight3DWorldPosition(
+  gridType: GridType3D,
+  anchor: LightAnchor3D
+): WorldPoint3D {
+  const { face, side } = anchor;
+  const normal = getFace3DNormal(gridType, face);
+  const center =
+    face.face === 'floor'
+      ? floorFaceCenter(gridType, face)
+      : verticalFaceTransform(gridType, face, face.face).center;
+  return {
+    x: center.x + side * LIGHT_FACE_OFFSET * normal.x,
+    y: center.y + side * LIGHT_FACE_OFFSET * normal.y,
+    z: center.z + side * LIGHT_FACE_OFFSET * normal.z,
+  };
 }
 
 /**

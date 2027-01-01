@@ -10,8 +10,11 @@ import {
   type HexLocalFaceDir3D,
   type IFace3D,
   type IFeatureDictionary3D,
+  type ILight3D,
   type IMapOptions3D,
   type IToken3D,
+  type LightAnchor3D,
+  type LightSide3D,
   type SquareLocalFaceDir3D,
   type TokenAnchor3D,
   type TokenSize3D,
@@ -20,10 +23,13 @@ import {
 import type { StippleMode3D } from './displaySettings3d';
 import type { Drawing3DMarqueeRect, ProjectedTokenOverlay3D } from './drawing3d';
 import {
+  CELL_HEIGHT,
   FLOOR_THICKNESS,
   HEX_CANONICAL_NORMALS,
   type WorldPoint3D,
   cellCenterToWorld,
+  getFace3DNormal,
+  getLight3DWorldPosition,
   tokenAnchor3DToWorldBase,
   verticalFaceTransform,
   vertex3DToWorld,
@@ -55,10 +61,14 @@ export const STIPPLE_Y_SLICE_CUT_OFFSET = 0.95;
  */
 export const WALL_DRAG_ORTHO_HYSTERESIS = 0.38;
 export const HEX_WALL_DRAG_HYSTERESIS = 0.22;
+export const LIGHT_PICK_RADIUS = 0.20;
 
 const TOKEN_BODY_RADIUS_FACTOR = 0.45;
 const RAY_PARALLEL_EPS = 1e-6;
+const WALL_EDGE_EPS = 1e-6;
+const LIGHT_OCCLUSION_EPS = 0.05;
 const FLOOR_TOP_Y_OFFSET = FLOOR_THICKNESS / 2;
+const FLOOR_NORMAL: WorldPoint3D = { x: 0, y: 1, z: 0 };
 
 const HEX_CORNERS: readonly (0 | 1 | 2 | 3 | 4 | 5)[] = [0, 1, 2, 3, 4, 5];
 
@@ -818,4 +828,311 @@ export function pickTokensInScreenRect(
     }
   }
   return ids;
+}
+
+export interface PickLightPlacementParams {
+  ray: THREE.Ray;
+  cameraPos: WorldPoint3D;
+  targetPos: WorldPoint3D;
+  gridType: GridType3D;
+  faces: IFeatureDictionary3D<GridFace3D, IFace3D>;
+  options: IMapOptions3D;
+  stippleMode: StippleMode3D;
+  corridorWidth: number;
+  flipSide?: boolean;
+}
+
+export interface PickLightAtScreenPointParams {
+  ray: THREE.Ray;
+  cameraPos: WorldPoint3D;
+  targetPos: WorldPoint3D;
+  gridType: GridType3D;
+  lights: readonly ILight3D[];
+  faces: IFeatureDictionary3D<GridFace3D, IFace3D>;
+  options: IMapOptions3D;
+  stippleMode: StippleMode3D;
+  corridorWidth: number;
+  allowOccluded?: boolean;
+}
+
+interface SolidFaceHit3D {
+  t: number;
+  face: GridFace3D;
+  hitPoint: WorldPoint3D;
+  normal: WorldPoint3D;
+  isFloor: boolean;
+}
+
+function findFirstNonStippledSolidFaceHit(
+  ray: THREE.Ray,
+  cameraPos: WorldPoint3D,
+  targetPos: WorldPoint3D,
+  gridType: GridType3D,
+  faces: IFeatureDictionary3D<GridFace3D, IFace3D>,
+  options: IMapOptions3D,
+  stippleMode: StippleMode3D,
+  corridorWidth: number
+): SolidFaceHit3D | null {
+  const hits: SolidFaceHit3D[] = [];
+
+  for (const entry of faces) {
+    if (entry.kind !== 'solid') {
+      continue;
+    }
+    const pos = entry.position;
+    if (pos.face === 'floor') {
+      const planeY = normalizeZero(pos.y);
+      const hit = intersectHorizontalPlane(ray, planeY);
+      if (hit === null || hit.t <= 0) {
+        continue;
+      }
+      const cell = worldToCellCoord(gridType, hit.point.x, planeY, hit.point.z);
+      if (cell.x === pos.x && cell.z === pos.z) {
+        hits.push({
+          t: hit.t,
+          face: {
+            x: normalizeZero(pos.x),
+            y: planeY,
+            z: normalizeZero(pos.z),
+            face: 'floor',
+          },
+          hitPoint: hit.point,
+          normal: FLOOR_NORMAL,
+          isFloor: true,
+        });
+      }
+      continue;
+    }
+
+    const normal = getFace3DNormal(gridType, pos);
+    const denom =
+      ray.direction.x * normal.x +
+      ray.direction.y * normal.y +
+      ray.direction.z * normal.z;
+    if (Math.abs(denom) < RAY_PARALLEL_EPS) {
+      continue;
+    }
+    const xform = verticalFaceTransform(gridType, pos, pos.face);
+    const t =
+      ((xform.center.x - ray.origin.x) * normal.x +
+        (xform.center.y - ray.origin.y) * normal.y +
+        (xform.center.z - ray.origin.z) * normal.z) /
+      denom;
+    if (!Number.isFinite(t) || t <= 0) {
+      continue;
+    }
+    const hitPoint: WorldPoint3D = {
+      x: ray.origin.x + ray.direction.x * t,
+      y: ray.origin.y + ray.direction.y * t,
+      z: ray.origin.z + ray.direction.z * t,
+    };
+    const tangentX = -normal.z;
+    const tangentZ = normal.x;
+    const localU =
+      (hitPoint.x - xform.center.x) * tangentX +
+      (hitPoint.z - xform.center.z) * tangentZ;
+    const localY = hitPoint.y - xform.center.y;
+    if (
+      Math.abs(localU) <= xform.width / 2 + WALL_EDGE_EPS &&
+      Math.abs(localY) <= CELL_HEIGHT / 2 + WALL_EDGE_EPS
+    ) {
+      hits.push({
+        t,
+        face: {
+          x: normalizeZero(pos.x),
+          y: normalizeZero(pos.y),
+          z: normalizeZero(pos.z),
+          face: pos.face,
+        },
+        hitPoint,
+        normal,
+        isFloor: false,
+      });
+    }
+  }
+
+  if (options.defaultFloor) {
+    const hit = intersectHorizontalPlane(ray, 0);
+    if (hit !== null && hit.t > 0) {
+      const cell = worldToCellCoord(gridType, hit.point.x, 0, hit.point.z);
+      const floorFace: GridFace3D = {
+        x: normalizeZero(cell.x),
+        y: 0,
+        z: normalizeZero(cell.z),
+        face: 'floor',
+      };
+      if (faces.get(floorFace) === undefined && isFaceSolid3D(faces, floorFace, options)) {
+        hits.push({
+          t: hit.t,
+          face: floorFace,
+          hitPoint: hit.point,
+          normal: FLOOR_NORMAL,
+          isFloor: true,
+        });
+      }
+    }
+  }
+
+  hits.sort((a, b) => a.t - b.t);
+  for (const hit of hits) {
+    if (
+      !isPointStippledOut(
+        hit.hitPoint,
+        cameraPos,
+        targetPos,
+        stippleMode,
+        corridorWidth,
+        hit.isFloor
+      )
+    ) {
+      return hit;
+    }
+  }
+  return null;
+}
+
+function intersectRaySphere(
+  ray: THREE.Ray,
+  center: WorldPoint3D,
+  radius: number
+): number | null {
+  const ocX = ray.origin.x - center.x;
+  const ocY = ray.origin.y - center.y;
+  const ocZ = ray.origin.z - center.z;
+  const dx = ray.direction.x;
+  const dy = ray.direction.y;
+  const dz = ray.direction.z;
+  const a = dx * dx + dy * dy + dz * dz;
+  if (a < 1e-12) {
+    return null;
+  }
+  const ocDotD = ocX * dx + ocY * dy + ocZ * dz;
+  const b = 2 * ocDotD;
+  const c = ocX * ocX + ocY * ocY + ocZ * ocZ - radius * radius;
+  const disc = b * b - 4 * a * c;
+  if (disc < 0) {
+    return null;
+  }
+  const sqrtD = Math.sqrt(disc);
+  const t1 = (-b - sqrtD) / (2 * a);
+  const t2 = (-b + sqrtD) / (2 * a);
+  if (t1 <= 0 && t2 <= 0) {
+    return null;
+  }
+  // Return projected center parameter so wall occlusion checks compare against
+  // the fixture emission center (0.22 off the host plane) rather than the
+  // front of the 0.20 pick sphere (only 0.02 off the host plane).
+  return -ocDotD / a;
+}
+
+/**
+ * Raycasts solid wall and floor faces (including infinite `Y=0` `defaultFloor`),
+ * skipping stippled-out foreground geometry and `absent` holes, to choose the
+ * host face and camera-facing side (`+1` or `-1`, inverted when `flipSide: true`)
+ * for placing a 3D light.
+ */
+export function pickLightPlacementAnchor(
+  params: PickLightPlacementParams
+): { anchor: LightAnchor3D; hitPoint: WorldPoint3D } | null {
+  const {
+    ray,
+    cameraPos,
+    targetPos,
+    gridType,
+    faces,
+    options,
+    stippleMode,
+    corridorWidth,
+    flipSide = false,
+  } = params;
+
+  const hit = findFirstNonStippledSolidFaceHit(
+    ray,
+    cameraPos,
+    targetPos,
+    gridType,
+    faces,
+    options,
+    stippleMode,
+    corridorWidth
+  );
+  if (hit === null) {
+    return null;
+  }
+
+  const dot =
+    ray.direction.x * hit.normal.x +
+    ray.direction.y * hit.normal.y +
+    ray.direction.z * hit.normal.z;
+  let side: LightSide3D = dot < 0 ? 1 : -1;
+  if (flipSide) {
+    side = side === 1 ? -1 : 1;
+  }
+
+  return {
+    anchor: { face: hit.face, side },
+    hitPoint: hit.hitPoint,
+  };
+}
+
+/**
+ * Raycasts placed 3D light spheres (`LIGHT_PICK_RADIUS = 0.20`), preferring the
+ * closest unoccluded light and treating lights behind stippled-out walls as
+ * unoccluded. Falls back to the closest occluded light only when `allowOccluded: true`.
+ */
+export function pickLightAtScreenPoint(
+  params: PickLightAtScreenPointParams
+): ILight3D | undefined {
+  const {
+    ray,
+    cameraPos,
+    targetPos,
+    gridType,
+    lights,
+    faces,
+    options,
+    stippleMode,
+    corridorWidth,
+    allowOccluded = false,
+  } = params;
+
+  if (lights.length === 0) {
+    return undefined;
+  }
+
+  const firstFaceHit = findFirstNonStippledSolidFaceHit(
+    ray,
+    cameraPos,
+    targetPos,
+    gridType,
+    faces,
+    options,
+    stippleMode,
+    corridorWidth
+  );
+  const firstFaceT = firstFaceHit !== null ? firstFaceHit.t : Infinity;
+
+  let bestUnoccluded: { light: ILight3D; t: number } | undefined;
+  let bestOccluded: { light: ILight3D; t: number } | undefined;
+
+  for (const light of lights) {
+    const center = getLight3DWorldPosition(gridType, light.position);
+    const tLight = intersectRaySphere(ray, center, LIGHT_PICK_RADIUS);
+    if (tLight === null) {
+      continue;
+    }
+
+    const isOccluded = firstFaceT < tLight - LIGHT_OCCLUSION_EPS;
+    if (!isOccluded) {
+      if (bestUnoccluded === undefined || tLight < bestUnoccluded.t) {
+        bestUnoccluded = { light, t: tLight };
+      }
+    } else if (allowOccluded) {
+      if (bestOccluded === undefined || tLight < bestOccluded.t) {
+        bestOccluded = { light, t: tLight };
+      }
+    }
+  }
+
+  return bestUnoccluded?.light ?? (allowOccluded ? bestOccluded?.light : undefined);
 }

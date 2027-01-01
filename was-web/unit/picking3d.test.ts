@@ -7,6 +7,7 @@ import {
   face3DString,
   type GridFace3D,
   type IFace3D,
+  type ILight3D,
   type IMapOptions3D,
   type IToken3D,
   type TokenAnchor3D,
@@ -16,20 +17,31 @@ import type { ProjectedTokenOverlay3D } from '../src/models/three3d/drawing3d';
 import {
   HEX_APOTHEM,
   HEX_CANONICAL_NORMALS,
+  LIGHT_FACE_OFFSET,
+  LIGHT_SHADOW_NEAR,
+  LIGHT_SPHERE_RADIUS,
+  WALL_THICKNESS,
   cellCenterToWorld,
+  floorFaceCenter,
+  getFace3DNormal,
+  getLight3DWorldPosition,
   getToken3DEyeWorldPosition,
   tokenAnchor3DToWorldBase,
+  verticalFaceTransform,
   vertex3DToWorld,
 } from '../src/models/three3d/grid3d';
 import { OccupancyGrid3D } from '../src/models/three3d/occupancyGrid3d';
 import type { FacePlacement3D } from '../src/models/three3d/types';
 import {
+  LIGHT_PICK_RADIUS,
   enumerateFloorBrushCells,
   enumerateFloorRectCells,
   enumerateWallBrushFaces,
   isPointStippledOut,
   pickActivePlanePoint,
   pickDirectFloorDestination,
+  pickLightAtScreenPoint,
+  pickLightPlacementAnchor,
   pickTokenAtScreenPoint,
   pickTokenHitAtScreenPoint,
   pickTokensInScreenRect,
@@ -814,6 +826,425 @@ describe('picking3d', () => {
       // Clearly moved onto f1 edge (near (0.25, 0.433)) turns cleanly
       const turn = snapWallDragFaces('hex3d', { x: 0.24, y: 0, z: 0.44 }, 0, lastFace);
       expect(turn).toEqual([{ x: 0, y: 0, z: 0, face: 'f1' }]);
+    });
+  });
+});
+
+function makeLight(
+  face: GridFace3D,
+  side: 1 | -1,
+  colour = 0,
+  radius = 8
+): ILight3D {
+  return {
+    position: { face, side },
+    colour,
+    radius,
+  };
+}
+
+describe('3D light geometry and picking', () => {
+  describe('grid3d light constants, normals, and world offsets', () => {
+    it('maintains shadow near plane strictly inside the light clearance gap from host faces', () => {
+      expect(LIGHT_FACE_OFFSET).toBe(0.22);
+      expect(LIGHT_SPHERE_RADIUS).toBe(0.11);
+      expect(LIGHT_SHADOW_NEAR).toBe(0.14);
+      expect(LIGHT_PICK_RADIUS).toBe(0.20);
+      expect(LIGHT_FACE_OFFSET - WALL_THICKNESS / 2).toBeCloseTo(0.18, 6);
+      expect(LIGHT_FACE_OFFSET - WALL_THICKNESS / 2).toBeGreaterThan(LIGHT_SHADOW_NEAR);
+    });
+
+    it('computes canonical normals and +/- LIGHT_FACE_OFFSET positions on square3d', () => {
+      const f0: GridFace3D = { x: 2, y: 1, z: -1, face: 'f0' };
+      const f1: GridFace3D = { x: 2, y: 1, z: -1, face: 'f1' };
+      const floor: GridFace3D = { x: 2, y: 1, z: -1, face: 'floor' };
+
+      expect(getFace3DNormal('square3d', f0)).toEqual({ x: 1, y: 0, z: 0 });
+      expect(getFace3DNormal('square3d', f1)).toEqual({ x: 0, y: 0, z: 1 });
+      expect(getFace3DNormal('square3d', floor)).toEqual({ x: 0, y: 1, z: 0 });
+
+      const c0 = verticalFaceTransform('square3d', f0, 'f0').center;
+      expect(getLight3DWorldPosition('square3d', { face: f0, side: 1 })).toEqual({
+        x: c0.x + LIGHT_FACE_OFFSET,
+        y: c0.y,
+        z: c0.z,
+      });
+      expect(getLight3DWorldPosition('square3d', { face: f0, side: -1 })).toEqual({
+        x: c0.x - LIGHT_FACE_OFFSET,
+        y: c0.y,
+        z: c0.z,
+      });
+
+      const c1 = verticalFaceTransform('square3d', f1, 'f1').center;
+      expect(getLight3DWorldPosition('square3d', { face: f1, side: 1 })).toEqual({
+        x: c1.x,
+        y: c1.y,
+        z: c1.z + LIGHT_FACE_OFFSET,
+      });
+      expect(getLight3DWorldPosition('square3d', { face: f1, side: -1 })).toEqual({
+        x: c1.x,
+        y: c1.y,
+        z: c1.z - LIGHT_FACE_OFFSET,
+      });
+
+      const cf = floorFaceCenter('square3d', floor);
+      expect(getLight3DWorldPosition('square3d', { face: floor, side: 1 })).toEqual({
+        x: cf.x,
+        y: cf.y + LIGHT_FACE_OFFSET,
+        z: cf.z,
+      });
+      expect(getLight3DWorldPosition('square3d', { face: floor, side: -1 })).toEqual({
+        x: cf.x,
+        y: cf.y - LIGHT_FACE_OFFSET,
+        z: cf.z,
+      });
+    });
+
+    it('computes canonical normals and +/- LIGHT_FACE_OFFSET positions on hex3d', () => {
+      const channels = ['f0', 'f1', 'f2'] as const;
+      for (let i = 0; i < channels.length; i++) {
+        const channel = channels[i];
+        const face: GridFace3D = { x: 1, y: 2, z: -1, face: channel };
+        const [nx, nz] = HEX_CANONICAL_NORMALS[i];
+        expect(getFace3DNormal('hex3d', face)).toEqual({ x: nx, y: 0, z: nz });
+
+        const center = verticalFaceTransform('hex3d', face, channel).center;
+        const pos = getLight3DWorldPosition('hex3d', { face, side: 1 });
+        expect(pos.x).toBeCloseTo(center.x + LIGHT_FACE_OFFSET * nx, 6);
+        expect(pos.y).toBeCloseTo(center.y, 6);
+        expect(pos.z).toBeCloseTo(center.z + LIGHT_FACE_OFFSET * nz, 6);
+
+        const neg = getLight3DWorldPosition('hex3d', { face, side: -1 });
+        expect(neg.x).toBeCloseTo(center.x - LIGHT_FACE_OFFSET * nx, 6);
+        expect(neg.y).toBeCloseTo(center.y, 6);
+        expect(neg.z).toBeCloseTo(center.z - LIGHT_FACE_OFFSET * nz, 6);
+      }
+
+      const floor: GridFace3D = { x: 1, y: 2, z: -1, face: 'floor' };
+      expect(getFace3DNormal('hex3d', floor)).toEqual({ x: 0, y: 1, z: 0 });
+      const cf = floorFaceCenter('hex3d', floor);
+      expect(getLight3DWorldPosition('hex3d', { face: floor, side: 1 })).toEqual({
+        x: cf.x,
+        y: cf.y + LIGHT_FACE_OFFSET,
+        z: cf.z,
+      });
+      expect(getLight3DWorldPosition('hex3d', { face: floor, side: -1 })).toEqual({
+        x: cf.x,
+        y: cf.y - LIGHT_FACE_OFFSET,
+        z: cf.z,
+      });
+    });
+  });
+
+  describe('pickLightPlacementAnchor', () => {
+    it('hits vertical walls on square3d and hex3d on the camera-facing side and flips when flipSide is true', () => {
+      const sqWall: GridFace3D = { x: 0, y: 0, z: 0, face: 'f0' };
+      const sqFaces = createFaceDict([{ position: sqWall, colour: 0, kind: 'solid' }]);
+      const sqCenter = verticalFaceTransform('square3d', sqWall, 'f0').center;
+
+      const fromPosX = pickLightPlacementAnchor({
+        ray: makeRayThrough(
+          new THREE.Vector3(4, 0.5, 0.5),
+          new THREE.Vector3(sqCenter.x, sqCenter.y, sqCenter.z)
+        ),
+        cameraPos: { x: 4, y: 0.5, z: 0.5 },
+        targetPos: { x: 0, y: 0.5, z: 0.5 },
+        gridType: 'square3d',
+        faces: sqFaces,
+        options: { defaultFloor: false },
+        stippleMode: 'off',
+        corridorWidth: 1.0,
+      });
+      expect(fromPosX?.anchor).toEqual({ face: sqWall, side: 1 });
+      expect(fromPosX?.hitPoint.x).toBeCloseTo(sqCenter.x, 6);
+
+      const fromNegX = pickLightPlacementAnchor({
+        ray: makeRayThrough(
+          new THREE.Vector3(-4, 0.5, 0.5),
+          new THREE.Vector3(sqCenter.x, sqCenter.y, sqCenter.z)
+        ),
+        cameraPos: { x: -4, y: 0.5, z: 0.5 },
+        targetPos: { x: 0, y: 0.5, z: 0.5 },
+        gridType: 'square3d',
+        faces: sqFaces,
+        options: { defaultFloor: false },
+        stippleMode: 'off',
+        corridorWidth: 1.0,
+      });
+      expect(fromNegX?.anchor).toEqual({ face: sqWall, side: -1 });
+
+      const flipped = pickLightPlacementAnchor({
+        ray: makeRayThrough(
+          new THREE.Vector3(4, 0.5, 0.5),
+          new THREE.Vector3(sqCenter.x, sqCenter.y, sqCenter.z)
+        ),
+        cameraPos: { x: 4, y: 0.5, z: 0.5 },
+        targetPos: { x: 0, y: 0.5, z: 0.5 },
+        gridType: 'square3d',
+        faces: sqFaces,
+        options: { defaultFloor: false },
+        stippleMode: 'off',
+        corridorWidth: 1.0,
+        flipSide: true,
+      });
+      expect(flipped?.anchor).toEqual({ face: sqWall, side: -1 });
+
+      const hexWall: GridFace3D = { x: 1, y: 0, z: -1, face: 'f1' };
+      const hexFaces = createFaceDict([{ position: hexWall, colour: 0, kind: 'solid' }]);
+      const hexCenter = verticalFaceTransform('hex3d', hexWall, 'f1').center;
+      const [nx, nz] = HEX_CANONICAL_NORMALS[1];
+      const hexCam = {
+        x: hexCenter.x + 3 * nx,
+        y: hexCenter.y,
+        z: hexCenter.z + 3 * nz,
+      };
+      const hexHit = pickLightPlacementAnchor({
+        ray: makeRayThrough(
+          new THREE.Vector3(hexCam.x, hexCam.y, hexCam.z),
+          new THREE.Vector3(hexCenter.x, hexCenter.y, hexCenter.z)
+        ),
+        cameraPos: hexCam,
+        targetPos: hexCenter,
+        gridType: 'hex3d',
+        faces: hexFaces,
+        options: { defaultFloor: false },
+        stippleMode: 'off',
+        corridorWidth: 1.0,
+      });
+      expect(hexHit?.anchor).toEqual({ face: hexWall, side: 1 });
+    });
+
+    it('hits infinite Y=0 defaultFloor, passes through absent holes to Y=-1, and returns null on void', () => {
+      const holeAtOrigin: IFace3D = {
+        position: { x: 0, y: 0, z: 0, face: 'floor' },
+        colour: 0,
+        kind: 'absent',
+      };
+      const basementFloor: IFace3D = {
+        position: { x: 0, y: -1, z: 0, face: 'floor' },
+        colour: 0,
+        kind: 'solid',
+      };
+      const faces = createFaceDict([holeAtOrigin, basementFloor]);
+      const cameraPos = { x: 0, y: 6, z: 6 };
+
+      const onDefault = pickLightPlacementAnchor({
+        ray: makeRayThrough(
+          new THREE.Vector3(cameraPos.x, cameraPos.y, cameraPos.z),
+          new THREE.Vector3(2.5, 0, 1.5)
+        ),
+        cameraPos,
+        targetPos: { x: 0, y: 0.5, z: 0 },
+        gridType: 'square3d',
+        faces,
+        options: { defaultFloor: true },
+        stippleMode: 'off',
+        corridorWidth: 1.0,
+      });
+      expect(onDefault?.anchor).toEqual({
+        face: { x: 2, y: 0, z: 1, face: 'floor' },
+        side: 1,
+      });
+      expect(onDefault?.hitPoint.y).toBeCloseTo(0, 6);
+
+      const throughHole = pickLightPlacementAnchor({
+        ray: makeRayThrough(
+          new THREE.Vector3(0.5, 5, 0.5),
+          new THREE.Vector3(0.5, 0, 0.5)
+        ),
+        cameraPos: { x: 0.5, y: 5, z: 0.5 },
+        targetPos: { x: 0.5, y: -0.5, z: 0.5 },
+        gridType: 'square3d',
+        faces,
+        options: { defaultFloor: true },
+        stippleMode: 'off',
+        corridorWidth: 1.0,
+      });
+      expect(throughHole?.anchor).toEqual({
+        face: { x: 0, y: -1, z: 0, face: 'floor' },
+        side: 1,
+      });
+      expect(throughHole?.hitPoint.y).toBeCloseTo(-1, 6);
+
+      const voidHit = pickLightPlacementAnchor({
+        ray: makeRayThrough(
+          new THREE.Vector3(cameraPos.x, cameraPos.y, cameraPos.z),
+          new THREE.Vector3(5.5, 0, 5.5)
+        ),
+        cameraPos,
+        targetPos: { x: 0, y: 0.5, z: 0 },
+        gridType: 'square3d',
+        faces: createFaceDict(),
+        options: { defaultFloor: false },
+        stippleMode: 'off',
+        corridorWidth: 1.0,
+      });
+      expect(voidHit).toBeNull();
+    });
+
+    it('skips stippled walls and ceilings in corridor and y-slice modes, and mounts underside when activeY steps up', () => {
+      const cameraPos = { x: 0, y: 10, z: 10 };
+      const ceilingFace: GridFace3D = { x: 0, y: 2, z: 2, face: 'floor' };
+      const frontWall: GridFace3D = { x: 0, y: 0, z: 3, face: 'f1' };
+      const backWall: GridFace3D = { x: 0, y: 0, z: -2, face: 'f1' };
+
+      // Corridor mode: ray passes through stippled ceiling floor at (0.5, 2, 2.5) and hits Y=0 defaultFloor
+      const corridorCeilingHit = pickLightPlacementAnchor({
+        ray: makeRayThrough(
+          new THREE.Vector3(cameraPos.x, cameraPos.y, cameraPos.z),
+          new THREE.Vector3(0.5, 2, 2.5)
+        ),
+        cameraPos,
+        targetPos: { x: 0, y: 0.5, z: 0 },
+        gridType: 'square3d',
+        faces: createFaceDict([{ position: ceilingFace, colour: 0, kind: 'solid' }]),
+        options: { defaultFloor: true },
+        stippleMode: 'corridor',
+        corridorWidth: 1.0,
+      });
+      expect(corridorCeilingHit?.anchor.face.y).toBe(0);
+      expect(corridorCeilingHit?.anchor.side).toBe(1);
+
+      // Corridor mode: ray passes through stippled foreground wall and hits visible interior back wall
+      const wallRay = makeRayThrough(
+        new THREE.Vector3(0.5, 2, 8),
+        new THREE.Vector3(0.5, 0.5, -2)
+      );
+      const corridorWallHit = pickLightPlacementAnchor({
+        ray: wallRay,
+        cameraPos: { x: 0.5, y: 2, z: 8 },
+        targetPos: { x: 0.5, y: 0.5, z: -2 },
+        gridType: 'square3d',
+        faces: createFaceDict([
+          { position: frontWall, colour: 0, kind: 'solid' },
+          { position: backWall, colour: 0, kind: 'solid' },
+        ]),
+        options: { defaultFloor: false },
+        stippleMode: 'corridor',
+        corridorWidth: 1.0,
+      });
+      expect(corridorWallHit?.anchor).toEqual({ face: backWall, side: 1 });
+
+      // y-slice mode at activeY = 0: skips Y=2 ceiling floor and hits Y=0 floor behind it
+      const ySliceSkip = pickLightPlacementAnchor({
+        ray: makeRayThrough(
+          new THREE.Vector3(cameraPos.x, cameraPos.y, cameraPos.z),
+          new THREE.Vector3(0.5, 2, 2.5)
+        ),
+        cameraPos,
+        targetPos: { x: 0, y: 0, z: 0 },
+        gridType: 'square3d',
+        faces: createFaceDict([{ position: ceilingFace, colour: 0, kind: 'solid' }]),
+        options: { defaultFloor: true },
+        stippleMode: 'y-slice',
+        corridorWidth: 1.0,
+      });
+      expect(ySliceSkip?.anchor.face.y).toBe(0);
+
+      // y-slice mode when activeY steps up to 2: ceiling is no longer stippled; flipSide mounts on underside (-1)
+      const ySliceSteppedUp = pickLightPlacementAnchor({
+        ray: makeRayThrough(
+          new THREE.Vector3(cameraPos.x, cameraPos.y, cameraPos.z),
+          new THREE.Vector3(0.5, 2, 2.5)
+        ),
+        cameraPos,
+        targetPos: { x: 0, y: 2, z: 0 },
+        gridType: 'square3d',
+        faces: createFaceDict([{ position: ceilingFace, colour: 0, kind: 'solid' }]),
+        options: { defaultFloor: true },
+        stippleMode: 'y-slice',
+        corridorWidth: 1.0,
+        flipSide: true,
+      });
+      expect(ySliceSteppedUp?.anchor).toEqual({ face: ceilingFace, side: -1 });
+    });
+  });
+
+  describe('pickLightAtScreenPoint', () => {
+    it('selects a clicked light sphere and prefers an unoccluded light over an occluded one behind it', () => {
+      const frontWall: GridFace3D = { x: 0, y: 0, z: 1, face: 'f1' };
+      const frontLight = makeLight({ x: 0, y: 0, z: 1, face: 'f1' }, 1);
+      const backLight = makeLight({ x: 0, y: 0, z: 1, face: 'f1' }, -1);
+      const frontPos = getLight3DWorldPosition('square3d', frontLight.position);
+      const cameraPos = { x: 0.5, y: 0.5, z: 5 };
+      const ray = makeRayThrough(
+        new THREE.Vector3(cameraPos.x, cameraPos.y, cameraPos.z),
+        new THREE.Vector3(frontPos.x, frontPos.y, frontPos.z)
+      );
+
+      const picked = pickLightAtScreenPoint({
+        ray,
+        cameraPos,
+        targetPos: { x: 0.5, y: 0.5, z: 1 },
+        gridType: 'square3d',
+        lights: [backLight, frontLight],
+        faces: createFaceDict([{ position: frontWall, colour: 0, kind: 'solid' }]),
+        options: { defaultFloor: false },
+        stippleMode: 'off',
+        corridorWidth: 1.0,
+        allowOccluded: true,
+      });
+      expect(picked).toBe(frontLight);
+    });
+
+    it('treats a light behind a solid wall as occluded unless allowOccluded is true, and behind a stippled wall as unoccluded', () => {
+      const wallFace: GridFace3D = { x: 0, y: 0, z: 2, face: 'f1' };
+      const backLight = makeLight(wallFace, -1);
+      const backPos = getLight3DWorldPosition('square3d', backLight.position);
+      const cameraPos = { x: 0.5, y: 2.0, z: 8 };
+      const ray = makeRayThrough(
+        new THREE.Vector3(cameraPos.x, cameraPos.y, cameraPos.z),
+        new THREE.Vector3(backPos.x, backPos.y, backPos.z)
+      );
+      const faces = createFaceDict([{ position: wallFace, colour: 0, kind: 'solid' }]);
+
+      // Solid non-stippled wall blocks picking when allowOccluded is false
+      expect(
+        pickLightAtScreenPoint({
+          ray,
+          cameraPos,
+          targetPos: { x: 0.5, y: 0.5, z: 0 },
+          gridType: 'square3d',
+          lights: [backLight],
+          faces,
+          options: { defaultFloor: false },
+          stippleMode: 'off',
+          corridorWidth: 1.0,
+          allowOccluded: false,
+        })
+      ).toBeUndefined();
+
+      // Solid non-stippled wall allows X-ray picking when allowOccluded is true
+      expect(
+        pickLightAtScreenPoint({
+          ray,
+          cameraPos,
+          targetPos: { x: 0.5, y: 0.5, z: 0 },
+          gridType: 'square3d',
+          lights: [backLight],
+          faces,
+          options: { defaultFloor: false },
+          stippleMode: 'off',
+          corridorWidth: 1.0,
+          allowOccluded: true,
+        })
+      ).toBe(backLight);
+
+      // Foreground wall faded by corridor stipple does NOT occlude the light behind it
+      expect(
+        pickLightAtScreenPoint({
+          ray,
+          cameraPos,
+          targetPos: { x: 0.5, y: 0.5, z: 0 },
+          gridType: 'square3d',
+          lights: [backLight],
+          faces,
+          options: { defaultFloor: false },
+          stippleMode: 'corridor',
+          corridorWidth: 1.0,
+          allowOccluded: false,
+        })
+      ).toBe(backLight);
     });
   });
 });
