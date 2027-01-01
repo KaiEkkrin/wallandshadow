@@ -1,6 +1,8 @@
 import { Hono } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
 import {
   is3DMapType,
+  isRecord,
   isValidMapType,
   mapExportFileName,
   MapType,
@@ -15,6 +17,7 @@ import {
   createMap,
   cloneMap,
   exportMap,
+  importMap,
   consolidateMapChanges,
   deleteMap,
   updateMap,
@@ -179,6 +182,39 @@ mapRoutes.get('/adventures/:id/maps/:mapId/export', async (c) => {
   c.header('Content-Disposition', `attachment; filename="${mapExportFileName(exported.map.name)}"`);
   return c.json(exported);
 });
+
+// ── Import map ───────────────────────────────────────────────────────────────
+
+mapRoutes.post(
+  '/adventures/:id/maps/import',
+  bodyLimit({
+    maxSize: 16 * 1024 * 1024,
+    onError: (c) => c.json({ error: 'Import file exceeds 16 MB limit' }, 413),
+  }),
+  async (c) => {
+    const uid = c.get('uid');
+    const adventureId = c.req.param('id');
+    const rawBody: unknown = await c.req.json().catch(() => null);
+    if (!isRecord(rawBody)) {
+      return c.json({ error: 'Request body must be a JSON object' }, 400);
+    }
+    if (rawBody.name !== undefined && typeof rawBody.name !== 'string') {
+      return c.json({ error: 'name must be a string' }, 400);
+    }
+    if (rawBody.description !== undefined && typeof rawBody.description !== 'string') {
+      return c.json({ error: 'description must be a string' }, 400);
+    }
+    const result = await importMap(
+      db,
+      uid,
+      adventureId,
+      rawBody.file,
+      rawBody.name,
+      rawBody.description,
+    );
+    return c.json(result, 201);
+  },
+);
 
 // ── Add incremental map changes ──────────────────────────────────────────────
 

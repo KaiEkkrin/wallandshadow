@@ -24,9 +24,14 @@ import {
   isValidMapType,
   MAP_EXPORT_FORMAT,
   MAP_EXPORT_VERSION,
+  MAX_MAP_DESCRIPTION_LENGTH,
+  MAX_MAP_NAME_LENGTH,
   IMapExportFile,
+  prepareMapImport,
   stripChangesForExport,
   stripChanges3DForExport,
+  isBoundedString,
+  isNonEmptyString,
   normalizeMapOptions3D,
   validateMapOptions3D,
   validateMapOptions3DPatch,
@@ -724,6 +729,12 @@ export async function cloneMap(
   return id;
 }
 
+function toUserLevel(level: string): UserLevel {
+  if (level === UserLevel.Higher) return UserLevel.Higher;
+  if (level === UserLevel.Admin) return UserLevel.Admin;
+  return UserLevel.Basic;
+}
+
 export async function exportMap(
   db: Db,
   uid: string,
@@ -806,6 +817,134 @@ export async function exportMap(
     },
     chs,
   };
+}
+
+export async function importMap(
+  db: Db,
+  uid: string,
+  adventureId: string,
+  file: unknown,
+  name: string | undefined,
+  description: string | undefined,
+): Promise<{ id: string; skipped: number }> {
+  if (!UUID_RE.test(adventureId)) {
+    throwApiError('not-found', 'Adventure not found');
+  }
+
+  const [adventure] = await db.select({ ownerId: adventures.ownerId })
+    .from(adventures)
+    .where(and(eq(adventures.id, adventureId), isNull(adventures.deletedAt)))
+    .limit(1);
+  if (!adventure || adventure.ownerId !== uid) {
+    throwApiError('not-found', 'Adventure not found');
+  }
+
+  const [user] = await db.select({ level: users.level })
+    .from(users)
+    .where(eq(users.id, uid))
+    .limit(1);
+  if (!user) {
+    throwApiError('permission-denied', 'No profile available');
+  }
+
+  const policy = getUserPolicy(toUserLevel(user.level));
+  const prepared = prepareMapImport(file, policy, uid);
+  if (!prepared.ok) {
+    throwApiError('invalid-argument', prepared.error);
+  }
+
+  const imported = prepared.value;
+  const finalName = name !== undefined ? name : imported.map.name;
+  const finalDescription = description !== undefined ? description : imported.map.description;
+
+  if (!isNonEmptyString(finalName, MAX_MAP_NAME_LENGTH)) {
+    throwApiError('invalid-argument', `Map name must be a non-empty string of at most ${MAX_MAP_NAME_LENGTH} characters`);
+  }
+  if (!isBoundedString(finalDescription, MAX_MAP_DESCRIPTION_LENGTH)) {
+    throwApiError('invalid-argument', `Map description must be a string of at most ${MAX_MAP_DESCRIPTION_LENGTH} characters`);
+  }
+
+  const id = uuidv7();
+  const options3d: IMapOptions3D | null = imported.kind === '3d'
+    ? (imported.map.options3d ?? { ...defaultMapOptions3D })
+    : null;
+
+  await db.transaction(async (tx) => {
+    const [txAdventure] = await tx.select({ ownerId: adventures.ownerId })
+      .from(adventures)
+      .where(and(eq(adventures.id, adventureId), isNull(adventures.deletedAt)))
+      .limit(1);
+    if (!txAdventure || txAdventure.ownerId !== uid) {
+      throwApiError('not-found', 'Adventure not found');
+    }
+
+    const [txUser] = await tx.select({ level: users.level })
+      .from(users)
+      .where(eq(users.id, uid))
+      .limit(1);
+    if (!txUser) {
+      throwApiError('permission-denied', 'No profile available');
+    }
+
+    const [{ mapCount }] = await tx
+      .select({ mapCount: count() })
+      .from(maps)
+      .where(and(eq(maps.adventureId, adventureId), isNull(maps.deletedAt)));
+
+    const txPolicy = getUserPolicy(toUserLevel(txUser.level));
+    if (Number(mapCount) >= txPolicy.maps) {
+      throwApiError('permission-denied', 'You already have the maximum number of maps in this adventure.');
+    }
+
+    await tx.insert(maps).values({
+      id,
+      adventureId,
+      name: finalName,
+      description: finalDescription,
+      ty: imported.map.ty,
+      ffa: imported.map.ffa,
+      enableGroupVision: imported.map.enableGroupVision,
+      imagePath: '',
+      options3d,
+    });
+
+    if (imported.kind === '3d') {
+      const baseChange: Changes3D = {
+        v: CHANGES_3D_VERSION,
+        chs: imported.chs,
+        incremental: false,
+        resync: false,
+        user: uid,
+      };
+      await tx.insert(mapChanges).values({
+        id: uuidv7(),
+        mapId: id,
+        changes: baseChange,
+        isBase: true,
+        resync: false,
+        userId: uid,
+      });
+    } else {
+      const baseChange: Changes = {
+        chs: imported.chs,
+        incremental: false,
+        resync: false,
+        user: uid,
+      };
+      await tx.insert(mapChanges).values({
+        id: uuidv7(),
+        mapId: id,
+        changes: baseChange,
+        isBase: true,
+        resync: false,
+        userId: uid,
+      });
+      await syncMapImagesFromChanges(tx, id, imported.chs);
+    }
+  });
+
+  await notifySafe(notifyAdventureDetail(adventureId));
+  return { id, skipped: imported.skipped };
 }
 
 // ─── Consolidation ───────────────────────────────────────────────────────────
