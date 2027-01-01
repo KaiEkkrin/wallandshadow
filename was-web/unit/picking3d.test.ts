@@ -1105,20 +1105,37 @@ describe('3D light geometry and picking', () => {
       expect(corridorCeilingHit?.anchor.face.y).toBe(0);
       expect(corridorCeilingHit?.anchor.side).toBe(1);
 
-      // Corridor mode: ray passes through stippled foreground wall and hits visible interior back wall
+      // Corridor mode: ray hits frontWall at (0.5, 0.75, 3) when un-stippled,
+      // and passes through to backWall once corridor stipple fades frontWall
+      const wallCam = { x: 0.5, y: 1.0, z: 8 };
+      const wallTarget = { x: 0.5, y: 0.5, z: -2 };
       const wallRay = makeRayThrough(
-        new THREE.Vector3(0.5, 2, 8),
-        new THREE.Vector3(0.5, 0.5, -2)
+        new THREE.Vector3(wallCam.x, wallCam.y, wallCam.z),
+        new THREE.Vector3(wallTarget.x, wallTarget.y, wallTarget.z)
       );
+      const wallFaces = createFaceDict([
+        { position: frontWall, colour: 0, kind: 'solid' },
+        { position: backWall, colour: 0, kind: 'solid' },
+      ]);
+      const unStippledWallHit = pickLightPlacementAnchor({
+        ray: wallRay,
+        cameraPos: wallCam,
+        targetPos: wallTarget,
+        gridType: 'square3d',
+        faces: wallFaces,
+        options: { defaultFloor: false },
+        stippleMode: 'off',
+        corridorWidth: 1.0,
+      });
+      expect(unStippledWallHit?.anchor).toEqual({ face: frontWall, side: 1 });
+      expect(unStippledWallHit?.hitPoint.y).toBeCloseTo(0.75, 6);
+
       const corridorWallHit = pickLightPlacementAnchor({
         ray: wallRay,
-        cameraPos: { x: 0.5, y: 2, z: 8 },
-        targetPos: { x: 0.5, y: 0.5, z: -2 },
+        cameraPos: wallCam,
+        targetPos: wallTarget,
         gridType: 'square3d',
-        faces: createFaceDict([
-          { position: frontWall, colour: 0, kind: 'solid' },
-          { position: backWall, colour: 0, kind: 'solid' },
-        ]),
+        faces: wallFaces,
         options: { defaultFloor: false },
         stippleMode: 'corridor',
         corridorWidth: 1.0,
@@ -1245,6 +1262,45 @@ describe('3D light geometry and picking', () => {
           allowOccluded: false,
         })
       ).toBe(backLight);
+    });
+
+    it('ignores a light whose center is behind the camera even when the camera sits inside its pick sphere', () => {
+      const behindCamLight = makeLight({ x: 0, y: 0, z: 2, face: 'f1' }, 1); // center z = 2.22
+      const inFrontLight = makeLight({ x: 0, y: 0, z: 0, face: 'f1' }, 1); // center z = 0.22
+      const cameraPos = { x: 0.5, y: 0.5, z: 2.12 }; // 0.10 past behindCamLight (< LIGHT_PICK_RADIUS = 0.20)
+      const ray = new THREE.Ray(
+        new THREE.Vector3(cameraPos.x, cameraPos.y, cameraPos.z),
+        new THREE.Vector3(0, 0, -1)
+      );
+      const emptyFaces = createFaceDict();
+
+      expect(
+        pickLightAtScreenPoint({
+          ray,
+          cameraPos,
+          targetPos: { x: 0.5, y: 0.5, z: 0 },
+          gridType: 'square3d',
+          lights: [behindCamLight, inFrontLight],
+          faces: emptyFaces,
+          options: { defaultFloor: false },
+          stippleMode: 'off',
+          corridorWidth: 1.0,
+        })
+      ).toBe(inFrontLight);
+
+      expect(
+        pickLightAtScreenPoint({
+          ray,
+          cameraPos,
+          targetPos: { x: 0.5, y: 0.5, z: 0 },
+          gridType: 'square3d',
+          lights: [behindCamLight],
+          faces: emptyFaces,
+          options: { defaultFloor: false },
+          stippleMode: 'off',
+          corridorWidth: 1.0,
+        })
+      ).toBeUndefined();
     });
   });
 });

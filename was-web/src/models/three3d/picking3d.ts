@@ -1013,16 +1013,14 @@ function intersectRaySphere(
   if (disc < 0) {
     return null;
   }
-  const sqrtD = Math.sqrt(disc);
-  const t1 = (-b - sqrtD) / (2 * a);
-  const t2 = (-b + sqrtD) / (2 * a);
-  if (t1 <= 0 && t2 <= 0) {
-    return null;
-  }
   // Return projected center parameter so wall occlusion checks compare against
   // the fixture emission center (0.22 off the host plane) rather than the
   // front of the 0.20 pick sphere (only 0.02 off the host plane).
-  return -ocDotD / a;
+  const tCenter = -ocDotD / a;
+  // Reject spheres whose center is at or behind the ray origin (including when
+  // the camera sits inside the pick sphere past the center facing away).
+  // Also guarantees the far root t2 >= tCenter > 0.
+  return tCenter > 0 ? tCenter : null;
 }
 
 /**
