@@ -20,6 +20,22 @@ import {
 } from './feature3d';
 import { MapType3D } from './map';
 import { ISprite } from './sprite';
+import {
+  MAX_ID_LENGTH,
+  MAX_NOTE_LENGTH,
+  MAX_PLAYERS,
+  MAX_SPRITES,
+  ValidationResult,
+  isBoundedString,
+  isNonEmptyString,
+  isNonNegativeColour,
+  isRecord,
+  isSafeIntCoord,
+  normalizeZero,
+  validateSprite,
+} from './validation';
+
+export type { ValidationResult } from './validation';
 
 export const CHANGES_3D_VERSION = 1 as const;
 
@@ -154,46 +170,12 @@ export function createLight3DRemove(position: LightAnchor3D): Light3DRemove {
 // boundaries and when reading persisted `map_changes` rows. Strips unknown
 // fields, rejects malformed shapes, and never throws.
 
-export type ValidationResult<T> =
-  | { ok: true; value: T }
-  | { ok: false; error: string };
-
 export const MAX_CHANGES_3D_BATCH = 2_000;
 
-const MAX_COORD_ABS = 1_000_000;
-const MAX_COLOUR = 0xFFFFFF;
-const MAX_ID_LENGTH = 128;
 const MAX_TOKEN_TEXT_LENGTH = 16;
-const MAX_NOTE_LENGTH = 10_000;
-const MAX_PLAYERS = 64;
-const MAX_SPRITES = 4;
 const MAX_FLAGS = 32;
 const MAX_FLAG_LENGTH = 64;
 const MAX_MODEL_ID_LENGTH = 128;
-
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === 'object' && v !== null && !Array.isArray(v);
-}
-
-function isSafeIntCoord(v: unknown): v is number {
-  return typeof v === 'number' && Number.isInteger(v) && Math.abs(v) <= MAX_COORD_ABS;
-}
-
-function normalizeZero(n: number): number {
-  return n === 0 ? 0 : n;
-}
-
-function isNonNegativeColour(v: unknown): v is number {
-  return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 && v <= MAX_COLOUR;
-}
-
-function isNonEmptyString(v: unknown, maxLen: number): v is string {
-  return typeof v === 'string' && v.length > 0 && v.length <= maxLen;
-}
-
-function isBoundedString(v: unknown, maxLen: number): v is string {
-  return typeof v === 'string' && v.length <= maxLen;
-}
 
 function validateGridCoord3D(raw: unknown): ValidationResult<GridCoord3D> {
   if (!isRecord(raw)) {
@@ -248,16 +230,6 @@ function validateTokenAnchor3D(ty: MapType3D, raw: unknown): ValidationResult<To
 
 function validateFaceKind3D(v: unknown): v is FaceKind3D {
   return v === 'solid' || v === 'absent';
-}
-
-function validateSprite(raw: unknown): ValidationResult<ISprite> {
-  if (!isRecord(raw)) {
-    return { ok: false, error: 'Sprite must be an object' };
-  }
-  if (!isBoundedString(raw.source, 512) || !isBoundedString(raw.geometry, 64)) {
-    return { ok: false, error: 'Sprite source and geometry must be strings' };
-  }
-  return { ok: true, value: { source: raw.source, geometry: raw.geometry } };
 }
 
 function validateFace3D(ty: MapType3D, raw: unknown): ValidationResult<IFace3D> {
