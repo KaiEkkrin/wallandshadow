@@ -791,6 +791,150 @@ describe('picking3d', () => {
         })
       ).toEqual({ token: ally, selectable: true });
     });
+
+    it('keeps active-floor tokens selectable and error-flashable in the corridor foreground zone', () => {
+      const cameraPos = { x: 0, y: 12.26, z: 10.28 };
+      const targetPos = { x: 0.5, y: 0.5, z: 0.5 };
+      const missRay = makeRayThrough(
+        new THREE.Vector3(cameraPos.x, cameraPos.y, cameraPos.z),
+        new THREE.Vector3(20, 0, 20)
+      );
+
+      // Tokens standing on active Y=0, 2.5 cells in front of targetPos (inside the corridor cone)
+      const frontSelectable = makeToken('front-ally', { kind: 'cell', x: 0, y: 0, z: 3 }, 1);
+      const frontUnselectable = makeToken('front-enemy', { kind: 'cell', x: 1, y: 0, z: 3 }, 1);
+      // Size-4 token centered directly on targetPos (center.y = 2.04 would otherwise sit inside corridor)
+      const hugeCentered = makeToken('huge', { kind: 'vertex', x: 0, y: 0, z: 0, v: 0 }, 4);
+
+      const overlays = [
+        makeOverlay('front-ally', 100, 100, { radiusPx: 20, selectable: true }),
+        makeOverlay('front-enemy', 200, 100, { radiusPx: 20, selectable: false }),
+        makeOverlay('huge', 300, 100, { radiusPx: 28, selectable: true }),
+      ];
+
+      expect(
+        pickTokenHitAtScreenPoint({
+          ray: missRay,
+          screenX: 100,
+          screenY: 100,
+          cameraPos,
+          targetPos,
+          stippleMode: 'corridor',
+          corridorWidth: 1.0,
+          tokens: [frontSelectable, frontUnselectable, hugeCentered],
+          gridType: 'square3d',
+          overlays,
+        })
+      ).toEqual({ token: frontSelectable, selectable: true });
+
+      expect(
+        pickTokenHitAtScreenPoint({
+          ray: missRay,
+          screenX: 200,
+          screenY: 100,
+          cameraPos,
+          targetPos,
+          stippleMode: 'corridor',
+          corridorWidth: 1.0,
+          tokens: [frontSelectable, frontUnselectable, hugeCentered],
+          gridType: 'square3d',
+          overlays,
+        })
+      ).toEqual({ token: frontUnselectable, selectable: false });
+
+      expect(
+        pickTokenHitAtScreenPoint({
+          ray: missRay,
+          screenX: 300,
+          screenY: 100,
+          cameraPos,
+          targetPos,
+          stippleMode: 'corridor',
+          corridorWidth: 1.0,
+          tokens: [frontSelectable, frontUnselectable, hugeCentered],
+          gridType: 'square3d',
+          overlays,
+        })
+      ).toEqual({ token: hugeCentered, selectable: true });
+    });
+
+    it('falls back to a corridor-stippled upper-floor token when no non-stippled token is behind it, while prioritizing non-stippled hits', () => {
+      const cameraPos = { x: 0, y: 10, z: 10 };
+      const targetPos = { x: 0, y: 0.5, z: 0 };
+      const missRay = makeRayThrough(
+        new THREE.Vector3(cameraPos.x, cameraPos.y, cameraPos.z),
+        new THREE.Vector3(20, 0, 20)
+      );
+
+      const upperSelectable = makeToken('upper-ally', { kind: 'cell', x: 0, y: 2, z: 2 }, 1);
+      const upperUnselectable = makeToken('upper-enemy', { kind: 'cell', x: 1, y: 2, z: 2 }, 1);
+      const lowerUnselectable = makeToken('lower-enemy', { kind: 'cell', x: 0, y: 0, z: 0 }, 1);
+
+      // Solo upper-floor tokens inside corridor cone remain clickable (portrait overlay is visible)
+      expect(
+        pickTokenHitAtScreenPoint({
+          ray: missRay,
+          screenX: 100,
+          screenY: 100,
+          cameraPos,
+          targetPos,
+          stippleMode: 'corridor',
+          corridorWidth: 1.0,
+          tokens: [upperSelectable],
+          gridType: 'square3d',
+          overlays: [makeOverlay('upper-ally', 100, 100, { radiusPx: 20, selectable: true })],
+        })
+      ).toEqual({ token: upperSelectable, selectable: true });
+
+      expect(
+        pickTokenHitAtScreenPoint({
+          ray: missRay,
+          screenX: 200,
+          screenY: 100,
+          cameraPos,
+          targetPos,
+          stippleMode: 'corridor',
+          corridorWidth: 1.0,
+          tokens: [upperUnselectable],
+          gridType: 'square3d',
+          overlays: [makeOverlay('upper-enemy', 200, 100, { radiusPx: 20, selectable: false })],
+        })
+      ).toEqual({ token: upperUnselectable, selectable: false });
+
+      expect(
+        pickTokenAtScreenPoint({
+          ray: missRay,
+          screenX: 100,
+          screenY: 100,
+          cameraPos,
+          targetPos,
+          stippleMode: 'corridor',
+          corridorWidth: 1.0,
+          tokens: [upperSelectable],
+          gridType: 'square3d',
+          overlays: [makeOverlay('upper-ally', 100, 100, { radiusPx: 20, selectable: true })],
+        })?.id
+      ).toBe('upper-ally');
+
+      // When a stippled upper token overlaps a non-stippled active-floor token, the non-stippled token wins
+      expect(
+        pickTokenHitAtScreenPoint({
+          ray: missRay,
+          screenX: 100,
+          screenY: 100,
+          cameraPos,
+          targetPos,
+          stippleMode: 'corridor',
+          corridorWidth: 1.0,
+          tokens: [upperSelectable, lowerUnselectable],
+          gridType: 'square3d',
+          overlays: [
+            makeOverlay('upper-ally', 100, 100, { radiusPx: 20, selectable: true }),
+            makeOverlay('lower-enemy', 100, 100, { radiusPx: 20, selectable: false }),
+          ],
+        })
+      ).toEqual({ token: lowerUnselectable, selectable: false });
+    });
   });
 
   describe('snapWallDragFaces (shy orthogonal wall-drag hysteresis)', () => {
