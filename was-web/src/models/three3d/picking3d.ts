@@ -685,7 +685,8 @@ function intersectRayVerticalCylinder(
 
 function pickTokenInternal(
   params: PickTokenAtScreenPointParams,
-  requireSelectable: boolean
+  requireSelectable: boolean,
+  allowCorridorStippled: boolean
 ): TokenPickHit3D | undefined {
   const {
     ray,
@@ -746,15 +747,24 @@ function pickTokenInternal(
       continue;
     }
 
-    const stipplePoint: WorldPoint3D =
-      stippleMode === 'y-slice'
-        ? {
-            x: base.x,
-            y: bodyMinY + Math.min(token.size * 0.5, 0.5),
-            z: base.z,
-          }
-        : center;
-    if (isPointStippledOut(stipplePoint, cameraPos, targetPos, stippleMode, corridorWidth, false)) {
+    // Evaluate stippling near the token's standing floor (with `isFloor: true`) so tokens
+    // on or below the active floor remain non-stippled across all token sizes (1-4), while
+    // upper-floor tokens in the corridor cone are deprioritized behind active-floor hits
+    // instead of becoming unclickable when their portrait overlay is clicked directly.
+    const stipplePoint: WorldPoint3D = {
+      x: base.x,
+      y: bodyMinY + Math.min(token.size * 0.5, 0.5),
+      z: base.z,
+    };
+    const isStippled = isPointStippledOut(
+      stipplePoint,
+      cameraPos,
+      targetPos,
+      stippleMode,
+      corridorWidth,
+      true
+    );
+    if (isStippled && !(allowCorridorStippled && stippleMode === 'corridor')) {
       continue;
     }
 
@@ -777,27 +787,38 @@ function pickTokenInternal(
 }
 
 /**
- * Picks the closest visible, non-stippled token (selectable OR unselectable) hit by either
- * its projected `AnchorSphere` overlay circle or a 3D ray intersection with its body cylinder.
+ * Picks the closest visible token (selectable OR unselectable) hit by either its projected
+ * `AnchorSphere` overlay circle or a 3D ray intersection with its body cylinder.
+ * Prioritizes non-stippled hits (selectable before unselectable) and, in `'corridor'` mode,
+ * falls back to stippled upper-floor tokens when nothing non-stippled lies behind the cursor.
  * Used in Select mode so clicking an unselectable enemy token triggers an error flash
  * instead of starting a camera pan.
  */
 export function pickTokenHitAtScreenPoint(
   params: PickTokenAtScreenPointParams
 ): TokenPickHit3D | undefined {
-  // Prefer a selectable token when overlapping with an unselectable token at the cursor.
-  return pickTokenInternal(params, true) ?? pickTokenInternal(params, false);
+  return (
+    pickTokenInternal(params, true, false) ??
+    pickTokenInternal(params, false, false) ??
+    (params.stippleMode === 'corridor'
+      ? (pickTokenInternal(params, true, true) ?? pickTokenInternal(params, false, true))
+      : undefined)
+  );
 }
 
 /**
- * Picks the closest visible, selectable, non-stippled token hit by either its projected
- * overlay circle or its 3D body cylinder. Ties on camera distance break toward the overlay
- * center closest to the cursor.
+ * Picks the closest visible, selectable token hit by either its projected overlay circle or
+ * its 3D body cylinder. Prioritizes non-stippled tokens and, in `'corridor'` mode, falls back
+ * to stippled upper-floor tokens when nothing non-stippled lies behind the cursor. Ties on
+ * camera distance break toward the overlay center closest to the cursor.
  */
 export function pickTokenAtScreenPoint(
   params: PickTokenAtScreenPointParams
 ): IToken3D | undefined {
-  return pickTokenInternal(params, true)?.token;
+  return (
+    pickTokenInternal(params, true, false) ??
+    (params.stippleMode === 'corridor' ? pickTokenInternal(params, true, true) : undefined)
+  )?.token;
 }
 
 /**
