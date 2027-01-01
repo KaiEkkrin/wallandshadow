@@ -240,6 +240,30 @@ export class Sandbox3DEngine {
     return this._config;
   }
 
+  projectWorldToCanvas(
+    x: number,
+    y: number,
+    z: number
+  ): { x: number; y: number; inBounds: boolean } | null {
+    const rect = this._container.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) {
+      return null;
+    }
+    const cam = this._cameraController.activeCamera;
+    cam.updateMatrixWorld();
+    SCRATCH_NDC.set(x, y, z).project(cam);
+    const sx = (SCRATCH_NDC.x * 0.5 + 0.5) * rect.width;
+    const sy = (-SCRATCH_NDC.y * 0.5 + 0.5) * rect.height;
+    const inBounds =
+      SCRATCH_NDC.z >= -1 &&
+      SCRATCH_NDC.z <= 1 &&
+      sx >= 0 &&
+      sx < rect.width &&
+      sy >= 0 &&
+      sy < rect.height;
+    return { x: sx, y: sy, inBounds };
+  }
+
   get diagnostics(): AdapterDiagnostics {
     return this._diagnostics;
   }

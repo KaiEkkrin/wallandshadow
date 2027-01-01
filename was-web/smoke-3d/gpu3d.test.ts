@@ -18,6 +18,11 @@ interface SandboxHandle {
   getDiagnostics: () => SandboxDiagnostics;
   updateConfig: (partial: Record<string, unknown>) => Promise<void>;
   verifyParity: () => Promise<SandboxParityReport>;
+  projectWorldToCanvas: (
+    x: number,
+    y: number,
+    z: number
+  ) => { x: number; y: number; inBounds: boolean } | null;
 }
 
 declare global {
@@ -39,6 +44,173 @@ async function waitAnimationFrames(page: Page, count = 2): Promise<void> {
       }),
     count
   );
+}
+
+interface PatchRgbStats {
+  maxR: number;
+  maxG: number;
+  maxB: number;
+  avgR: number;
+  avgG: number;
+  avgB: number;
+  pixels: [number, number, number][];
+}
+
+async function sampleCanvasPatchRgb(
+  page: Page,
+  cx: number,
+  cy: number,
+  cssWidth: number,
+  cssHeight: number,
+  halfSize = 1
+): Promise<PatchRgbStats> {
+  const pngBuffer = await page.locator('canvas[data-sandbox-canvas="true"]').screenshot();
+  const base64 = pngBuffer.toString('base64');
+  return page.evaluate(
+    async ({ b64, x0, y0, cw, ch, r }) => {
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const blob = new Blob([bytes], { type: 'image/png' });
+      const bmp = await createImageBitmap(blob);
+      const off = new OffscreenCanvas(bmp.width, bmp.height);
+      const ctx = off.getContext('2d');
+      if (!ctx) {
+        bmp.close();
+        throw new Error('Failed to acquire 2D context for PNG decode');
+      }
+      ctx.drawImage(bmp, 0, 0);
+      bmp.close();
+      const scaleX = cw > 0 ? off.width / cw : 1;
+      const scaleY = ch > 0 ? off.height / ch : 1;
+      const ix = Math.round(x0 * scaleX);
+      const iy = Math.round(y0 * scaleY);
+      const sx = Math.max(0, ix - r);
+      const sy = Math.max(0, iy - r);
+      const ex = Math.min(off.width - 1, ix + r);
+      const ey = Math.min(off.height - 1, iy + r);
+      const data = ctx.getImageData(sx, sy, ex - sx + 1, ey - sy + 1).data;
+      let maxR = 0;
+      let maxG = 0;
+      let maxB = 0;
+      let sumR = 0;
+      let sumG = 0;
+      let sumB = 0;
+      const pixels: [number, number, number][] = [];
+      for (let i = 0; i < data.length; i += 4) {
+        const pr = data[i];
+        const pg = data[i + 1];
+        const pb = data[i + 2];
+        maxR = Math.max(maxR, pr);
+        maxG = Math.max(maxG, pg);
+        maxB = Math.max(maxB, pb);
+        sumR += pr;
+        sumG += pg;
+        sumB += pb;
+        pixels.push([pr, pg, pb]);
+      }
+      const count = Math.max(1, pixels.length);
+      return {
+        maxR,
+        maxG,
+        maxB,
+        avgR: sumR / count,
+        avgG: sumG / count,
+        avgB: sumB / count,
+        pixels,
+      };
+    },
+    { b64: base64, x0: cx, y0: cy, cw: cssWidth, ch: cssHeight, r: halfSize }
+  );
+}
+
+/**
+ * Verifies real rendered pixels (not just semantic parity readback):
+ * In `square-rooms` with `viewers=1` (`hero-glb` in east hall at (2, 0, 0)), the floor
+ * cell (-4, 0, 0) center (-3.5, 0.0, 0.5) is directly illuminated by `crystal-west`
+ * (#42d4ff at (-3.5, 0.75, -1.5)), open to the sky (south of the Y=2 tower deck),
+ * and fully occluded behind the solid X=0 dividing wall.
+ */
+async function assertHybridOutOfLosLightMasked(
+  page: Page,
+  backendLabel: string
+): Promise<void> {
+  const baseCfg = {
+    scene: 'square-rooms',
+    style: 'diorama',
+    losMethod: 'hybrid',
+    softLosMode: 'octahedral-pcss',
+    camera: 'top-down',
+    stipple: 'off',
+    viewerCount: 1,
+    lightCount: 4,
+    shadowMapSize: 512,
+    renderScale: '100',
+    upscaler: 'bilinear',
+  };
+
+  await page.evaluate(
+    (cfg) => window.__sandbox3d!.updateConfig({ ...cfg, lighting: 'see-everything-lights' }),
+    baseCfg
+  );
+  await waitAnimationFrames(page, 4);
+
+  const canvasBox = await page.locator('canvas[data-sandbox-canvas="true"]').boundingBox();
+  expect(canvasBox).not.toBeNull();
+
+  const proj = await page.evaluate(() =>
+    window.__sandbox3d!.projectWorldToCanvas(-3.5, 0.0, 0.5)
+  );
+  expect(proj, `${backendLabel}: projected cell (-4, 0, 0) should exist`).not.toBeNull();
+  expect(
+    proj!.inBounds,
+    `${backendLabel}: projected cell (-4, 0, 0) out of bounds: ${JSON.stringify(proj)}`
+  ).toBe(true);
+
+  const lit = await sampleCanvasPatchRgb(
+    page,
+    proj!.x,
+    proj!.y,
+    canvasBox!.width,
+    canvasBox!.height
+  );
+  const litPeak = Math.max(lit.avgR, lit.avgG, lit.avgB);
+  console.log(
+    `[3d-gpu] ${backendLabel} hybrid light-mask lit@(${proj!.x.toFixed(1)},${proj!.y.toFixed(1)}) avg=(${lit.avgR.toFixed(1)},${lit.avgG.toFixed(1)},${lit.avgB.toFixed(1)}) max=(${lit.maxR},${lit.maxG},${lit.maxB})`
+  );
+  expect(
+    litPeak,
+    `${backendLabel}: expected see-everything-lights Hybrid room pixel to be illuminated, got ${JSON.stringify(lit.pixels)}`
+  ).toBeGreaterThan(25);
+
+  await page.evaluate(
+    (cfg) => window.__sandbox3d!.updateConfig({ ...cfg, lighting: 'los-and-lights' }),
+    baseCfg
+  );
+  await waitAnimationFrames(page, 4);
+
+  const dark = await sampleCanvasPatchRgb(
+    page,
+    proj!.x,
+    proj!.y,
+    canvasBox!.width,
+    canvasBox!.height
+  );
+  console.log(
+    `[3d-gpu] ${backendLabel} hybrid light-mask dark@(${proj!.x.toFixed(1)},${proj!.y.toFixed(1)}) avg=(${dark.avgR.toFixed(1)},${dark.avgG.toFixed(1)},${dark.avgB.toFixed(1)}) max=(${dark.maxR},${dark.maxG},${dark.maxB})`
+  );
+  expect(
+    dark.maxR,
+    `${backendLabel}: out-of-LoS red light leak in Hybrid los-and-lights: ${JSON.stringify(dark.pixels)}`
+  ).toBeLessThanOrEqual(2);
+  expect(
+    dark.maxG,
+    `${backendLabel}: out-of-LoS green light leak in Hybrid los-and-lights: ${JSON.stringify(dark.pixels)}`
+  ).toBeLessThanOrEqual(2);
+  expect(
+    dark.maxB,
+    `${backendLabel}: out-of-LoS blue light leak in Hybrid los-and-lights: ${JSON.stringify(dark.pixels)}`
+  ).toBeLessThanOrEqual(2);
 }
 
 test.describe('3D Maps GPU functional & parity verification (#442)', () => {
@@ -225,6 +397,10 @@ test.describe('3D Maps GPU functional & parity verification (#442)', () => {
     );
     await waitAnimationFrames(page, 2);
 
+    // Verify rendered pixels prove Hybrid PointLights illuminate in see-everything-lights
+    // and drop strictly to pitch-black umbra (<= 2) outside LoS in los-and-lights.
+    await assertHybridOutOfLosLightMasked(page, 'webgl2');
+
     // Ensure the sandbox canvas is mounted and sized cleanly with zero errors
     const canvasBox = await page.locator('canvas[data-sandbox-canvas="true"]').boundingBox();
     expect(canvasBox).not.toBeNull();
@@ -297,6 +473,10 @@ test.describe('3D Maps GPU functional & parity verification (#442)', () => {
         `[3d-gpu] ${diag.activeBackend} hybrid see-everything-lights shadow=${shadowMapSize} ok`
       );
     }
+
+    // Verify rendered pixels prove Hybrid PointLights illuminate in see-everything-lights
+    // and drop strictly to pitch-black umbra (<= 2) outside LoS in los-and-lights.
+    await assertHybridOutOfLosLightMasked(page, diag.activeBackend);
 
     const canvasBox = await page.locator('canvas[data-sandbox-canvas="true"]').boundingBox();
     expect(canvasBox).not.toBeNull();
