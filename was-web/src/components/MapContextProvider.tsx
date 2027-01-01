@@ -1,8 +1,9 @@
 import { useEffect, useState, useContext, useReducer } from 'react';
 
-import { is3DMapType, trackChanges, IAdventureIdentified, IMap } from '@wallandshadow/shared';
+import { trackChanges, IAdventureIdentified, IMap } from '@wallandshadow/shared';
 import { MapLifecycleManager } from '../models/mapLifecycleManager';
-import { createDefaultState, MapStateMachine } from '../models/mapStateMachine';
+import { createMapContextStream } from '../models/mapContextStream';
+import { createDefaultState } from '../models/mapStateMachine';
 import { networkStatusTracker } from '../models/networkStatusTracker';
 import { watchChangesAndConsolidate } from '../models/mapChangeConsolidator';
 import { forgetMap, markMapRecent } from '../services/recentMaps';
@@ -17,7 +18,7 @@ import { UserContext } from './UserContext';
 
 import { useLocation } from 'react-router';
 import { from, Observable } from 'rxjs';
-import { map, share, first, switchMap } from 'rxjs/operators';
+import { share, first, switchMap } from 'rxjs/operators';
 import { v7 as uuidv7 } from 'uuid';
 
 function MapContextProvider(props: IContextProviderProps) {
@@ -115,51 +116,23 @@ function MapContextProvider(props: IContextProviderProps) {
 
     // Provide the map state machine (2D) or metadata-only context (3D), updating
     // atomically so subscribers never observe mismatched map / stateMachine pairs.
-    let active2dSm: MapStateMachine | undefined = undefined;
-    const watchSub = watchMap.pipe(switchMap(m => {
-      networkStatusTracker.clear();
-      if (is3DMapType(m.record.ty)) {
-        if (active2dSm !== undefined) {
-          active2dSm.setMount(undefined);
-          active2dSm = undefined;
-        }
-        return new Observable<IMapContext>(sub => {
-          sub.next({
-            map: m,
-            mapState: createDefaultState(),
-            stateMachine: undefined,
-          });
-        });
-      }
-
-      return new Observable<MapStateMachine>(sub => {
-        const sm = lcm.getStateMachine(m, profile, spriteManager);
-        if (active2dSm !== undefined && active2dSm !== sm) {
-          active2dSm.setMount(undefined);
-        }
-        active2dSm = sm;
-
-        const stop = watchChangesAndConsolidate(
-          live,
-          api,
-          m.adventureId,
-          m.id,
-          chs => {
-            networkStatusTracker.onChanges(chs);
-            return trackChanges(m.record, sm.changeTracker, chs.chs, chs.user);
-          },
-          () => sm.changeTracker.clear(),
-          e => logError("Error watching map changes", e)
-        );
-
-        sub.next(sm);
-        return stop;
-      }).pipe(
-        switchMap(sm => sm.state.pipe(map(st => ({
-          map: sm.map, mapState: st, stateMachine: sm
-        }))))
-      );
-    })).subscribe(
+    const watchSub = createMapContextStream(watchMap, {
+      createDefaultState,
+      onMapSwitch: () => networkStatusTracker.clear(),
+      getStateMachine: m => lcm.getStateMachine(m, profile, spriteManager),
+      watchChanges: (m, sm) => watchChangesAndConsolidate(
+        live,
+        api,
+        m.adventureId,
+        m.id,
+        chs => {
+          networkStatusTracker.onChanges(chs);
+          return trackChanges(m.record, sm.changeTracker, chs.chs, chs.user);
+        },
+        () => sm.changeTracker.clear(),
+        e => logError("Error watching map changes", e)
+      ),
+    }).subscribe(
       setMapContext,
       e => {
         logError(`Error watching changes of map ${adventureId}/${mapId}`, e);
