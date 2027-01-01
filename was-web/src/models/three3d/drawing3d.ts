@@ -73,12 +73,13 @@ import {
   LIGHT_ATLAS_ROWS,
   type LightAtlasSlot3D,
   assignActiveLightsToAtlas3D,
+  commitLightBakeBatch3D,
   countDirtyLightSlots3D,
   createLightAtlasSlots,
-  dequeueLightBakeBatch3D,
   getLightBakeBudget,
   markAllActiveLightsDirty3D,
   markLightsDirtyInBox3D,
+  peekLightBakeBatch3D,
 } from './lightAtlas3d';
 import { TileSelectiveAtlasBaker3D } from './lightAtlasBaker3d';
 import { MAX_LIGHTS, MAX_VIEWERS } from './materials3d';
@@ -131,6 +132,10 @@ import type {
 } from './types';
 
 export type RenderState3D = 'active' | 'idle';
+
+export interface Drawing3DInitOptions {
+  readonly deferRenderUntilWarmup?: boolean;
+}
 
 export interface RenderScheduler3DOptions {
   readonly onFrame: () => void;
@@ -1016,6 +1021,7 @@ export class Drawing3D {
   private _initGen = 0;
   private _initializing = false;
   private _initialized = false;
+  private _awaitingWarmup = false;
   private _warmingUp = false;
   private _warmupPromise: Promise<void> | null = null;
   private _renderRequestedDuringWarmup = false;
@@ -1057,7 +1063,8 @@ export class Drawing3D {
 
   async init(
     container: HTMLElement,
-    displaySettings: DisplaySettings3D
+    displaySettings: DisplaySettings3D,
+    options?: Drawing3DInitOptions
   ): Promise<AdapterDiagnostics> {
     if (this._disposed) {
       throw new Error('Cannot initialize a disposed Drawing3D instance');
@@ -1171,6 +1178,7 @@ export class Drawing3D {
         this._canvas.addEventListener('webglcontextrestored', this._handleContextRestored);
       }
 
+      this._awaitingWarmup = options?.deferRenderUntilWarmup === true;
       this._initialized = true;
 
       // 4. If a snapshot arrived before init() resolved, materialize it now
@@ -1306,12 +1314,14 @@ export class Drawing3D {
       const followUpRender =
         this._renderRequestedDuringWarmup || this._hasPendingRenderWork();
       this._warmingUp = false;
+      this._awaitingWarmup = false;
       this._renderRequestedDuringWarmup = false;
       if (!this._disposed && myGen === this._initGen && followUpRender) {
         this._requestRender();
       }
     } finally {
       this._warmingUp = false;
+      this._awaitingWarmup = false;
       this._renderRequestedDuringWarmup = false;
     }
   }
@@ -1319,6 +1329,14 @@ export class Drawing3D {
   applyDisplaySettings(settings: DisplaySettings3D): void {
     const prev = this._displaySettings;
     this._displaySettings = { ...settings };
+    const renderChanged =
+      prev === null ||
+      prev.stippleMode !== settings.stippleMode ||
+      prev.stippleCorridorWidth !== settings.stippleCorridorWidth ||
+      prev.shadowMapSize !== settings.shadowMapSize ||
+      prev.renderScale !== settings.renderScale ||
+      prev.upscaler !== settings.upscaler;
+
     if (this._uniforms) {
       this._uniforms.uStippleMode.value = stippleMode3DToIndex(settings.stippleMode);
       this._uniforms.uStippleWidth.value = clampStippleCorridorWidth(
@@ -1347,7 +1365,9 @@ export class Drawing3D {
         this._cameraController.activeCamera
       );
     }
-    this._requestRender();
+    if (renderChanged) {
+      this._requestRender();
+    }
   }
 
   syncScene(snapshot: Drawing3DSnapshot): void {
@@ -1541,6 +1561,7 @@ export class Drawing3D {
   dispose(): void {
     this._initGen++;
     this._disposed = true;
+    this._awaitingWarmup = false;
 
     this._scheduler.dispose();
     this._cameraController.setOnChange(null);
@@ -1591,7 +1612,7 @@ export class Drawing3D {
   }
 
   private _requestRender(): void {
-    if (this._disposed || !this._initialized) {
+    if (this._disposed || !this._initialized || this._awaitingWarmup) {
       return;
     }
     if (this._warmingUp) {
@@ -3094,6 +3115,7 @@ export class Drawing3D {
         DEFAULT_FLOOR_HALF_SPAN_XZ
       );
       this._rebuildDefaultFloorMeshIfNeeded(snapshot, true);
+      this._maybeRefreshActiveLights();
       return;
     }
     this._maybeRefreshActiveLights();
@@ -3159,9 +3181,10 @@ export class Drawing3D {
 
     const shadowMapSize =
       this._displaySettings?.shadowMapSize ?? DEFAULT_DISPLAY_SETTINGS_3D.shadowMapSize;
-    const budget = bakeAll ? MAX_LIGHTS : getLightBakeBudget(shadowMapSize);
+    const budget =
+      bakeAll || this._lightAtlasNeedsClear ? MAX_LIGHTS : getLightBakeBudget(shadowMapSize);
     const camTarget = this._cameraController.target;
-    const batch = dequeueLightBakeBatch3D(
+    const batch = peekLightBakeBatch3D(
       this._lightAtlasSlots,
       { x: camTarget.x, y: camTarget.y, z: camTarget.z },
       budget
@@ -3177,6 +3200,7 @@ export class Drawing3D {
       dirtyIndices,
       this._lightAtlasNeedsClear
     );
+    commitLightBakeBatch3D(batch);
     this._lightAtlasNeedsClear = false;
   }
 
@@ -3238,7 +3262,7 @@ export class Drawing3D {
       !rendererCore?.renderer ||
       !scene ||
       this._disposed ||
-      (this._warmingUp && !allowDuringWarmup)
+      ((this._warmingUp || this._awaitingWarmup) && !allowDuringWarmup)
     ) {
       return;
     }

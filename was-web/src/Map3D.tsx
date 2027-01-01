@@ -352,7 +352,9 @@ function Map3D({ map }: IMap3DProps) {
 
       const localDrawing = new Drawing3D();
       try {
-        await localDrawing.init(container, displaySettingsRef.current);
+        await localDrawing.init(container, displaySettingsRef.current, {
+          deferRenderUntilWarmup: true,
+        });
       } catch (err: unknown) {
         localDrawing.dispose();
         if (cancelled) {

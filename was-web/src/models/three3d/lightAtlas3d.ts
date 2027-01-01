@@ -257,9 +257,10 @@ export function markAllActiveLightsDirty3D(slots: readonly LightAtlasSlot3D[]): 
  * 2. squared distance from `target` ascending,
  * 3. `tileIndex` ascending.
  *
- * Marks returned slots `dirty = false` and `hasEverBaked = true`.
+ * Does not mutate `dirty` or `hasEverBaked`; call `commitLightBakeBatch3D(batch)`
+ * only after the GPU bake succeeds.
  */
-export function dequeueLightBakeBatch3D(
+export function peekLightBakeBatch3D(
   slots: readonly LightAtlasSlot3D[],
   target: WorldPoint3D,
   budget: number
@@ -301,11 +302,30 @@ export function dequeueLightBakeBatch3D(
   });
 
   const batchCount = Math.min(cap, candidates.length);
-  const batch = candidates.slice(0, batchCount);
+  return candidates.slice(0, batchCount);
+}
+
+/**
+ * Marks every slot in `batch` as clean and baked after a successful GPU bake.
+ */
+export function commitLightBakeBatch3D(batch: readonly LightAtlasSlot3D[]): void {
   for (let i = 0; i < batch.length; i++) {
     batch[i].dirty = false;
     batch[i].hasEverBaked = true;
   }
+}
+
+/**
+ * Selects up to `budget` dirty active slots using `peekLightBakeBatch3D` and
+ * immediately commits them as `dirty = false` and `hasEverBaked = true`.
+ */
+export function dequeueLightBakeBatch3D(
+  slots: readonly LightAtlasSlot3D[],
+  target: WorldPoint3D,
+  budget: number
+): LightAtlasSlot3D[] {
+  const batch = peekLightBakeBatch3D(slots, target, budget);
+  commitLightBakeBatch3D(batch);
   return batch;
 }
 

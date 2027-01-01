@@ -9,6 +9,7 @@ import {
   LIGHT_BAKE_BUDGET_512,
   LIGHT_DISTANCE_SCALE,
   assignActiveLightsToAtlas3D,
+  commitLightBakeBatch3D,
   computeTileNdcRect,
   countDirtyLightSlots3D,
   createLightAtlasSlots,
@@ -16,6 +17,7 @@ import {
   getLightBakeBudget,
   markAllActiveLightsDirty3D,
   markLightsDirtyInBox3D,
+  peekLightBakeBatch3D,
 } from '../src/models/three3d/lightAtlas3d';
 import { TileSelectiveAtlasBaker3D } from '../src/models/three3d/lightAtlasBaker3d';
 import {
@@ -496,6 +498,48 @@ describe('dequeueLightBakeBatch3D', () => {
 
     const batch = dequeueLightBakeBatch3D(slots, target, 4);
     expect(batch.map((s) => s.tileIndex)).toEqual([0, 1, 2, 3]);
+  });
+
+  test('peekLightBakeBatch3D leaves slots dirty and unbaked until commitLightBakeBatch3D succeeds', () => {
+    const slots = createLightAtlasSlots(4);
+    const assignTarget = { x: 10.5, y: 0.5, z: 0.5 };
+    const peekTarget = { x: 0.5, y: 0.5, z: 0.5 };
+    assignActiveLightsToAtlas3D({
+      slots,
+      lights: [
+        makeSquareFloorLight(10, 0, 0),
+        makeSquareFloorLight(1, 0, 0),
+        makeSquareFloorLight(2, 0, 0),
+      ],
+      gridType: 'square3d',
+      target: assignTarget,
+    });
+    // Assigned closest-first to assignTarget: slot 0 = x=10, slot 1 = x=2, slot 2 = x=1.
+
+    const peeked = peekLightBakeBatch3D(slots, peekTarget, 2);
+    expect(peeked.map((s) => s.tileIndex)).toEqual([2, 1]);
+    // Nothing is marked clean/baked before commit (simulating a failed bakeTiles call).
+    expect(countDirtyLightSlots3D(slots)).toBe(3);
+    expect(slots[2].dirty).toBe(true);
+    expect(slots[2].hasEverBaked).toBe(false);
+    expect(slots[1].dirty).toBe(true);
+    expect(slots[1].hasEverBaked).toBe(false);
+
+    // Repeating peek returns the exact same retry batch.
+    expect(peekLightBakeBatch3D(slots, peekTarget, 2).map((s) => s.tileIndex)).toEqual([2, 1]);
+
+    // Committing only marks the peeked batch clean and baked; slot 0 stays dirty.
+    commitLightBakeBatch3D(peeked);
+    expect(slots[2].dirty).toBe(false);
+    expect(slots[2].hasEverBaked).toBe(true);
+    expect(slots[1].dirty).toBe(false);
+    expect(slots[1].hasEverBaked).toBe(true);
+    expect(slots[0].dirty).toBe(true);
+    expect(slots[0].hasEverBaked).toBe(false);
+    expect(countDirtyLightSlots3D(slots)).toBe(1);
+
+    // Next peek returns only the remaining dirty slot.
+    expect(peekLightBakeBatch3D(slots, peekTarget, 2).map((s) => s.tileIndex)).toEqual([0]);
   });
 });
 

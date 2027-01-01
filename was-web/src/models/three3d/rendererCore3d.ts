@@ -219,6 +219,7 @@ export class RendererCore3D {
   private _renderScale: RenderScaleMode = '100';
   private _upscaler: UpscalerMode = 'bilinear';
   private _diagnostics: AdapterDiagnostics = createInitialDiagnostics('webgpu');
+  private _webglDiagnosticsProbed = false;
 
   private _rendererGen = 0;
   private _disposed = false;
@@ -266,7 +267,13 @@ export class RendererCore3D {
    * only when `includeWebGlProbe === true` and `webglRenderer === ''`.
    */
   getDiagnostics(includeWebGlProbe?: boolean): AdapterDiagnostics {
-    if (includeWebGlProbe === true && this._diagnostics.webglRenderer === '' && !this._disposed) {
+    if (
+      includeWebGlProbe === true &&
+      !this._webglDiagnosticsProbed &&
+      this._diagnostics.webglRenderer === '' &&
+      !this._disposed
+    ) {
+      this._webglDiagnosticsProbed = true;
       const glProbe = probeWebGl2Diagnostics();
       if (
         glProbe.webglRenderer !== '' ||
@@ -622,6 +629,7 @@ export class RendererCore3D {
     let maxTextureSize = probe?.maxTextureSize ?? 0;
 
     if (active === 'webgl2') {
+      this._webglDiagnosticsProbed = true;
       const glProbe = probeWebGl2Diagnostics();
       webglRenderer = glProbe.webglRenderer;
       if (maxTextureSize === 0) {
@@ -650,5 +658,6 @@ export class RendererCore3D {
     this._activeBackend = 'unknown';
     this._maxShadowCasters = DEFAULT_MAX_SHADOW_CASTERS;
     this._negotiatedMinStageBindings = 0;
+    this._webglDiagnosticsProbed = false;
   }
 }
