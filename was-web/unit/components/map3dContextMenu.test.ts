@@ -91,6 +91,7 @@ describe('Map3DContextMenu (#476)', () => {
     expect(html).not.toContain('Add note');
     expect(html).not.toContain('Edit note');
     expect(html).not.toContain('data-icon="map-marker"');
+    expect(html).not.toContain('data-icon="location-pin"');
   });
 });
 
@@ -133,6 +134,7 @@ describe('Map3DControls (#496)', () => {
     expect(html).not.toContain('map3d-notes-filter');
     expect(html).not.toContain('Notes visibility');
     expect(html).not.toContain('data-icon="map-marker"');
+    expect(html).not.toContain('data-icon="location-pin"');
   });
 });
 
@@ -143,12 +145,14 @@ describe('PlayerHelp 3D vs 2D (#496)', () => {
     );
     expect(owner3d.toLowerCase()).not.toContain('note');
     expect(owner3d).not.toContain('data-icon="map-marker"');
+    expect(owner3d).not.toContain('data-icon="location-pin"');
 
     const player3d = renderToStaticMarkup(
       React.createElement(PlayerHelp, { canDoAnything: false, is3D: true })
     );
     expect(player3d.toLowerCase()).not.toContain('note');
     expect(player3d).not.toContain('data-icon="map-marker"');
+    expect(player3d).not.toContain('data-icon="location-pin"');
   });
 
   it('keeps note instructions intact in 2D help for both owners and players', () => {
