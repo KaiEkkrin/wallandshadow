@@ -75,8 +75,6 @@ function makeToken(
     players: [],
     size,
     text: id.toUpperCase(),
-    note: '',
-    noteVisibleToPlayers: false,
     characterId: '',
     sprites: [],
     modelId: 'pawn-glb',
