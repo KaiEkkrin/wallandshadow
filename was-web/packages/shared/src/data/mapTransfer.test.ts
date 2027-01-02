@@ -13,7 +13,6 @@ import {
   Change3D,
   createFace3DAdd,
   createLight3DAdd,
-  createNote3DAdd,
   createToken3DAdd,
 } from './change3d';
 import { IToken } from './feature';
@@ -125,8 +124,6 @@ describe('stripChanges3DForExport', () => {
       players: ['u1'],
       size: 1,
       text: 'PC',
-      note: 'Hero',
-      noteVisibleToPlayers: true,
       characterId: 'c1',
       sprites: [{ source: 'images/u/char', geometry: '1x1' }],
       modelId: 'knight',
@@ -139,8 +136,6 @@ describe('stripChanges3DForExport', () => {
       players: ['u2'],
       size: 1,
       text: 'Twr',
-      note: 'Guard tower',
-      noteVisibleToPlayers: false,
       characterId: '',
       sprites: [{ source: 'images/u/1', geometry: '1x1' }],
       modelId: 'tower',
@@ -150,13 +145,6 @@ describe('stripChanges3DForExport', () => {
       position: { x: 0, y: 0, z: 0, face: 'f0' },
       colour: 2,
       kind: 'solid',
-    });
-    const note = createNote3DAdd({
-      id: 'note3d-1',
-      position: { x: 1, y: 0, z: 1 },
-      colour: 3,
-      text: 'Lever',
-      visibleToPlayers: true,
     });
     const light = createLight3DAdd({
       position: { face: { x: 0, y: 0, z: 0, face: 'f0' }, side: 1 },
@@ -168,17 +156,15 @@ describe('stripChanges3DForExport', () => {
       face,
       createToken3DAdd(charToken),
       createToken3DAdd(monsterToken),
-      note,
       light,
     ];
 
     const result = stripChanges3DForExport(input);
 
     expect(result.dropped).toBe(1);
-    expect(result.chs).toHaveLength(4);
+    expect(result.chs).toHaveLength(3);
     expect(result.chs[0]).toEqual(face);
-    expect(result.chs[2]).toEqual(note);
-    expect(result.chs[3]).toEqual(light);
+    expect(result.chs[2]).toEqual(light);
 
     expect(result.chs[1]).toEqual({
       ...createToken3DAdd(monsterToken),
@@ -257,8 +243,6 @@ function makeToken3D(overrides: Partial<IToken3D> = {}): IToken3D {
     players: [],
     size: 1,
     text: 'T',
-    note: '',
-    noteVisibleToPlayers: false,
     characterId: '',
     sprites: [],
     modelId: '',
@@ -480,5 +464,49 @@ describe('prepareMapImport', () => {
         flags: ['elite'],
       }),
     ]);
+  });
+
+  test('3D import skips legacy noteAdd entries and strips legacy token note fields', () => {
+    const face = createFace3DAdd({
+      position: { x: 0, y: 0, z: 0, face: 'f0' },
+      colour: 2,
+      kind: 'solid',
+    });
+    const legacyNote = {
+      kind: 'noteAdd',
+      feature: {
+        id: 'note-legacy',
+        position: { x: 1, y: 0, z: 1 },
+        colour: 3,
+        text: 'Old note',
+        visibleToPlayers: true,
+      },
+    };
+    const legacyToken = {
+      kind: 'tokenAdd',
+      feature: {
+        ...makeToken3D({ id: 'tok-legacy', anchor: { kind: 'cell', x: 1, y: 0, z: 0 } }),
+        note: 'Legacy',
+        noteVisibleToPlayers: true,
+      },
+    };
+    const file = makeValidFile(
+      { chs: [face, legacyNote, legacyToken] },
+      { ty: MapType.Square3D, options3d: { defaultFloor: true } },
+    );
+
+    const result = prepareMapImport(file, basicUser, 'owner-1');
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.kind).toBe('3d');
+    if (result.value.kind !== '3d') return;
+    expect(result.value.skipped).toBe(1);
+    expect(result.value.chs).toHaveLength(2);
+    expect(result.value.chs[0]).toEqual(face);
+    expect(result.value.chs[1].kind).toBe('tokenAdd');
+    if (result.value.chs[1].kind === 'tokenAdd') {
+      expect('note' in result.value.chs[1].feature).toBe(false);
+      expect('noteVisibleToPlayers' in result.value.chs[1].feature).toBe(false);
+    }
   });
 });
