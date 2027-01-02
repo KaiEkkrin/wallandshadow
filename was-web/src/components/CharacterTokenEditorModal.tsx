@@ -20,13 +20,14 @@ interface ICharacterTokenEditorModalProps {
   show: boolean;
   token: ITokenProperties | undefined;
   players: IPlayer[];
+  hideNote?: boolean;
   handleClose: () => void;
   handleDelete: () => void;
   handleSave: (properties: ITokenProperties) => void;
 }
 
 function CharacterTokenEditorModal(
-  { selectedColour, sizes, show, token, players,
+  { selectedColour, sizes, show, token, players, hideNote = false,
     handleClose, handleDelete, handleSave }: ICharacterTokenEditorModalProps
 ) {
   const [colour, setColour] = useState(0);
@@ -39,12 +40,12 @@ function CharacterTokenEditorModal(
     if (show) {
       setColour(token?.colour ?? selectedColour);
       setSize(token?.size ?? "1");
-      setNote(token?.note ?? "");
-      setNoteVisibleToPlayers(token?.noteVisibleToPlayers ?? false);
+      setNote(hideNote ? "" : (token?.note ?? ""));
+      setNoteVisibleToPlayers(hideNote ? false : (token?.noteVisibleToPlayers ?? false));
       setCharacterId(token?.characterId ?? "");
     }
   }, [
-    selectedColour, show, token,
+    selectedColour, show, token, hideNote,
     setColour, setSize, setNote, setNoteVisibleToPlayers, setCharacterId
   ]);
 
@@ -63,13 +64,13 @@ function CharacterTokenEditorModal(
       players: players.filter(p => p.characters.find(c => c.id === characterId) !== undefined)
         .map(p => p.playerId),
       size: size,
-      note: note,
-      noteVisibleToPlayers: noteVisibleToPlayers,
+      note: hideNote ? "" : note,
+      noteVisibleToPlayers: hideNote ? false : noteVisibleToPlayers,
       characterId: characterId,
       sprites: [],
       outline: false
     });
-  }, [characterId, colour, note, noteVisibleToPlayers, handleSave, players, token, size]);
+  }, [characterId, colour, hideNote, note, noteVisibleToPlayers, handleSave, players, token, size]);
 
   return (
     <Modal show={show} onHide={handleClose}>
@@ -85,15 +86,19 @@ function CharacterTokenEditorModal(
                 showPlayerNames={true} style={{ width: '100%' }} />
             </Row>
           </Form.Group>
-          <Form.Group>
-            <Form.Label htmlFor="tokenNoteText">Note text</Form.Label>
-            <Form.Control id="tokenNoteText" type="text" maxLength={30} value={note}
-              onChange={e => setNote(e.target.value)} />
-          </Form.Group>
-          <Form.Group>
-            <Form.Check type="checkbox" label="Note visible to players" checked={noteVisibleToPlayers}
-              onChange={handleVtoPChange} />
-          </Form.Group>
+          {!hideNote && (
+            <>
+              <Form.Group>
+                <Form.Label htmlFor="tokenNoteText">Note text</Form.Label>
+                <Form.Control id="tokenNoteText" type="text" maxLength={30} value={note}
+                  onChange={e => setNote(e.target.value)} />
+              </Form.Group>
+              <Form.Group>
+                <Form.Check type="checkbox" label="Note visible to players" checked={noteVisibleToPlayers}
+                  onChange={handleVtoPChange} />
+              </Form.Group>
+            </>
+          )}
           <Form.Group>
             <Form.Label htmlFor="tokenColour">Colour</Form.Label>
             <div>

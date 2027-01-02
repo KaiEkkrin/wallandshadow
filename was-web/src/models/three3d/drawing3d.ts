@@ -515,16 +515,6 @@ function resolveTokenModelKind(modelId: string | undefined): TokenModelKind {
   }
 }
 
-function hasActivePreview(preview: Drawing3DPreviewState | null | undefined): boolean {
-  if (!preview) return false;
-  return (
-    (preview.walls?.length ?? 0) > 0 ||
-    (preview.floors?.length ?? 0) > 0 ||
-    (preview.tokens?.length ?? 0) > 0 ||
-    (preview.lights?.length ?? 0) > 0
-  );
-}
-
 function createWallPanelGeometry(width: number): THREE.BufferGeometry {
   return new THREE.BoxGeometry(width, INNER_SPAN, WALL_THICKNESS);
 }

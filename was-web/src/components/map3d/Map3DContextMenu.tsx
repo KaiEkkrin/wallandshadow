@@ -9,13 +9,12 @@ import {
   faCrosshairs,
   faDiamond,
   faLightbulb,
-  faMapMarker,
   faPlus,
   faUser,
 } from '@fortawesome/free-solid-svg-icons';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 
-import type { IAnnotation3D, ILight3D, IToken3D } from '@wallandshadow/shared';
+import type { ILight3D, IToken3D } from '@wallandshadow/shared';
 import type { EditMode3D } from '../../models/three3d/map3dStateMachine';
 
 interface IMap3DContextMenuItemProps {
@@ -43,13 +42,11 @@ export interface IMap3DContextMenuProps {
   pageRight: number;
   pageBottom: number;
   tokens: IToken3D[];
-  note: IAnnotation3D | undefined;
   light: ILight3D | undefined;
   canAddLight: boolean;
   canDoAnything: boolean;
   editToken: (id: string | undefined) => void;
   editCharacterToken: (id: string | undefined) => void;
-  editNote: () => void;
   addLight: () => void;
   editLight: (light: ILight3D) => void;
   targetCameraHere: () => void;
@@ -64,20 +61,16 @@ function Map3DContextMenu({
   pageRight,
   pageBottom,
   tokens,
-  note,
   light,
   canAddLight,
   canDoAnything,
   editToken,
   editCharacterToken,
-  editNote,
   addLight,
   editLight,
   targetCameraHere,
   setEditMode,
 }: IMap3DContextMenuProps) {
-  const noteLabel = note === undefined ? 'Add note' : 'Edit note';
-
   const positionStyle = useMemo<React.CSSProperties>(() => {
     const safeRight = Math.max(1, pageRight);
     const safeBottom = Math.max(1, pageBottom);
@@ -109,11 +102,6 @@ function Map3DContextMenu({
     },
     [editCharacterToken, hide]
   );
-
-  const handleEditNote = useCallback(() => {
-    editNote();
-    hide();
-  }, [editNote, hide]);
 
   const handleAddLight = useCallback(() => {
     addLight();
@@ -181,10 +169,6 @@ function Map3DContextMenu({
         >
           <FontAwesomeIcon className="me-2" icon={faUser} color="white" />
           Add character token
-        </Map3DContextMenuItem>
-        <Map3DContextMenuItem visible={canDoAnything} onClick={handleEditNote}>
-          <FontAwesomeIcon className="me-2" icon={faMapMarker} color="white" />
-          {noteLabel}
         </Map3DContextMenuItem>
         <Map3DContextMenuItem
           visible={canDoAnything && light === undefined && canAddLight}

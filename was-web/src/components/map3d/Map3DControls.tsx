@@ -17,7 +17,6 @@ import {
   faEye,
   faLayerGroup,
   faLightbulb,
-  faMapMarker,
   faMinus,
   faMousePointer,
   faPlus,
@@ -30,7 +29,6 @@ import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 
 import { MapType, type MapType3D } from '@wallandshadow/shared';
 import ColourSelection from '../ColourSelection';
-import { ShowAnnotationFlags } from '../MapAnnotations.types';
 import { hexColours } from '../../models/featureColour';
 import type {
   CameraMode3D,
@@ -125,7 +123,6 @@ export interface IMap3DControlsProps {
   addGroupVisionColourRange: (from: number, to: number) => void;
   removeGroupVisionColourRange: (from: number, to: number) => void;
 
-  setShowAnnotationFlags: (flags: ShowAnnotationFlags) => void;
   canDoAnything: boolean;
   isOwner: boolean;
   openSettingsModal: () => void;
@@ -157,7 +154,6 @@ function Map3DControls({
   toggleGroupVisionColour,
   addGroupVisionColourRange,
   removeGroupVisionColourRange,
-  setShowAnnotationFlags,
   canDoAnything,
   isOwner,
   openSettingsModal,
@@ -200,17 +196,6 @@ function Map3DControls({
           setMode={setEditMode}
         >
           Add and edit <u>c</u>haracter tokens
-        </ModeButton3D>,
-        <ModeButton3D
-          key="notes"
-          value="notes"
-          idPrefix="map3d-mode"
-          name="map3d-edit-mode"
-          icon={<FontAwesomeIcon icon={faMapMarker} color="white" />}
-          mode={editMode}
-          setMode={setEditMode}
-        >
-          Add and edit map <u>n</u>otes
         </ModeButton3D>,
         <ModeButton3D
           key="wall"
@@ -449,30 +434,6 @@ function Map3DControls({
             <FontAwesomeIcon icon={isTopDown ? faLayerGroup : faCube} color="white" />
           </Button>
         </OverlayTrigger>
-        <Dropdown as={ButtonGroup} drop="end">
-          <OverlayTrigger
-            placement="right"
-            overlay={<Tooltip id="map3d-notes-filter-tooltip">Notes visibility</Tooltip>}
-          >
-            <Dropdown.Toggle variant="dark" aria-label="Notes visibility" id="map3d-notes-filter">
-              <FontAwesomeIcon icon={faMapMarker} color="white" />
-            </Dropdown.Toggle>
-          </OverlayTrigger>
-          <Dropdown.Menu>
-            <Dropdown.Item onClick={() => setShowAnnotationFlags(ShowAnnotationFlags.None)}>
-              No notes visible
-            </Dropdown.Item>
-            <Dropdown.Item onClick={() => setShowAnnotationFlags(ShowAnnotationFlags.MapNotes)}>
-              Map notes only
-            </Dropdown.Item>
-            <Dropdown.Item onClick={() => setShowAnnotationFlags(ShowAnnotationFlags.TokenNotes)}>
-              Token notes only
-            </Dropdown.Item>
-            <Dropdown.Item onClick={() => setShowAnnotationFlags(ShowAnnotationFlags.All)}>
-              All notes visible
-            </Dropdown.Item>
-          </Dropdown.Menu>
-        </Dropdown>
       </ButtonGroup>
 
       <ButtonGroup className="Map-control" vertical>

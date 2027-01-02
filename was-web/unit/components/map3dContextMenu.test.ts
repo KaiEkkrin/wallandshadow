@@ -1,10 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import * as React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import type { ILight3D } from '@wallandshadow/shared';
+import { MapType, type ILight3D } from '@wallandshadow/shared';
 
 import Map3DContextMenu, { type IMap3DContextMenuProps } from '../../src/components/map3d/Map3DContextMenu';
+import Map3DControls from '../../src/components/map3d/Map3DControls';
 import { LightEditor3DContent } from '../../src/components/map3d/LightEditor3D';
+import PlayerHelp from '../../src/components/PlayerHelp';
 
 function makeMenuProps(overrides: Partial<IMap3DContextMenuProps> = {}): IMap3DContextMenuProps {
   return {
@@ -15,13 +17,11 @@ function makeMenuProps(overrides: Partial<IMap3DContextMenuProps> = {}): IMap3DC
     pageRight: 800,
     pageBottom: 600,
     tokens: [],
-    note: undefined,
     light: undefined,
     canAddLight: true,
     canDoAnything: true,
     editToken: vi.fn(),
     editCharacterToken: vi.fn(),
-    editNote: vi.fn(),
     addLight: vi.fn(),
     editLight: vi.fn(),
     targetCameraHere: vi.fn(),
@@ -83,6 +83,85 @@ describe('Map3DContextMenu (#476)', () => {
     expect(playerHtml).not.toContain('Add light');
     expect(playerHtml).not.toContain('Paint <u>f</u>loors');
     expect(playerHtml).toContain('Target camera here');
+  });
+
+  it('does not render Add note, Edit note, or map-marker icon', () => {
+    const html = renderToStaticMarkup(React.createElement(Map3DContextMenu, makeMenuProps()));
+
+    expect(html).not.toContain('Add note');
+    expect(html).not.toContain('Edit note');
+    expect(html).not.toContain('data-icon="map-marker"');
+  });
+});
+
+describe('Map3DControls (#496)', () => {
+  it('omits the notes tool button, notes visibility filter, and map-marker icon', () => {
+    const html = renderToStaticMarkup(
+      React.createElement(Map3DControls, {
+        gridType: MapType.Square3D,
+        editMode: 'select',
+        setEditMode: vi.fn(),
+        wallHeight: 1,
+        setWallHeight: vi.fn(),
+        floorBrushSize: 1,
+        setFloorBrushSize: vi.fn(),
+        selectedColour: 0,
+        setSelectedColour: vi.fn(),
+        activeY: 0,
+        stepActiveY: vi.fn(),
+        resetActiveY: vi.fn(),
+        cameraMode: 'diablo-persp',
+        toggleCameraMode: vi.fn(),
+        zoomInDisabled: false,
+        zoomOutDisabled: false,
+        zoomIn: vi.fn(),
+        zoomOut: vi.fn(),
+        resetView: vi.fn(),
+        visionMode: 'all',
+        setVisionMode: vi.fn(),
+        groupVisionColours: new Set([0]),
+        toggleGroupVisionColour: vi.fn(),
+        addGroupVisionColourRange: vi.fn(),
+        removeGroupVisionColourRange: vi.fn(),
+        canDoAnything: true,
+        isOwner: true,
+        openSettingsModal: vi.fn(),
+      })
+    );
+
+    expect(html).not.toContain('map3d-mode-notes');
+    expect(html).not.toContain('map3d-notes-filter');
+    expect(html).not.toContain('Notes visibility');
+    expect(html).not.toContain('data-icon="map-marker"');
+  });
+});
+
+describe('PlayerHelp 3D vs 2D (#496)', () => {
+  it('removes note instructions from 3D help for both owners and players', () => {
+    const owner3d = renderToStaticMarkup(
+      React.createElement(PlayerHelp, { canDoAnything: true, is3D: true })
+    );
+    expect(owner3d.toLowerCase()).not.toContain('note');
+    expect(owner3d).not.toContain('data-icon="map-marker"');
+
+    const player3d = renderToStaticMarkup(
+      React.createElement(PlayerHelp, { canDoAnything: false, is3D: true })
+    );
+    expect(player3d.toLowerCase()).not.toContain('note');
+    expect(player3d).not.toContain('data-icon="map-marker"');
+  });
+
+  it('keeps note instructions intact in 2D help for both owners and players', () => {
+    const owner2d = renderToStaticMarkup(
+      React.createElement(PlayerHelp, { canDoAnything: true, is3D: false })
+    );
+    expect(owner2d).toContain('add or edit notes');
+    expect(owner2d).toContain('Double-click a note marker');
+
+    const player2d = renderToStaticMarkup(
+      React.createElement(PlayerHelp, { canDoAnything: false, is3D: false })
+    );
+    expect(player2d).toContain('Double-click a note marker');
   });
 });
 
