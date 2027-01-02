@@ -9,11 +9,8 @@ import './components/map3d/Map3D.css';
 
 import {
   type IAdventureIdentified,
-  type IAnnotation,
-  type IAnnotation3D,
   type IImage,
   type IMap,
-  type IPositionedAnnotation,
   type IToken3D,
   type ITokenProperties,
   MAP_CONTAINER_CLASS,
@@ -21,7 +18,6 @@ import {
   type MapType3D,
   type TokenSize,
   createTokenSizes,
-  defaultGridCoord,
   getUserPolicy,
   is3DMapType,
 } from '@wallandshadow/shared';
@@ -30,8 +26,6 @@ import { AdventureContext } from './components/AdventureContext';
 import CharacterTokenEditorModal from './components/CharacterTokenEditorModal';
 import { addToast } from './components/extensions';
 import ImageDeletionModal from './components/ImageDeletionModal';
-import MapAnnotations from './components/MapAnnotations';
-import { ShowAnnotationFlags } from './components/MapAnnotations.types';
 import LightEditor3D from './components/map3d/LightEditor3D';
 import Map3DContextMenu from './components/map3d/Map3DContextMenu';
 import Map3DControls from './components/map3d/Map3DControls';
@@ -42,7 +36,6 @@ import Unsupported3DBrowser from './components/map3d/Unsupported3DBrowser';
 import MapInfo from './components/MapInfo';
 import Navigation from './components/Navigation';
 import NetworkStatusBadge from './components/NetworkStatusBadge';
-import NoteEditorModal from './components/NoteEditorModal';
 import { ProfileContext } from './components/ProfileContext';
 import { RequireLoggedIn } from './components/RequireLoggedIn';
 import { StatusContext } from './components/StatusContext';
@@ -62,7 +55,6 @@ import {
 import {
   Drawing3D,
   type Drawing3DMarqueeRect,
-  type ProjectedNote3D,
   type ProjectedTokenOverlay3D,
 } from './models/three3d/drawing3d';
 import {
@@ -107,43 +99,11 @@ function toTokenProperties(token: IToken3D): ITokenProperties {
     players: [...token.players],
     size: tokenSize3DToString(token.size),
     text: token.text,
-    note: token.note,
-    noteVisibleToPlayers: token.noteVisibleToPlayers,
+    note: '',
+    noteVisibleToPlayers: false,
     characterId: token.characterId,
     sprites: token.sprites.map(s => ({ ...s })),
     outline: false,
-  };
-}
-
-function toAnnotation2D(note: IAnnotation3D): IAnnotation {
-  return {
-    id: note.id,
-    colour: note.colour,
-    text: note.text,
-    visibleToPlayers: note.visibleToPlayers,
-    position: { x: note.position.x, y: note.position.z },
-  };
-}
-
-function toPositionedAnnotation(
-  note: ProjectedNote3D,
-  viewportWidth: number,
-  viewportHeight: number
-): IPositionedAnnotation {
-  // MapAnnotations expects NDC [-1, 1] with +Y at top (bottom CSS offset),
-  // whereas ProjectedNote3D emits viewport CSS pixel coordinates.
-  const ndcX = viewportWidth > 0 ? (note.clientX / viewportWidth) * 2 - 1 : 0;
-  const ndcY = viewportHeight > 0 ? 1 - (note.clientY / viewportHeight) * 2 : 0;
-  // MapAnnotations classifies token notes via case-sensitive `startsWith("Token")`.
-  const id = note.id.startsWith('token:') ? `Token:${note.id.slice(6)}` : note.id;
-  return {
-    id,
-    colour: note.colour,
-    text: note.text,
-    visibleToPlayers: note.visibleToPlayers,
-    position: defaultGridCoord,
-    clientX: ndcX,
-    clientY: ndcY,
   };
 }
 
@@ -167,7 +127,6 @@ function Map3D({ map }: IMap3DProps) {
   const [uiState, setUiState] = useState<Map3DUiState>(() => createDefaultMap3DUiState(0));
   const [mapState, setMapState] = useState<Map3DStateSnapshot | undefined>(undefined);
   const [tokenOverlays, setTokenOverlays] = useState<readonly ProjectedTokenOverlay3D[]>([]);
-  const [projectedNotes, setProjectedNotes] = useState<readonly ProjectedNote3D[]>([]);
   const [displaySettings, setDisplaySettings] = useState<DisplaySettings3D>(() =>
     loadDisplaySettings3D()
   );
@@ -185,8 +144,6 @@ function Map3D({ map }: IMap3DProps) {
   const [groupVisionColours, setGroupVisionColours] = useState<ReadonlySet<number>>(
     () => new Set([0])
   );
-  const [showAnnotationFlags, setShowAnnotationFlags] = useState(ShowAnnotationFlags.All);
-  const [customAnnotationFlags, setCustomAnnotationFlags] = useState(false);
   const [marqueeRect, setMarqueeRect] = useState<Drawing3DMarqueeRect | null>(null);
 
   const pointerActiveRef = useRef(false);
@@ -296,7 +253,7 @@ function Map3D({ map }: IMap3DProps) {
     };
   }, []);
 
-  // Track viewport size for NDC note projection and context-menu clamping.
+  // Track viewport size for context-menu clamping.
   useEffect(() => {
     const handleResize = () => {
       setViewportSize({ width: window.innerWidth, height: window.innerHeight });
@@ -330,7 +287,6 @@ function Map3D({ map }: IMap3DProps) {
     setIsInitializing(true);
     setHasLoadedBase(false);
     setTokenOverlays([]);
-    setProjectedNotes([]);
 
     async function boot() {
       const capability = await detect3DCapability();
@@ -395,10 +351,9 @@ function Map3D({ map }: IMap3DProps) {
           }
           addToast(statusContext, { title: '3D map error', message: msg });
         },
-        onOverlaysUpdate: (tokens, notes) => {
+        onOverlaysUpdate: (tokens) => {
           if (cancelled) return;
           setTokenOverlays(tokens);
-          setProjectedNotes(notes);
         },
       });
       sm = localSm;
@@ -598,11 +553,6 @@ function Map3D({ map }: IMap3DProps) {
       for (let i = lo; i <= hi; i++) next.delete(i);
       return next;
     });
-  }, []);
-
-  const cycleShowAnnotationFlags = useCallback((flags: ShowAnnotationFlags) => {
-    setCustomAnnotationFlags(false);
-    setShowAnnotationFlags(flags);
   }, []);
 
   const handleResetView = useCallback((tokenId?: string) => {
@@ -866,22 +816,9 @@ function Map3D({ map }: IMap3DProps) {
     [mapState?.tokens]
   );
 
-  const annotations = useMemo<IPositionedAnnotation[]>(
-    () =>
-      projectedNotes.map(n =>
-        toPositionedAnnotation(n, viewportSize.width, viewportSize.height)
-      ),
-    [projectedNotes, viewportSize.width, viewportSize.height]
-  );
-
   const tokenToEditProps = useMemo(
     () => (uiState.tokenToEdit ? toTokenProperties(uiState.tokenToEdit) : undefined),
     [uiState.tokenToEdit]
-  );
-
-  const noteToEditProps = useMemo(
-    () => (uiState.noteToEdit ? toAnnotation2D(uiState.noteToEdit) : undefined),
-    [uiState.noteToEdit]
   );
 
   const tokensToDeleteProps = useMemo(
@@ -963,7 +900,6 @@ function Map3D({ map }: IMap3DProps) {
             toggleGroupVisionColour={toggleGroupVisionColour}
             addGroupVisionColourRange={addGroupVisionColourRange}
             removeGroupVisionColourRange={removeGroupVisionColourRange}
-            setShowAnnotationFlags={cycleShowAnnotationFlags}
             canDoAnything={canDoAnything}
             isOwner={isOwner}
             openSettingsModal={() => ui?.openSettingsModal()}
@@ -1001,13 +937,6 @@ function Map3D({ map }: IMap3DProps) {
         />
         {marqueeStyle && <div className="Map3D-marquee" style={marqueeStyle} />}
         {isInitializing && <Throbber />}
-        <MapAnnotations
-          annotations={annotations}
-          showFlags={showAnnotationFlags}
-          customFlags={customAnnotationFlags}
-          setCustomFlags={setCustomAnnotationFlags}
-          suppressAnnotations={uiState.isDraggingView || marqueeRect !== null}
-        />
         <Map3DSettingsModal
           show={uiState.showSettingsModal}
           isOwner={isOwner}
@@ -1025,6 +954,7 @@ function Map3D({ map }: IMap3DProps) {
           token={tokenToEditProps}
           players={players}
           hideOutline={true}
+          hideNote={true}
           canSave={alwaysCanSaveToken}
           handleClose={() => ui?.modalClose()}
           handleDelete={() => ui?.deleteToken()}
@@ -1037,6 +967,7 @@ function Map3D({ map }: IMap3DProps) {
           sizes={tokenSizes}
           token={tokenToEditProps}
           players={players}
+          hideNote={true}
           handleClose={() => ui?.modalClose()}
           handleDelete={() => ui?.deleteToken()}
           handleSave={props => ui?.saveToken(props)}
@@ -1052,15 +983,6 @@ function Map3D({ map }: IMap3DProps) {
           tokens={tokensToDeleteProps}
           handleClose={() => ui?.modalClose()}
           handleDelete={() => ui?.confirmTokenDeletion()}
-        />
-        <NoteEditorModal
-          show={uiState.showNoteEditor}
-          note={noteToEditProps}
-          handleClose={() => ui?.modalClose()}
-          handleDelete={() => ui?.deleteNote()}
-          handleSave={(id, colour, text, visibleToPlayers) =>
-            ui?.saveNote(id, colour, text, visibleToPlayers)
-          }
         />
         <LightEditor3D
           show={uiState.showLightEditor}
@@ -1078,13 +1000,11 @@ function Map3D({ map }: IMap3DProps) {
           pageRight={viewportSize.width}
           pageBottom={viewportSize.height}
           tokens={uiState.contextMenuTokens}
-          note={uiState.contextMenuNote}
           light={uiState.contextMenuLight}
           canAddLight={uiState.contextMenuLightAnchor !== undefined}
           canDoAnything={canDoAnything}
           editToken={id => ui?.editToken(id)}
           editCharacterToken={id => ui?.editToken(id, true)}
-          editNote={() => ui?.editNote()}
           addLight={() => ui?.addLight()}
           editLight={light => ui?.openLightEditor(light)}
           targetCameraHere={handleTargetHere}

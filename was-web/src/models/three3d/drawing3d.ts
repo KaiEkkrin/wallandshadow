@@ -65,7 +65,6 @@ import {
 } from './grid3d';
 import {
   isCellVisibleToAnyViewer,
-  isPointVisibleToAnyViewer,
 } from './gridDda3d';
 import {
   type DirtyBox3D,
@@ -260,15 +259,6 @@ export interface DebugInfo3D {
   readonly lastFrameMs: number;
 }
 
-export interface ProjectedNote3D {
-  readonly id: string;
-  readonly text: string;
-  readonly colour: number;
-  readonly visibleToPlayers: boolean;
-  readonly clientX: number;
-  readonly clientY: number;
-}
-
 export interface ProjectedTokenOverlay3D {
   readonly id: string;
   readonly name: string;
@@ -316,14 +306,6 @@ export interface Drawing3DPreviewState {
   readonly lights?: readonly Drawing3DPreviewLight[];
 }
 
-export interface Drawing3DNoteInput {
-  readonly id: string;
-  readonly position: GridCoord3D;
-  readonly text: string;
-  readonly colour: number;
-  readonly visibleToPlayers: boolean;
-}
-
 export interface Drawing3DTokenInput {
   readonly id: string;
   readonly anchor: TokenAnchor3D;
@@ -331,8 +313,6 @@ export interface Drawing3DTokenInput {
   readonly colour: number;
   readonly text: string;
   readonly name?: string;
-  readonly note?: string;
-  readonly noteVisibleToPlayers?: boolean;
   readonly spriteUrl?: string;
   readonly selectable?: boolean;
   readonly owned?: boolean;
@@ -361,7 +341,6 @@ export interface Drawing3DSnapshot {
   readonly lights?: readonly ILight3D[];
   readonly showLightXray?: boolean;
   readonly tokens: readonly Drawing3DTokenInput[];
-  readonly notes: readonly Drawing3DNoteInput[];
   readonly activeY: number;
   readonly viewers: readonly Drawing3DViewerInput[];
   readonly losMode: Drawing3DLosMode;
@@ -372,10 +351,7 @@ export interface Drawing3DSnapshot {
   readonly marqueeRect?: Drawing3DMarqueeRect | null;
 }
 
-type OverlaysCallback = (
-  tokens: readonly ProjectedTokenOverlay3D[],
-  notes: readonly ProjectedNote3D[]
-) => void;
+type OverlaysCallback = (tokens: readonly ProjectedTokenOverlay3D[]) => void;
 
 const DEFAULT_FLOOR_HEX = '#3b4252';
 const INVALID_PREVIEW_HEX = '#f43f5e';
@@ -492,7 +468,6 @@ const SCRATCH_EDGE = new THREE.Vector3();
 const SCRATCH_CAM_RIGHT = new THREE.Vector3();
 const SCRATCH_COLOR = new THREE.Color();
 const SCRATCH_BASE_FLOOR_COLOR = new THREE.Color(DEFAULT_FLOOR_HEX);
-const SCRATCH_NOTE_POS = new THREE.Vector3();
 
 function getPaletteColor(colourIndex: number, out: THREE.Color): THREE.Color {
   const len = hexColours.length;
@@ -538,16 +513,6 @@ function resolveTokenModelKind(modelId: string | undefined): TokenModelKind {
     default:
       return 'pawn-glb';
   }
-}
-
-function hasActivePreview(preview: Drawing3DPreviewState | null | undefined): boolean {
-  if (!preview) return false;
-  return (
-    (preview.walls?.length ?? 0) > 0 ||
-    (preview.floors?.length ?? 0) > 0 ||
-    (preview.tokens?.length ?? 0) > 0 ||
-    (preview.lights?.length ?? 0) > 0
-  );
 }
 
 function createWallPanelGeometry(width: number): THREE.BufferGeometry {
@@ -701,28 +666,6 @@ function tokenOverlaysEqual(
   return true;
 }
 
-function noteOverlaysEqual(
-  a: readonly ProjectedNote3D[],
-  b: readonly ProjectedNote3D[]
-): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const pa = a[i];
-    const pb = b[i];
-    if (
-      pa.id !== pb.id ||
-      pa.text !== pb.text ||
-      pa.colour !== pb.colour ||
-      pa.visibleToPlayers !== pb.visibleToPlayers ||
-      Math.abs(pa.clientX - pb.clientX) > OVERLAY_EPSILON_PX ||
-      Math.abs(pa.clientY - pb.clientY) > OVERLAY_EPSILON_PX
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
-
 /**
  * Determines whether a token should be mounted and projected under the active
  * LoS mode. In strict `'los'` mode:
@@ -792,11 +735,6 @@ interface ActiveTokenRecord {
   readonly baseY: number;
   readonly baseZ: number;
   selected: boolean;
-}
-
-interface ActiveCellNoteRecord {
-  readonly input: Drawing3DNoteInput;
-  readonly worldPos: THREE.Vector3;
 }
 
 interface PreviewFloorMeshPair {
@@ -942,7 +880,6 @@ export class Drawing3D {
   private _lastDefaultFloorSignature = '';
   private _lastTokenMeshSignature = '';
   private _lastSelectionRingSignature = '';
-  private _lastNoteSignature = '';
 
   private _materialsGridType: GridType3D | null = null;
   private _viewerAtlasBaker: TileSelectiveAtlasBaker3D | null = null;
@@ -1008,11 +945,9 @@ export class Drawing3D {
   private _activeY = 0;
   private _viewerEyes: WorldPoint3D[] = [];
   private _tokenRecords: ActiveTokenRecord[] = [];
-  private _noteRecords: ActiveCellNoteRecord[] = [];
 
   private _overlaysCallback: OverlaysCallback | null = null;
   private _lastProjectedTokens: ProjectedTokenOverlay3D[] = [];
-  private _lastProjectedNotes: ProjectedNote3D[] = [];
   private _hasEmittedOverlays = false;
 
   private _lastFrameMs = 0;
@@ -1501,7 +1436,7 @@ export class Drawing3D {
   onOverlaysUpdate(cb: OverlaysCallback): void {
     this._overlaysCallback = cb;
     if (this._hasEmittedOverlays) {
-      cb(this._lastProjectedTokens, this._lastProjectedNotes);
+      cb(this._lastProjectedTokens);
     }
   }
 
@@ -1753,7 +1688,7 @@ export class Drawing3D {
       markAllActiveLightsDirty3D(this._lightAtlasSlots);
     }
     this._syncLights(snapshot);
-    this._rebuildTokensAndNotes(snapshot);
+    this._rebuildTokens(snapshot);
     this._rebuildPreviews(snapshot);
     this._syncActiveGrid(snapshot.gridType, snapshot.showActiveYGrid ?? true);
     this._syncCameraUniforms();
@@ -2590,7 +2525,7 @@ export class Drawing3D {
     this._syncLights(snapshot);
   }
 
-  private _rebuildTokensAndNotes(snapshot: Drawing3DSnapshot): void {
+  private _rebuildTokens(snapshot: Drawing3DSnapshot): void {
     const tokenGroup = this._tokenGroup;
     const materials = this._materials;
     if (!tokenGroup || !materials) return;
@@ -2723,26 +2658,6 @@ export class Drawing3D {
     if (tokensRebuilt || selectionRingSig !== this._lastSelectionRingSignature) {
       this._lastSelectionRingSignature = selectionRingSig;
       this._updateSelectionRings(snapshot.gridType, selectedRingBases);
-    }
-
-    const noteSigParts: string[] = [snapshot.gridType];
-    for (let i = 0; i < snapshot.notes.length; i++) {
-      const note = snapshot.notes[i];
-      noteSigParts.push(
-        `${note.id},${note.position.x},${note.position.y},${note.position.z},${note.colour},${note.visibleToPlayers ? 1 : 0},${note.text}`
-      );
-    }
-    const noteSig = noteSigParts.join(';');
-    if (noteSig !== this._lastNoteSignature) {
-      this._lastNoteSignature = noteSig;
-      this._noteRecords = [];
-      for (const note of snapshot.notes) {
-        const center = cellCenterToWorld(snapshot.gridType, note.position);
-        this._noteRecords.push({
-          input: note,
-          worldPos: new THREE.Vector3(center.x, center.y, center.z),
-        });
-      }
     }
   }
 
@@ -3296,21 +3211,11 @@ export class Drawing3D {
     if (w <= 0 || h <= 0) return;
 
     SCRATCH_CAM_RIGHT.setFromMatrixColumn(cam.matrixWorld, 0).normalize();
-    // Strict 'los' mode hides out-of-LoS token overlays and notes (and hides all of them
-    // when zero viewers exist, matching the pitch-black GPU shader). Owner 'dim' mode keeps
-    // all tokens and notes visible over the dimmed map (spec §5.8).
-    const cullByLos = snapshot.losMode === 'los';
-    const hasLosContext = this._viewerEyes.length > 0 && this._occupancyGrid !== null;
-    const suppressNotes =
-      hasActivePreview(snapshot.dragPreview) ||
-      (snapshot.marqueeRect !== null && snapshot.marqueeRect !== undefined);
-
     const projectedTokens: ProjectedTokenOverlay3D[] = [];
-    const projectedNotes: ProjectedNote3D[] = [];
 
     for (const rec of this._tokenRecords) {
       // _tokenRecords is already filtered by isTokenVisibleInLos3D so culled enemies
-      // and their notes are never emitted into React state.
+      // are never emitted into React state.
       SCRATCH_NDC.copy(rec.anchorWorldCenter).project(cam);
       const onScreen = SCRATCH_NDC.z >= -1 && SCRATCH_NDC.z <= 1;
       const sx = (SCRATCH_NDC.x * 0.5 + 0.5) * w;
@@ -3337,60 +3242,15 @@ export class Drawing3D {
         selected: rec.selected,
         errorFlash: activeErrorFlashId !== null && rec.input.id === activeErrorFlashId,
       });
-
-      if (!suppressNotes && onScreen && rec.input.note && rec.input.note.length > 0) {
-        SCRATCH_NOTE_POS.copy(rec.anchorWorldCenter);
-        SCRATCH_NOTE_POS.y += rec.anchorWorldRadius + 0.14;
-        SCRATCH_NDC.copy(SCRATCH_NOTE_POS).project(cam);
-        if (SCRATCH_NDC.z >= -1 && SCRATCH_NDC.z <= 1) {
-          projectedNotes.push({
-            id: `token:${rec.input.id}`,
-            text: rec.input.note,
-            colour: rec.input.colour,
-            visibleToPlayers: rec.input.noteVisibleToPlayers ?? false,
-            clientX: rect.left + (SCRATCH_NDC.x * 0.5 + 0.5) * w,
-            clientY: rect.top + (-SCRATCH_NDC.y * 0.5 + 0.5) * h,
-          });
-        }
-      }
-    }
-
-    if (!suppressNotes) {
-      for (const noteRec of this._noteRecords) {
-        if (cullByLos) {
-          const visible =
-            hasLosContext && this._occupancyGrid !== null
-              ? isPointVisibleToAnyViewer(
-                  this._occupancyGrid,
-                  this._viewerEyes,
-                  noteRec.worldPos,
-                  MAX_VIEWER_LOS_DIST_SAMPLES
-                )
-              : false;
-          if (!visible) continue;
-        }
-        SCRATCH_NDC.copy(noteRec.worldPos).project(cam);
-        if (SCRATCH_NDC.z < -1 || SCRATCH_NDC.z > 1) continue;
-        projectedNotes.push({
-          id: noteRec.input.id,
-          text: noteRec.input.text,
-          colour: noteRec.input.colour,
-          visibleToPlayers: noteRec.input.visibleToPlayers,
-          clientX: rect.left + (SCRATCH_NDC.x * 0.5 + 0.5) * w,
-          clientY: rect.top + (-SCRATCH_NDC.y * 0.5 + 0.5) * h,
-        });
-      }
     }
 
     if (
       !this._hasEmittedOverlays ||
-      !tokenOverlaysEqual(projectedTokens, this._lastProjectedTokens) ||
-      !noteOverlaysEqual(projectedNotes, this._lastProjectedNotes)
+      !tokenOverlaysEqual(projectedTokens, this._lastProjectedTokens)
     ) {
       this._hasEmittedOverlays = true;
       this._lastProjectedTokens = projectedTokens;
-      this._lastProjectedNotes = projectedNotes;
-      cb(projectedTokens, projectedNotes);
+      cb(projectedTokens);
     }
   }
 
@@ -3602,7 +3462,6 @@ export class Drawing3D {
     this._lastDefaultFloorSignature = '';
     this._lastTokenMeshSignature = '';
     this._lastSelectionRingSignature = '';
-    this._lastNoteSignature = '';
     this._lastOccupancyMap.clear();
     this._uniforms = null;
   }

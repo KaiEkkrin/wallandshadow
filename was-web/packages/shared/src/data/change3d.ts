@@ -6,7 +6,6 @@ import {
 } from './coord3d';
 import {
   FaceKind3D,
-  IAnnotation3D,
   IFace3D,
   ILight3D,
   IToken3D,
@@ -22,7 +21,6 @@ import { MapType3D } from './map';
 import { ISprite } from './sprite';
 import {
   MAX_ID_LENGTH,
-  MAX_NOTE_LENGTH,
   MAX_PLAYERS,
   MAX_SPRITES,
   ValidationResult,
@@ -80,16 +78,6 @@ export type Token3DRemove = {
   anchor: TokenAnchor3D;
 };
 
-export type Note3DAdd = {
-  kind: 'noteAdd';
-  feature: IAnnotation3D;
-};
-
-export type Note3DRemove = {
-  kind: 'noteRemove';
-  position: GridCoord3D;
-};
-
 export type Light3DAdd = {
   kind: 'lightAdd';
   feature: ILight3D;
@@ -110,10 +98,12 @@ export type Change3D =
   | Token3DAdd
   | Token3DMove
   | Token3DRemove
-  | Note3DAdd
-  | Note3DRemove
   | Light3DAdd
   | Light3DRemove;
+
+export function isLegacyNoteChange3D(raw: unknown): boolean {
+  return isRecord(raw) && (raw.kind === 'noteAdd' || raw.kind === 'noteRemove');
+}
 
 export function isChanges3D(raw: unknown): raw is Changes3D {
   if (typeof raw !== 'object' || raw === null) {
@@ -147,14 +137,6 @@ export function createToken3DMove(
 
 export function createToken3DRemove(anchor: TokenAnchor3D, tokenId: string): Token3DRemove {
   return { kind: 'tokenRemove', anchor, tokenId };
-}
-
-export function createNote3DAdd(feature: IAnnotation3D): Note3DAdd {
-  return { kind: 'noteAdd', feature };
-}
-
-export function createNote3DRemove(position: GridCoord3D): Note3DRemove {
-  return { kind: 'noteRemove', position };
 }
 
 export function createLight3DAdd(feature: ILight3D): Light3DAdd {
@@ -293,12 +275,6 @@ function validateToken3D(ty: MapType3D, raw: unknown): ValidationResult<IToken3D
   if (!isBoundedString(raw.text, MAX_TOKEN_TEXT_LENGTH)) {
     return { ok: false, error: 'Token3D text must be a bounded string' };
   }
-  if (!isBoundedString(raw.note, MAX_NOTE_LENGTH)) {
-    return { ok: false, error: 'Token3D note must be a bounded string' };
-  }
-  if (typeof raw.noteVisibleToPlayers !== 'boolean') {
-    return { ok: false, error: 'Token3D noteVisibleToPlayers must be a boolean' };
-  }
   if (!isBoundedString(raw.characterId, MAX_ID_LENGTH)) {
     return { ok: false, error: 'Token3D characterId must be a string' };
   }
@@ -340,44 +316,10 @@ function validateToken3D(ty: MapType3D, raw: unknown): ValidationResult<IToken3D
       players,
       size: raw.size,
       text: raw.text,
-      note: raw.note,
-      noteVisibleToPlayers: raw.noteVisibleToPlayers,
       characterId: raw.characterId,
       sprites,
       modelId: rawModelId,
       flags,
-    },
-  };
-}
-
-function validateAnnotation3D(raw: unknown): ValidationResult<IAnnotation3D> {
-  if (!isRecord(raw)) {
-    return { ok: false, error: 'Annotation3D feature must be an object' };
-  }
-  if (!isNonEmptyString(raw.id, MAX_ID_LENGTH)) {
-    return { ok: false, error: 'Annotation3D id must be a non-empty string' };
-  }
-  const position = validateGridCoord3D(raw.position);
-  if (!position.ok) {
-    return position;
-  }
-  if (!isNonNegativeColour(raw.colour)) {
-    return { ok: false, error: 'Annotation3D colour must be a bounded non-negative integer' };
-  }
-  if (!isBoundedString(raw.text, MAX_NOTE_LENGTH)) {
-    return { ok: false, error: 'Annotation3D text must be a bounded string' };
-  }
-  if (typeof raw.visibleToPlayers !== 'boolean') {
-    return { ok: false, error: 'Annotation3D visibleToPlayers must be a boolean' };
-  }
-  return {
-    ok: true,
-    value: {
-      id: raw.id,
-      position: position.value,
-      colour: raw.colour,
-      text: raw.text,
-      visibleToPlayers: raw.visibleToPlayers,
     },
   };
 }
@@ -485,16 +427,6 @@ export function validateChange3D(ty: MapType3D, raw: unknown): ValidationResult<
         },
       };
     }
-    case 'noteAdd': {
-      const feature = validateAnnotation3D(raw.feature);
-      if (!feature.ok) return feature;
-      return { ok: true, value: { kind: 'noteAdd', feature: feature.value } };
-    }
-    case 'noteRemove': {
-      const position = validateGridCoord3D(raw.position);
-      if (!position.ok) return position;
-      return { ok: true, value: { kind: 'noteRemove', position: position.value } };
-    }
     case 'lightAdd': {
       const feature = validateLight3D(ty, raw.feature);
       if (!feature.ok) return feature;
@@ -539,9 +471,19 @@ export function validateChanges3D(ty: MapType3D, raw: unknown): ValidationResult
   if (raw.v !== CHANGES_3D_VERSION) {
     return { ok: false, error: `Unsupported Changes3D version: ${String(raw.v)}` };
   }
-  const chs = validateChanges3DArray(ty, raw.chs);
-  if (!chs.ok) {
-    return chs;
+  if (!Array.isArray(raw.chs)) {
+    return { ok: false, error: 'chs must be an array' };
+  }
+  const chs: Change3D[] = [];
+  for (let i = 0; i < raw.chs.length; i++) {
+    if (isLegacyNoteChange3D(raw.chs[i])) {
+      continue;
+    }
+    const res = validateChange3D(ty, raw.chs[i]);
+    if (!res.ok) {
+      return { ok: false, error: `chs[${i}]: ${res.error}` };
+    }
+    chs.push(res.value);
   }
   if (typeof raw.incremental !== 'boolean' || typeof raw.resync !== 'boolean') {
     return { ok: false, error: 'Changes3D incremental and resync must be booleans' };
@@ -553,7 +495,7 @@ export function validateChanges3D(ty: MapType3D, raw: unknown): ValidationResult
     ok: true,
     value: {
       v: CHANGES_3D_VERSION,
-      chs: chs.value,
+      chs,
       incremental: raw.incremental,
       resync: raw.resync,
       user: raw.user,

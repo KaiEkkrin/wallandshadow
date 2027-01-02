@@ -1,8 +1,6 @@
 import {
-  GridCoord3D,
   GridFace3D,
   coords3DEqual,
-  coord3DString,
   face3DString,
   faces3DEqual,
   isValidVertexIndex3D,
@@ -102,23 +100,10 @@ export interface IToken3D {
   players: string[];
   size: TokenSize3D;
   text: string;
-  note: string;
-  noteVisibleToPlayers: boolean;
   characterId: string;
   sprites: ISprite[];
   modelId: string;
   flags: string[];
-}
-
-/**
- * Cell-pinned 3D map annotation (`GridCoord3D`).
- */
-export interface IAnnotation3D {
-  id: string;
-  position: GridCoord3D;
-  colour: number;
-  text: string;
-  visibleToPlayers: boolean;
 }
 
 /**
@@ -266,8 +251,4 @@ export function isFaceSolid3D(
   options: IMapOptions3D,
 ): boolean {
   return getEffectiveFaceKind3D(faces, position, options) === 'solid';
-}
-
-export function createAnnotation3DDictionary(): FeatureDictionary3D<GridCoord3D, IAnnotation3D> {
-  return new FeatureDictionary3D<GridCoord3D, IAnnotation3D>(coord3DString);
 }

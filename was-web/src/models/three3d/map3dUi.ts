@@ -3,7 +3,6 @@ import {
   DEFAULT_LIGHT_RADIUS_3D,
   type GridCoord3D,
   type GridFace3D,
-  type IAnnotation3D,
   type ILight3D,
   type IToken3D,
   type ITokenProperties,
@@ -53,21 +52,17 @@ export interface Map3DUiState {
   contextMenuY: number;
   contextMenuTokens: IToken3D[];
   contextMenuCell: GridCoord3D | undefined;
-  contextMenuNote: IAnnotation3D | undefined;
   contextMenuLight: ILight3D | undefined;
   contextMenuLightAnchor: LightAnchor3D | undefined;
 
   showSettingsModal: boolean;
   showTokenEditor: boolean;
   showCharacterTokenEditor: boolean;
-  showNoteEditor: boolean;
   showLightEditor: boolean;
   showTokenDeletion: boolean;
 
   tokenToEdit: IToken3D | undefined;
   tokenToEditAnchor: TokenAnchor3D | undefined;
-  noteToEdit: IAnnotation3D | undefined;
-  noteToEditCell: GridCoord3D | undefined;
   lightToEdit: ILight3D | undefined;
   lightToAddAnchor: LightAnchor3D | undefined;
   tokensToDelete: IToken3D[];
@@ -115,8 +110,7 @@ type DragKind =
   | 'tokenMove'
   | 'wall'
   | 'floor'
-  | 'placeToken'
-  | 'placeNote';
+  | 'placeToken';
 
 export const MIN_WALL_HEIGHT = 1;
 export const MAX_WALL_HEIGHT = 6;
@@ -146,21 +140,17 @@ export function createDefaultMap3DUiState(activeY = 0): Map3DUiState {
     contextMenuY: 0,
     contextMenuTokens: [],
     contextMenuCell: undefined,
-    contextMenuNote: undefined,
     contextMenuLight: undefined,
     contextMenuLightAnchor: undefined,
 
     showSettingsModal: false,
     showTokenEditor: false,
     showCharacterTokenEditor: false,
-    showNoteEditor: false,
     showLightEditor: false,
     showTokenDeletion: false,
 
     tokenToEdit: undefined,
     tokenToEditAnchor: undefined,
-    noteToEdit: undefined,
-    noteToEditCell: undefined,
     lightToEdit: undefined,
     lightToAddAnchor: undefined,
     tokensToDelete: [],
@@ -211,7 +201,6 @@ export function isAny3DEditorOpen(state: Map3DUiState): boolean {
     state.showSettingsModal ||
     state.showTokenEditor ||
     state.showCharacterTokenEditor ||
-    state.showNoteEditor ||
     state.showLightEditor ||
     state.showTokenDeletion
   );
@@ -417,13 +406,6 @@ export class Map3DUi {
       case 'characterToken':
         if (this._sm.seeEverything) {
           this._dragKind = 'placeToken';
-        }
-        this._changeState(baseState);
-        return;
-
-      case 'notes':
-        if (this._sm.seeEverything) {
-          this._dragKind = 'placeNote';
         }
         this._changeState(baseState);
         return;
@@ -723,20 +705,6 @@ export class Map3DUi {
       });
       return;
     }
-
-    if (prevDrag === 'placeNote') {
-      const picked = this._buildRay(e.clientX, e.clientY);
-      if (!picked) return;
-      const planeHit = pickActivePlanePoint(picked.ray, this._sm.activeY);
-      if (!planeHit) return;
-      const cell = worldToCellCoord(this._sm.gridType, planeHit.x, this._sm.activeY, planeHit.z);
-      this._changeState({
-        ...this._state,
-        showNoteEditor: true,
-        noteToEdit: this._sm.getNoteAtCell(cell),
-        noteToEditCell: cell,
-      });
-    }
   }
 
   wheel(e: WheelEventLike): void {
@@ -826,7 +794,6 @@ export class Map3DUi {
       contextMenuY: e.clientY,
       contextMenuTokens: Array.from(tokenMap.values()),
       contextMenuCell: cell,
-      contextMenuNote: cell ? this._sm.getNoteAtCell(cell) : undefined,
       contextMenuLight,
       contextMenuLightAnchor,
     });
@@ -996,8 +963,6 @@ export class Map3DUi {
       this.setEditMode('token');
     } else if (lower === 'c' && canDoAnything) {
       this.setEditMode('characterToken');
-    } else if (lower === 'n' && canDoAnything) {
-      this.setEditMode('notes');
     } else if (lower === 'w' && canDoAnything) {
       this.setEditMode('wall');
     } else if (lower === 'f' && canDoAnything) {
@@ -1015,7 +980,7 @@ export class Map3DUi {
     if (editMode !== 'select') {
       this._sm.clearSelection();
     }
-    // Never let the negative "erase" colour fall through into non-paint modes (tokens/notes/select).
+    // Never let the negative "erase" colour fall through into non-paint modes (tokens/select).
     const nextColour =
       !allowsEraserColour(editMode) && this._state.selectedColour < 0
         ? this._lastPaintColour
@@ -1027,7 +992,7 @@ export class Map3DUi {
   setSelectedColour(colour: number): void {
     const normalized = Math.trunc(colour);
     if (normalized < 0 && !allowsEraserColour(this._state.editMode)) {
-      // Guard against negative colour leaking into token/note/select modes.
+      // Guard against negative colour leaking into token/select modes.
       const fallback = this._lastPaintColour;
       if (this._state.selectedColour !== fallback) {
         this._changeState({ ...this._state, selectedColour: fallback });
@@ -1126,17 +1091,6 @@ export class Map3DUi {
     });
   }
 
-  editNote(): void {
-    const cell = this._state.contextMenuCell ?? { x: 0, y: this._sm.activeY, z: 0 };
-    this._changeState({
-      ...this._state,
-      showContextMenu: false,
-      showNoteEditor: true,
-      noteToEdit: this._sm.getNoteAtCell(cell),
-      noteToEditCell: cell,
-    });
-  }
-
   saveToken(props: ITokenProperties): void {
     const anchor = this._state.tokenToEditAnchor;
     if (anchor) {
@@ -1168,28 +1122,6 @@ export class Map3DUi {
       if (chs.length > 0) {
         void this._sm.submitChanges(chs);
         this._sm.clearSelection();
-      }
-    }
-    this.modalClose();
-  }
-
-  saveNote(id: string, colour: number, text: string, visibleToPlayers: boolean): void {
-    const cell = this._state.noteToEditCell;
-    if (cell) {
-      const chs = this._sm.buildNoteChanges(cell, id, colour, text, visibleToPlayers);
-      if (chs.length > 0) {
-        void this._sm.submitChanges(chs);
-      }
-    }
-    this.modalClose();
-  }
-
-  deleteNote(): void {
-    const cell = this._state.noteToEditCell;
-    if (cell) {
-      const chs = this._sm.buildNoteChanges(cell, '', -1, '', false);
-      if (chs.length > 0) {
-        void this._sm.submitChanges(chs);
       }
     }
     this.modalClose();
@@ -1260,13 +1192,10 @@ export class Map3DUi {
       showSettingsModal: false,
       showTokenEditor: false,
       showCharacterTokenEditor: false,
-      showNoteEditor: false,
       showLightEditor: false,
       showTokenDeletion: false,
       tokenToEdit: undefined,
       tokenToEditAnchor: undefined,
-      noteToEdit: undefined,
-      noteToEditCell: undefined,
       lightToEdit: undefined,
       lightToAddAnchor: undefined,
       tokensToDelete: [],
@@ -1503,8 +1432,7 @@ export class Map3DUi {
       !this._pointerOnCanvas ||
       isAny3DEditorOpen(this._state) ||
       !this._sm.seeEverything ||
-      this._state.editMode === 'select' ||
-      this._state.editMode === 'notes'
+      this._state.editMode === 'select'
     ) {
       this._sm.setPreviewState(null, null, null);
       return;
@@ -1617,7 +1545,6 @@ export class Map3DUi {
         return;
       }
       case 'select':
-      case 'notes':
         return;
       default: {
         const exhaustive: never = this._state.editMode;

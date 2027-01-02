@@ -5,27 +5,22 @@ import {
   Face3DRemove,
   Light3DAdd,
   Light3DRemove,
-  Note3DAdd,
-  Note3DRemove,
   Token3DAdd,
   Token3DMove,
   Token3DRemove,
   createFace3DAdd,
   createLight3DAdd,
-  createNote3DAdd,
   createToken3DAdd,
+  isLegacyNoteChange3D,
 } from './change3d';
 import {
-  GridCoord3D,
   GridFace3D,
-  coord3DString,
   face3DString,
   faces3DEqual,
   isValidFaceChannel3D,
 } from './coord3d';
 import {
   FeatureDictionary3D,
-  IAnnotation3D,
   IFace3D,
   IFeatureDictionary3D,
   ILight3D,
@@ -55,8 +50,6 @@ export interface IChangeTracker3D {
   faceRemove: (position: GridFace3D) => IFace3D | undefined;
   tokenAdd: (map: IMap, user: string, feature: IToken3D, oldAnchor: TokenAnchor3D | undefined) => boolean;
   tokenRemove: (map: IMap, user: string, anchor: TokenAnchor3D, tokenId: string) => IToken3D | undefined;
-  noteAdd: (feature: IAnnotation3D) => boolean;
-  noteRemove: (position: GridCoord3D) => IAnnotation3D | undefined;
   getLight: (position: LightAnchor3D) => ILight3D | undefined;
   getLightsOnFace: (face: GridFace3D) => ILight3D[];
   lightAdd: (feature: ILight3D) => boolean;
@@ -73,7 +66,6 @@ export class SimpleChangeTracker3D implements IChangeTracker3D {
   private readonly _options: IMapOptions3D;
   private readonly _faces: IFeatureDictionary3D<GridFace3D, IFace3D>;
   private readonly _tokens: ITokenDictionary3D;
-  private readonly _notes: IFeatureDictionary3D<GridCoord3D, IAnnotation3D>;
   private readonly _lights: IFeatureDictionary3D<LightAnchor3D, ILight3D>;
   private _userPolicy: IUserPolicy | undefined;
 
@@ -85,17 +77,15 @@ export class SimpleChangeTracker3D implements IChangeTracker3D {
     userPolicy?: IUserPolicy | undefined,
     faces?: IFeatureDictionary3D<GridFace3D, IFace3D>,
     tokens?: ITokenDictionary3D,
-    notes?: IFeatureDictionary3D<GridCoord3D, IAnnotation3D>,
     lights?: IFeatureDictionary3D<LightAnchor3D, ILight3D>,
   ) {
     this._ty = ty;
     this._options = options ?? defaultMapOptions3D;
     this._faces = faces ?? new FeatureDictionary3D<GridFace3D, IFace3D>(face3DString);
     this._tokens = tokens ?? new Tokens3D(ty);
-    this._notes = notes ?? new FeatureDictionary3D<GridCoord3D, IAnnotation3D>(coord3DString);
     this._lights = lights ?? new FeatureDictionary3D<LightAnchor3D, ILight3D>(lightAnchor3DString);
     this._userPolicy = userPolicy;
-    this._objectCount = this._faces.size + this._tokens.size + this._notes.size + this._lights.size;
+    this._objectCount = this._faces.size + this._tokens.size + this._lights.size;
   }
 
   /**
@@ -121,10 +111,6 @@ export class SimpleChangeTracker3D implements IChangeTracker3D {
 
   get tokens(): ITokenDictionary3D {
     return this._tokens;
-  }
-
-  get notes(): IFeatureDictionary3D<GridCoord3D, IAnnotation3D> {
-    return this._notes;
   }
 
   get lights(): IFeatureDictionary3D<LightAnchor3D, ILight3D> {
@@ -185,7 +171,6 @@ export class SimpleChangeTracker3D implements IChangeTracker3D {
   clear(): void {
     this._faces.clear();
     this._tokens.clear();
-    this._notes.clear();
     this._lights.clear();
     this._objectCount = 0;
   }
@@ -292,17 +277,6 @@ export class SimpleChangeTracker3D implements IChangeTracker3D {
     return this.policyRemove(() => this._tokens.remove(anchor));
   }
 
-  noteAdd(feature: IAnnotation3D): boolean {
-    return this.policyAdd(
-      () => this._notes.add(feature),
-      () => this._notes.remove(feature.position),
-    );
-  }
-
-  noteRemove(position: GridCoord3D): IAnnotation3D | undefined {
-    return this.policyRemove(() => this._notes.remove(position));
-  }
-
   getLight(position: LightAnchor3D): ILight3D | undefined {
     return this._lights.get(position);
   }
@@ -360,7 +334,7 @@ export class SimpleChangeTracker3D implements IChangeTracker3D {
    * Produces a minimal consolidated list of `Change3D` entries that reproduces
    * the current state. Emits faces FIRST (so Y=0 `absent` holes are applied
    * before tokens spanning vertically through them and solid hosts exist before
-   * placed lights), then tokens, then notes, then lights.
+   * placed lights), then tokens, then lights.
    */
   getConsolidated(): Change3D[] {
     const all: Change3D[] = [];
@@ -369,7 +343,6 @@ export class SimpleChangeTracker3D implements IChangeTracker3D {
       const token = t.id === '' ? { ...t, id: uuidv7() } : t;
       all.push(createToken3DAdd(token));
     });
-    this._notes.forEach(n => all.push(createNote3DAdd(n)));
     this._lights.forEach(l => all.push(createLight3DAdd(l)));
     return all;
   }
@@ -378,16 +351,17 @@ export class SimpleChangeTracker3D implements IChangeTracker3D {
 export function netObjectCount3D(chs: Iterable<Change3D>): number {
   let delta = 0;
   for (const ch of chs) {
+    if (isLegacyNoteChange3D(ch)) {
+      continue;
+    }
     switch (ch.kind) {
       case 'faceAdd':
       case 'tokenAdd':
-      case 'noteAdd':
       case 'lightAdd':
         delta += 1;
         break;
       case 'faceRemove':
       case 'tokenRemove':
-      case 'noteRemove':
       case 'lightRemove':
         delta -= 1;
         break;
@@ -471,10 +445,10 @@ function checkTouchedHostFaces(tracker: IChangeTracker3D, ordered: Change3D[]): 
  * Execution is ordered into six sub-phases so batches are order-independent
  * even when combining `defaultFloor` `absent` holes, tall tokens, and placed lights:
  *  - Phase 1a: `lightRemove` (reverted last, after host faces are restored)
- *  - Phase 1b: non-hole removals (solid `faceRemove`, `tokenRemove`, `tokenMove` lift, `noteRemove`)
+ *  - Phase 1b: non-hole removals (solid `faceRemove`, `tokenRemove`, `tokenMove` lift)
  *  - Phase 1c: `faceRemove` of `absent` Y=0 floor holes (restoring solid floor after lifted tokens)
  *  - Phase 2a: `faceAdd` of `absent` Y=0 floor holes (opening pits before tokens enter)
- *  - Phase 2b: solid `faceAdd`, `tokenAdd`, `tokenMove` placement, `noteAdd`
+ *  - Phase 2b: solid `faceAdd`, `tokenAdd`, `tokenMove` placement
  *  - Phase 2c: `lightAdd` (after solid host faces are in place)
  */
 export function trackChanges3D(
@@ -483,7 +457,7 @@ export function trackChanges3D(
   chs: Iterable<Change3D>,
   user: string,
 ): boolean {
-  const ordered = Array.from(chs);
+  const ordered = Array.from(chs).filter((ch) => !isLegacyNoteChange3D(ch));
 
   // Partition Phase 1 so LIFO rollback restores host faces before lights
   // and keeps absent-hole refills after non-hole removals.
@@ -500,7 +474,7 @@ export function trackChanges3D(
     }
   }
 
-  // Run Phase 2a (absent hole additions), then Phase 2b (solid faces, tokens, notes),
+  // Run Phase 2a (absent hole additions), then Phase 2b (solid faces, tokens),
   // then Phase 2c (lights) so opening a Y=0 pit + tall token and adding a wall + light
   // both work in any array order.
   const phase1Applications: IChangeApplication3D[] = [];
@@ -576,10 +550,6 @@ function trackChange3D(
       return canDoAnything(map, user) ? trackToken3DRemove(map, tracker, ch, user) : undefined;
     case 'tokenMove':
       return trackToken3DMove(map, tracker, ch, user);
-    case 'noteAdd':
-      return canDoAnything(map, user) ? trackNote3DAdd(tracker, ch) : undefined;
-    case 'noteRemove':
-      return canDoAnything(map, user) ? trackNote3DRemove(tracker, ch) : undefined;
     case 'lightAdd':
       return canDoAnything(map, user) ? trackLight3DAdd(tracker, ch) : undefined;
     case 'lightRemove':
@@ -670,30 +640,6 @@ function trackToken3DMove(
         ? { revert: () => { tracker.tokenRemove(map, user, ch.newAnchor, ch.tokenId); } }
         : undefined;
     },
-  };
-}
-
-function trackNote3DAdd(tracker: IChangeTracker3D, ch: Note3DAdd): IChangeApplication3D {
-  return {
-    revert: () => undefined,
-    continue: () => {
-      const added = tracker.noteAdd(ch.feature);
-      return added ? { revert: () => { tracker.noteRemove(ch.feature.position); } } : undefined;
-    },
-  };
-}
-
-function trackNote3DRemove(
-  tracker: IChangeTracker3D,
-  ch: Note3DRemove,
-): IChangeApplication3D | undefined {
-  const removed = tracker.noteRemove(ch.position);
-  if (removed === undefined) {
-    return undefined;
-  }
-  return {
-    revert: () => { tracker.noteAdd(removed); },
-    continue: () => doNothing,
   };
 }
 

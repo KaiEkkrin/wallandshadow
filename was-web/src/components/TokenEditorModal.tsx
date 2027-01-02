@@ -53,6 +53,7 @@ interface ITokenEditorModalProps {
   token: ITokenProperties | undefined;
   players: IPlayer[];
   hideOutline?: boolean;
+  hideNote?: boolean;
   canSave: (properties: ITokenProperties) => boolean;
   handleClose: () => void;
   handleDelete: () => void;
@@ -63,7 +64,7 @@ interface ITokenEditorModalProps {
 // This modal is only for editing tokens that aren't attached to a character.
 // For that (and never the twain shall meet), see CharacterTokenEditorModal.
 function TokenEditorModal(
-  { adventureId, selectedColour, sizes, show, token, players, hideOutline = false,
+  { adventureId, selectedColour, sizes, show, token, players, hideOutline = false, hideNote = false,
     canSave, handleClose, handleDelete, handleImageDelete, handleSave }: ITokenEditorModalProps
 ) {
   const { profile } = useContext(ProfileContext);
@@ -89,12 +90,12 @@ function TokenEditorModal(
     text: text,
     players: playerIds,
     size: size,
-    note: note,
-    noteVisibleToPlayers: noteVisibleToPlayers,
+    note: hideNote ? "" : note,
+    noteVisibleToPlayers: hideNote ? false : noteVisibleToPlayers,
     characterId: "",
     sprites: sprites,
     outline: outline
-  }), [colour, token, text, playerIds, size, note, noteVisibleToPlayers, sprites, outline]);
+  }), [colour, token, text, playerIds, size, hideNote, note, noteVisibleToPlayers, sprites, outline]);
 
   // For now, we're only going to use `canSave` to test whether we can toggle the outline flag.
   // In theory we could use it for other stuff and tie its result to whether or not Save is enabled
@@ -124,15 +125,15 @@ function TokenEditorModal(
       setColour(token?.colour ?? selectedColour);
       setSize(token?.size ?? "1");
       setPlayerIds(token?.players ?? []);
-      setNote(token?.note ?? "");
-      setNoteVisibleToPlayers(token?.noteVisibleToPlayers ?? false);
+      setNote(hideNote ? "" : (token?.note ?? ""));
+      setNoteVisibleToPlayers(hideNote ? false : (token?.noteVisibleToPlayers ?? false));
       setSprites(token?.sprites ?? []);
       setOutline(
         hideOutline ? false : (token?.outline ?? !canSave({ ...defaultTokenProperties, outline: false }))
       );
     }
   }, [
-    selectedColour, show, token, canSave, hideOutline,
+    selectedColour, show, token, canSave, hideOutline, hideNote,
     setText, setColour, setSize, setPlayerIds, setNote, setNoteVisibleToPlayers, setOutline, setSprites,
   ]);
 
@@ -171,15 +172,19 @@ function TokenEditorModal(
                   This is the text drawn on the token in maps. A token must have either this label, an image or both.
                 </Form.Text>
               </Form.Group>
-              <Form.Group>
-                <Form.Label htmlFor="tokenNoteText">Note text</Form.Label>
-                <Form.Control id="tokenNoteText" type="text" maxLength={30} value={note}
-                  onChange={e => setNote(e.target.value)} />
-              </Form.Group>
-              <Form.Group>
-                <Form.Check type="checkbox" label="Note visible to players" checked={noteVisibleToPlayers}
-                  onChange={handleVtoPChange} />
-              </Form.Group>
+              {!hideNote && (
+                <>
+                  <Form.Group>
+                    <Form.Label htmlFor="tokenNoteText">Note text</Form.Label>
+                    <Form.Control id="tokenNoteText" type="text" maxLength={30} value={note}
+                      onChange={e => setNote(e.target.value)} />
+                  </Form.Group>
+                  <Form.Group>
+                    <Form.Check type="checkbox" label="Note visible to players" checked={noteVisibleToPlayers}
+                      onChange={handleVtoPChange} />
+                  </Form.Group>
+                </>
+              )}
               <Form.Group>
                 <Form.Label htmlFor="tokenColour">Colour</Form.Label>
                 <div>

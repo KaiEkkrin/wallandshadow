@@ -5,7 +5,6 @@ import {
   type GridCoord3D,
   type GridFace3D,
   type IAdventureIdentified,
-  type IAnnotation3D,
   type ICharacter,
   type ILight3D,
   type IMap,
@@ -26,8 +25,6 @@ import {
   createFace3DRemove,
   createLight3DAdd,
   createLight3DRemove,
-  createNote3DAdd,
-  createNote3DRemove,
   createToken3DAdd,
   createToken3DMove,
   createToken3DRemove,
@@ -56,12 +53,10 @@ import { resolveOriginResetTarget } from '../originCycle';
 import type {
   Drawing3DLosMode,
   Drawing3DMarqueeRect,
-  Drawing3DNoteInput,
   Drawing3DPreviewState,
   Drawing3DSnapshot,
   Drawing3DTokenInput,
   Drawing3DViewerInput,
-  ProjectedNote3D,
   ProjectedTokenOverlay3D,
 } from './drawing3d';
 import {
@@ -83,7 +78,6 @@ export type EditMode3D =
   | 'select'
   | 'token'
   | 'characterToken'
-  | 'notes'
   | 'wall'
   | 'floor'
   | 'light';
@@ -130,12 +124,7 @@ export interface IDrawing3DLike {
   focusTarget?(target: WorldPoint3D, activeY?: number): void;
   flashTokenError?(tokenId: string): void;
   setActiveY(y: number): void;
-  onOverlaysUpdate(
-    cb: (
-      tokens: readonly ProjectedTokenOverlay3D[],
-      notes: readonly ProjectedNote3D[]
-    ) => void
-  ): void;
+  onOverlaysUpdate(cb: (tokens: readonly ProjectedTokenOverlay3D[]) => void): void;
   getViewportRect(): DOMRect | null;
   applyDisplaySettings?(settings: DisplaySettings3D): void;
   warmupAndRenderFirstFrame?(): Promise<void>;
@@ -155,10 +144,7 @@ export interface Map3DStateMachineOptions {
   readonly spriteManager?: ISpriteManager;
   readonly resolveImageUrl?: (path: string) => Promise<string>;
   readonly onError?: (message: string, err: unknown) => void;
-  readonly onOverlaysUpdate?: (
-    tokens: readonly ProjectedTokenOverlay3D[],
-    notes: readonly ProjectedNote3D[]
-  ) => void;
+  readonly onOverlaysUpdate?: (tokens: readonly ProjectedTokenOverlay3D[]) => void;
 }
 
 function normalizeZero(n: number): number {
@@ -205,8 +191,8 @@ function toTokenPropertiesFrom3D(
     players: [...token.players],
     size: sizeStr,
     text: token.text,
-    note: token.note,
-    noteVisibleToPlayers: token.noteVisibleToPlayers,
+    note: '',
+    noteVisibleToPlayers: false,
     characterId: token.characterId,
     sprites: resolvedSprites.map((s) => ({ ...s })),
     outline: false,
@@ -363,13 +349,9 @@ export class Map3DStateMachine {
   private _marqueeRect: Drawing3DMarqueeRect | null = null;
 
   private _overlaysCallback:
-    | ((
-        tokens: readonly ProjectedTokenOverlay3D[],
-        notes: readonly ProjectedNote3D[]
-      ) => void)
+    | ((tokens: readonly ProjectedTokenOverlay3D[]) => void)
     | null = null;
   private _projectedTokens: readonly ProjectedTokenOverlay3D[] = [];
-  private _projectedNotes: readonly ProjectedNote3D[] = [];
   private _lastPushedViewerKey = '';
 
   private _snapshot: Map3DStateSnapshot;
@@ -452,10 +434,6 @@ export class Map3DStateMachine {
     return this._projectedTokens;
   }
 
-  get projectedNotes(): readonly ProjectedNote3D[] {
-    return this._projectedNotes;
-  }
-
   get snapshot(): Map3DStateSnapshot {
     return this._snapshot;
   }
@@ -464,11 +442,10 @@ export class Map3DStateMachine {
     this._drawing = drawing;
     this._lastPushedViewerKey = '';
     if (drawing) {
-      drawing.onOverlaysUpdate((tokens, notes) => {
+      drawing.onOverlaysUpdate((tokens) => {
         if (this._isDisposed) return;
         this._projectedTokens = tokens;
-        this._projectedNotes = notes;
-        this._overlaysCallback?.(tokens, notes);
+        this._overlaysCallback?.(tokens);
       });
       drawing.applyDisplaySettings?.(this._displaySettings);
       this._pushDrawingSnapshot();
@@ -503,7 +480,6 @@ export class Map3DStateMachine {
         this._userPolicy,
         this._tracker.faces.clone(),
         this._tracker.tokens.clone(),
-        this._tracker.notes.clone(),
         this._tracker.lights.clone()
       );
     }
@@ -511,15 +487,10 @@ export class Map3DStateMachine {
     this._emitStateAndSync();
   }
 
-  onOverlaysUpdate(
-    cb: (
-      tokens: readonly ProjectedTokenOverlay3D[],
-      notes: readonly ProjectedNote3D[]
-    ) => void
-  ): void {
+  onOverlaysUpdate(cb: (tokens: readonly ProjectedTokenOverlay3D[]) => void): void {
     this._overlaysCallback = cb;
-    if (this._projectedTokens.length > 0 || this._projectedNotes.length > 0) {
-      cb(this._projectedTokens, this._projectedNotes);
+    if (this._projectedTokens.length > 0) {
+      cb(this._projectedTokens);
     }
   }
 
@@ -571,10 +542,6 @@ export class Map3DStateMachine {
       if (tok) out.push(tok);
     }
     return out;
-  }
-
-  getNoteAtCell(cell: GridCoord3D): IAnnotation3D | undefined {
-    return this._tracker.notes.get(cell);
   }
 
   getLights(): readonly ILight3D[] {
@@ -1130,8 +1097,6 @@ export class Map3DStateMachine {
       players: [...props.players],
       size: nextSize,
       text: props.text,
-      note: props.note,
-      noteVisibleToPlayers: props.noteVisibleToPlayers,
       characterId: props.characterId,
       sprites: props.sprites.map((s) => ({ ...s })),
       modelId: targetExisting?.modelId ?? '',
@@ -1219,39 +1184,6 @@ export class Map3DStateMachine {
     }
 
     return { changes };
-  }
-
-  buildNoteChanges(
-    position: GridCoord3D,
-    id: string,
-    colour: number,
-    text: string,
-    visibleToPlayers: boolean
-  ): Change3D[] {
-    if (!this.seeEverything) {
-      return [];
-    }
-    const pos: GridCoord3D = {
-      x: normalizeZero(Math.trunc(position.x)),
-      y: normalizeZero(Math.trunc(position.y)),
-      z: normalizeZero(Math.trunc(position.z)),
-    };
-    const out: Change3D[] = [];
-    if (this._tracker.notes.get(pos) !== undefined) {
-      out.push(createNote3DRemove(pos));
-    }
-    if (id.length > 0 && colour >= 0 && text.length > 0) {
-      out.push(
-        createNote3DAdd({
-          id,
-          position: pos,
-          colour,
-          text,
-          visibleToPlayers,
-        })
-      );
-    }
-    return out;
   }
 
   jogSelection(dx: number, dz: number): Change3D[] | undefined {
@@ -1354,7 +1286,6 @@ export class Map3DStateMachine {
       undefined,
       this._tracker.faces.clone(),
       this._tracker.tokens.clone(),
-      this._tracker.notes.clone(),
       this._tracker.lights.clone()
     );
   }
@@ -1546,7 +1477,6 @@ export class Map3DStateMachine {
     this._lastPushedViewerKey = this._activeViewerKey(activeViewers);
     const viewerSet = new Set(activeViewers.map((t) => t.id));
     const selectable = this._getSelectableTokenIds();
-    const strictLos = los.losMode === 'los';
 
     const viewers: Drawing3DViewerInput[] = activeViewers.map((t) => ({
       anchor: t.anchor,
@@ -1560,7 +1490,6 @@ export class Map3DStateMachine {
       const spriteUrl = sprite ? this._spriteUrlCache.get(sprite.source) : undefined;
       const text = char && char.text.length > 0 ? char.text : tok.text;
       const name = char && char.name.length > 0 ? char.name : tok.text;
-      const showNote = !strictLos || tok.noteVisibleToPlayers;
 
       return {
         id: tok.id,
@@ -1569,8 +1498,6 @@ export class Map3DStateMachine {
         colour: tok.colour,
         text,
         name,
-        note: showNote ? tok.note : '',
-        noteVisibleToPlayers: tok.noteVisibleToPlayers,
         spriteUrl,
         selectable: selectable.has(tok.id),
         owned: !this.seeEverything && tok.players.includes(this._uid),
@@ -1578,18 +1505,6 @@ export class Map3DStateMachine {
         modelId: tok.modelId || undefined,
       };
     });
-
-    const notes: Drawing3DNoteInput[] = [];
-    for (const note of this._tracker.notes) {
-      if (strictLos && !note.visibleToPlayers) continue;
-      notes.push({
-        id: note.id,
-        position: note.position,
-        text: note.text,
-        colour: note.colour,
-        visibleToPlayers: note.visibleToPlayers,
-      });
-    }
 
     const snapshot: Drawing3DSnapshot = {
       gridType: this._gridType,
@@ -1601,7 +1516,6 @@ export class Map3DStateMachine {
         this.seeEverything &&
         this._visionMode !== 'groupVision',
       tokens,
-      notes,
       activeY: this._activeY,
       viewers,
       losMode: los.losMode,

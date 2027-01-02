@@ -30,8 +30,6 @@ import {
   createFace3DRemove,
   createLight3DAdd,
   createLight3DRemove,
-  createNote3DAdd,
-  createNote3DRemove,
   createToken3DAdd,
   createToken3DMove,
   createToken3DRemove,
@@ -76,8 +74,6 @@ function makeToken(
     players: ['player-1'],
     size,
     text: 'T1',
-    note: '',
-    noteVisibleToPlayers: false,
     characterId: '',
     sprites: [],
     modelId: 'pawn',
@@ -113,22 +109,12 @@ describe('Change3D boundary validation', () => {
           unknownField: true,
         },
       },
-      {
-        kind: 'noteAdd',
-        feature: {
-          id: 'note-1',
-          position: { x: 1, y: 2, z: -3 },
-          colour: 2,
-          text: 'Trapdoor here',
-          visibleToPlayers: true,
-        },
-      },
     ];
 
     const res = validateChanges3DArray(MapType.Hex3D, raw);
     expect(res.ok).toBe(true);
     if (res.ok) {
-      expect(res.value).toHaveLength(4);
+      expect(res.value).toHaveLength(3);
       expect('extra' in res.value[0]).toBe(false);
     }
   });
@@ -164,7 +150,7 @@ describe('Change3D boundary validation', () => {
     })).ok).toBe(false);
 
     // Non-integer coordinates
-    expect(validateChange3D(MapType.Square3D, createNote3DRemove({ x: 1.5, y: 0, z: 0 })).ok).toBe(false);
+    expect(validateChange3D(MapType.Square3D, createFace3DRemove({ x: 1.5, y: 0, z: 0, face: 'f0' })).ok).toBe(false);
 
     // TokenMove changing anchor kind
     expect(validateChange3D(MapType.Square3D, {
@@ -200,16 +186,16 @@ describe('Change3D boundary validation', () => {
     })).ok).toBe(false);
 
     // -0 normalized to +0
-    const negZeroRes = validateChange3D(MapType.Square3D, createNote3DRemove({ x: -0, y: -0, z: -0 }));
+    const negZeroRes = validateChange3D(MapType.Square3D, createFace3DRemove({ x: -0, y: -0, z: -0, face: 'f0' }));
     expect(negZeroRes.ok).toBe(true);
-    if (negZeroRes.ok && negZeroRes.value.kind === 'noteRemove') {
+    if (negZeroRes.ok && negZeroRes.value.kind === 'faceRemove') {
       expect(Object.is(negZeroRes.value.position.x, 0)).toBe(true);
       expect(Object.is(negZeroRes.value.position.y, 0)).toBe(true);
       expect(Object.is(negZeroRes.value.position.z, 0)).toBe(true);
     }
 
     // Batch length cap enforced when maxLength is supplied
-    const overBatch = Array.from({ length: 3 }, () => createNote3DRemove({ x: 0, y: 0, z: 0 }));
+    const overBatch = Array.from({ length: 3 }, () => createFace3DRemove({ x: 0, y: 0, z: 0, face: 'f0' }));
     expect(validateChanges3DArray(MapType.Square3D, overBatch, 2).ok).toBe(false);
     expect(validateChanges3DArray(MapType.Square3D, overBatch, MAX_CHANGES_3D_BATCH).ok).toBe(true);
   });
@@ -322,17 +308,15 @@ describe('SimpleChangeTracker3D', () => {
 
     const p1Token = makeToken('p1', 1, { kind: 'cell', x: 0, y: 0, z: 0 }, { players: ['player-1'] });
     const wall = createFace3DAdd({ position: { x: 1, y: 0, z: 0, face: 'f0' }, colour: 0, kind: 'solid' });
-    const note = createNote3DAdd({
-      id: 'n1', position: { x: 0, y: 0, z: 0 }, colour: 0, text: 'Secret', visibleToPlayers: false,
-    });
+    const wall2 = createFace3DAdd({ position: { x: 2, y: 0, z: 0, face: 'f0' }, colour: 0, kind: 'solid' });
 
-    // Non-owner cannot add walls, notes, or tokens on non-FFA map
+    // Non-owner cannot add walls or tokens on non-FFA map
     expect(trackChanges3D(map, tracker, [wall], 'player-1')).toBe(false);
-    expect(trackChanges3D(map, tracker, [note], 'player-1')).toBe(false);
+    expect(trackChanges3D(map, tracker, [wall2], 'player-1')).toBe(false);
     expect(trackChanges3D(map, tracker, [createToken3DAdd(p1Token)], 'player-1')).toBe(false);
 
     // Owner can add all of them
-    expect(trackChanges3D(map, tracker, [wall, note, createToken3DAdd(p1Token)], 'gm')).toBe(true);
+    expect(trackChanges3D(map, tracker, [wall, wall2, createToken3DAdd(p1Token)], 'gm')).toBe(true);
 
     // Assigned player can move their own token, other player cannot
     expect(trackChanges3D(map, tracker, [
@@ -342,18 +326,18 @@ describe('SimpleChangeTracker3D', () => {
       createToken3DMove({ kind: 'cell', x: 0, y: 0, z: 0 }, { kind: 'cell', x: 1, y: 0, z: 0 }, 'p1'),
     ], 'player-1')).toBe(true);
 
-    // Player cannot remove their token or owner's note on non-FFA map
+    // Player cannot remove their token or owner's wall on non-FFA map
     expect(trackChanges3D(map, tracker, [
       createToken3DRemove({ kind: 'cell', x: 1, y: 0, z: 0 }, 'p1'),
     ], 'player-1')).toBe(false);
     expect(trackChanges3D(map, tracker, [
-      createNote3DRemove({ x: 0, y: 0, z: 0 }),
+      createFace3DRemove({ x: 2, y: 0, z: 0, face: 'f0' }),
     ], 'player-1')).toBe(false);
 
     // On FFA map, non-owner has full edit permissions
     const ffaMap = makeMap(MapType.Square3D, { ffa: true, owner: 'gm' });
     expect(trackChanges3D(ffaMap, tracker, [
-      createNote3DRemove({ x: 0, y: 0, z: 0 }),
+      createFace3DRemove({ x: 2, y: 0, z: 0, face: 'f0' }),
     ], 'player-2')).toBe(true);
   });
 
@@ -363,23 +347,17 @@ describe('SimpleChangeTracker3D', () => {
     const tracker = new SimpleChangeTracker3D(MapType.Square3D, map.options3d, tightPolicy);
 
     const w1 = createFace3DAdd({ position: { x: 0, y: 0, z: 0, face: 'f0' }, colour: 0, kind: 'solid' });
-    const n1 = createNote3DAdd({
-      id: 'n1', position: { x: 0, y: 2, z: 0 }, colour: 1, text: 'Upper balcony', visibleToPlayers: true,
-    });
-    const t1 = createToken3DAdd(makeToken('t1', 1, { kind: 'cell', x: 3, y: 0, z: 3 }, {
-      note: 'Token note',
-      noteVisibleToPlayers: true,
-    }));
+    const w2 = createFace3DAdd({ position: { x: 0, y: 2, z: 0, face: 'floor' }, colour: 1, kind: 'solid' });
+    const t1 = createToken3DAdd(makeToken('t1', 1, { kind: 'cell', x: 3, y: 0, z: 3 }));
 
     // Batch of 3 exceeds policy limit of 2 -> full rollback
-    expect(trackChanges3D(map, tracker, [w1, n1, t1], map.owner)).toBe(false);
+    expect(trackChanges3D(map, tracker, [w1, w2, t1], map.owner)).toBe(false);
     expect(tracker.objectCount).toBe(0);
     expect(tracker.faces.size).toBe(0);
-    expect(tracker.notes.size).toBe(0);
     expect(tracker.tokens.size).toBe(0);
 
     // Batch of 2 succeeds
-    expect(trackChanges3D(map, tracker, [w1, n1], map.owner)).toBe(true);
+    expect(trackChanges3D(map, tracker, [w1, w2], map.owner)).toBe(true);
     expect(tracker.objectCount).toBe(2);
 
     // Atomic swap (remove 1 + add 1) stays within cap of 2
@@ -388,15 +366,15 @@ describe('SimpleChangeTracker3D', () => {
       t1,
     ], map.owner)).toBe(true);
     expect(tracker.objectCount).toBe(2);
-    expect(tracker.tokens.ofId('t1')?.note).toBe('Token note');
+    expect(tracker.tokens.ofId('t1')?.id).toBe('t1');
 
-    // Batch that removes n1 in Phase 1 then fails in Phase 2 (duplicate token id) restores n1
+    // Batch that removes w2 in Phase 1 then fails in Phase 2 (duplicate token id) restores w2
     const dupToken = createToken3DAdd(makeToken('t1', 1, { kind: 'cell', x: 4, y: 0, z: 4 }));
     expect(trackChanges3D(map, tracker, [
-      createNote3DRemove({ x: 0, y: 2, z: 0 }),
+      createFace3DRemove({ x: 0, y: 2, z: 0, face: 'floor' }),
       dupToken,
     ], map.owner)).toBe(false);
-    expect(tracker.notes.get({ x: 0, y: 2, z: 0 })?.text).toBe('Upper balcony');
+    expect(tracker.getFace({ x: 0, y: 2, z: 0, face: 'floor' })?.colour).toBe(1);
     expect(tracker.objectCount).toBe(2);
 
     expect(netObjectCount3D([w1, createFace3DRemove({ x: 0, y: 0, z: 0, face: 'f0' }), createToken3DMove(
@@ -897,7 +875,6 @@ describe('3D placed lights', () => {
       policy,
       undefined,
       undefined,
-      undefined,
       seededLights,
     );
     expect(seededTracker.objectCount).toBe(1);
@@ -937,5 +914,138 @@ describe('3D placed lights', () => {
     fresh.clear();
     expect(fresh.lights.size).toBe(0);
     expect(fresh.objectCount).toBe(0);
+  });
+});
+
+describe('legacy 3D note backwards compatibility', () => {
+  test('validateChange3D and validateChanges3DArray reject noteAdd and noteRemove', () => {
+    const legacyNoteAdd = {
+      kind: 'noteAdd',
+      feature: {
+        id: 'note-1',
+        position: { x: 1, y: 0, z: 2 },
+        colour: 1,
+        text: 'Old note',
+        visibleToPlayers: true,
+      },
+    };
+    const legacyNoteRemove = {
+      kind: 'noteRemove',
+      position: { x: 1, y: 0, z: 2 },
+    };
+
+    expect(validateChange3D(MapType.Square3D, legacyNoteAdd).ok).toBe(false);
+    expect(validateChange3D(MapType.Square3D, legacyNoteRemove).ok).toBe(false);
+    expect(validateChanges3DArray(MapType.Square3D, [legacyNoteAdd]).ok).toBe(false);
+    expect(validateChanges3DArray(MapType.Square3D, [legacyNoteRemove]).ok).toBe(false);
+  });
+
+  test('validateChange3D accepts tokens without note fields and strips legacy note fields', () => {
+    const cleanToken = makeToken('clean-1', 1, { kind: 'cell', x: 0, y: 0, z: 0 });
+    const cleanRes = validateChange3D(MapType.Square3D, createToken3DAdd(cleanToken));
+    expect(cleanRes.ok).toBe(true);
+    if (cleanRes.ok && cleanRes.value.kind === 'tokenAdd') {
+      expect('note' in cleanRes.value.feature).toBe(false);
+      expect('noteVisibleToPlayers' in cleanRes.value.feature).toBe(false);
+    }
+
+    const legacyToken = {
+      ...cleanToken,
+      id: 'legacy-1',
+      note: 'Old',
+      noteVisibleToPlayers: true,
+    };
+    const legacyRes = validateChange3D(MapType.Square3D, { kind: 'tokenAdd', feature: legacyToken });
+    expect(legacyRes.ok).toBe(true);
+    if (legacyRes.ok && legacyRes.value.kind === 'tokenAdd') {
+      expect('note' in legacyRes.value.feature).toBe(false);
+      expect('noteVisibleToPlayers' in legacyRes.value.feature).toBe(false);
+    }
+  });
+
+  test('validateChanges3D strips legacy noteAdd/noteRemove and token note fields while still rejecting bogus items', () => {
+    const face = createFace3DAdd({ position: { x: 0, y: 0, z: 0, face: 'f0' }, colour: 2, kind: 'solid' });
+    const legacyNoteAdd = {
+      kind: 'noteAdd',
+      feature: { id: 'n1', position: { x: 0, y: 0, z: 0 }, colour: 1, text: 'Legacy', visibleToPlayers: true },
+    };
+    const legacyNoteRemove = {
+      kind: 'noteRemove',
+      position: { x: 0, y: 0, z: 0 },
+    };
+    const legacyTokenAdd = {
+      kind: 'tokenAdd',
+      feature: {
+        ...makeToken('tok-legacy', 1, { kind: 'cell', x: 1, y: 0, z: 0 }),
+        note: 'Old token note',
+        noteVisibleToPlayers: true,
+      },
+    };
+
+    const res = validateChanges3D(MapType.Square3D, {
+      v: CHANGES_3D_VERSION,
+      chs: [legacyNoteAdd, face, legacyNoteRemove, legacyTokenAdd],
+      incremental: false,
+      resync: false,
+      user: 'owner-1',
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.value.chs).toHaveLength(2);
+      expect(res.value.chs[0]).toEqual(face);
+      expect(res.value.chs[1].kind).toBe('tokenAdd');
+      if (res.value.chs[1].kind === 'tokenAdd') {
+        expect('note' in res.value.chs[1].feature).toBe(false);
+        expect('noteVisibleToPlayers' in res.value.chs[1].feature).toBe(false);
+      }
+    }
+
+    const badRes = validateChanges3D(MapType.Square3D, {
+      v: CHANGES_3D_VERSION,
+      chs: [legacyNoteAdd, { kind: 'bogus' }],
+      incremental: true,
+      resync: false,
+      user: 'owner-1',
+    });
+    expect(badRes.ok).toBe(false);
+    if (!badRes.ok) {
+      expect(badRes.error).toContain('chs[1]:');
+    }
+  });
+
+  test('trackChanges3D and netObjectCount3D silently ignore raw legacy note changes regardless of permissions', () => {
+    const map = makeMap(MapType.Square3D, { ffa: false, owner: 'gm' });
+    const tracker = new SimpleChangeTracker3D(MapType.Square3D, map.options3d, basicUser);
+
+    const legacyNoteAdd = {
+      kind: 'noteAdd',
+      feature: { id: 'n1', position: { x: 0, y: 0, z: 0 }, colour: 1, text: 'Legacy', visibleToPlayers: false },
+    };
+    const legacyNoteRemove = {
+      kind: 'noteRemove',
+      position: { x: 0, y: 0, z: 0 },
+    };
+    const face = createFace3DAdd({ position: { x: 0, y: 0, z: 0, face: 'f0' }, colour: 2, kind: 'solid' });
+
+    // Non-owner legacy-note-only batch succeeds silently as a no-op
+    expect(trackChanges3D(
+      map,
+      tracker,
+      [legacyNoteAdd, legacyNoteRemove] as unknown as Change3D[],
+      'player-1',
+    )).toBe(true);
+    expect(tracker.objectCount).toBe(0);
+
+    // Mixed batch with owner applies only the faceAdd
+    expect(trackChanges3D(
+      map,
+      tracker,
+      [legacyNoteAdd, face, legacyNoteRemove] as unknown as Change3D[],
+      'gm',
+    )).toBe(true);
+    expect(tracker.objectCount).toBe(1);
+    expect(tracker.getConsolidated()).toEqual([face]);
+
+    expect(netObjectCount3D([legacyNoteAdd, face, legacyNoteRemove] as unknown as Change3D[])).toBe(1);
   });
 });

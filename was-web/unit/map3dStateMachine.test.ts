@@ -9,7 +9,6 @@ import {
   createFace3DRemove,
   createLight3DAdd,
   createLight3DRemove,
-  createNote3DAdd,
   createToken3DAdd,
   type Change3D,
   type Changes3D,
@@ -37,7 +36,6 @@ import {
   type Drawing3DPreviewState,
   type Drawing3DSnapshot,
   type Drawing3DTokenInput,
-  type ProjectedNote3D,
   type ProjectedTokenOverlay3D,
 } from '../src/models/three3d/drawing3d';
 import {
@@ -92,8 +90,6 @@ function makeToken(
     players: [],
     size: 1,
     text: id.slice(0, 3).toUpperCase(),
-    note: '',
-    noteVisibleToPlayers: false,
     characterId: '',
     sprites: [],
     modelId: '',
@@ -150,7 +146,7 @@ interface FakeDrawingHandle {
   focusTargetCalls: Array<{ target: { x: number; y: number; z: number }; activeY?: number }>;
   errorFlashes: string[];
   setOccupancyGrid(grid: OccupancyGrid3D | null): void;
-  emitOverlays(tokens: readonly ProjectedTokenOverlay3D[], notes?: readonly ProjectedNote3D[]): void;
+  emitOverlays(tokens: readonly ProjectedTokenOverlay3D[]): void;
   dispose(): void;
 }
 
@@ -173,7 +169,7 @@ function createFakeDrawing(opts: {
   let occupancy: OccupancyGrid3D | null = opts.occupancy ?? null;
   let ownsOccupancy = false;
   let overlaysCb:
-    | ((tokens: readonly ProjectedTokenOverlay3D[], notes: readonly ProjectedNote3D[]) => void)
+    | ((tokens: readonly ProjectedTokenOverlay3D[]) => void)
     | null = null;
   const viewportRect =
     opts.viewportRect ??
@@ -201,8 +197,8 @@ function createFakeDrawing(opts: {
       occupancy = grid;
       ownsOccupancy = false;
     },
-    emitOverlays(tokens, notes = []) {
-      overlaysCb?.(tokens, notes);
+    emitOverlays(tokens) {
+      overlaysCb?.(tokens);
     },
     dispose() {
       if (ownsOccupancy && occupancy) {
@@ -517,21 +513,59 @@ describe('Map3DStateMachine — wall & floor builders', () => {
       )
     ).toEqual([]);
 
-    // buildNoteChanges adds, replaces, and deletes notes
-    const noteAdd = sm.buildNoteChanges({ x: 2, y: 0, z: 2 }, 'n1', 1, 'Trap', true);
-    expect(noteAdd).toEqual([
-      { kind: 'noteAdd', feature: { id: 'n1', position: { x: 2, y: 0, z: 2 }, colour: 1, text: 'Trap', visibleToPlayers: true } },
-    ]);
-    sm.applyIncomingChanges({
+    sm.dispose();
+    fake.dispose();
+  });
+
+  it('applyIncomingChanges silently ignores legacy persisted noteAdd/noteRemove and strips token note fields from emitted changes', () => {
+    const fake = createFakeDrawing();
+    const sm = new Map3DStateMachine({
+      map: makeMap(),
+      uid: 'owner-1',
+      sendChanges: vi.fn().mockResolvedValue(undefined),
+      drawing: fake.drawing,
+    });
+
+    const legacyPayload = {
       v: CHANGES_3D_VERSION,
-      chs: noteAdd,
-      incremental: true,
+      chs: [
+        {
+          kind: 'noteAdd',
+          feature: { id: 'n1', position: { x: 0, y: 0, z: 0 }, colour: 1, text: 'Legacy', visibleToPlayers: true },
+        },
+        {
+          kind: 'tokenAdd',
+          feature: {
+            ...makeToken('legacy-tok', { kind: 'cell', x: 0, y: 0, z: 0 }),
+            note: 'Old token note',
+            noteVisibleToPlayers: true,
+          },
+        },
+        {
+          kind: 'noteRemove',
+          position: { x: 0, y: 0, z: 0 },
+        },
+      ],
+      incremental: false,
       resync: false,
       user: 'owner-1',
-    });
-    expect(sm.buildNoteChanges({ x: 2, y: 0, z: 2 }, '', -1, '', false)).toEqual([
-      { kind: 'noteRemove', position: { x: 2, y: 0, z: 2 } },
-    ]);
+    } as unknown as Changes3D;
+
+    expect(sm.applyIncomingChanges(legacyPayload)).toBe(true);
+    expect(sm.snapshot.objectCount).toBe(1);
+    expect(sm.snapshot.tokens.map((t) => t.id)).toEqual(['legacy-tok']);
+
+    const saved = sm.buildTokenSaveChanges(
+      { kind: 'cell', x: 0, y: 0, z: 0 },
+      makeTokenProps('legacy-tok', { text: 'UPD', note: 'Should not persist', noteVisibleToPlayers: true }),
+      sm.getTokenById('legacy-tok')
+    );
+    const added = saved.find((c) => c.kind === 'tokenAdd');
+    expect(added).toBeDefined();
+    if (added && added.kind === 'tokenAdd') {
+      expect('note' in added.feature).toBe(false);
+      expect('noteVisibleToPlayers' in added.feature).toBe(false);
+    }
 
     sm.dispose();
     fake.dispose();
@@ -742,37 +776,30 @@ describe('Map3DStateMachine — owner dimming, group vision, zero-source player 
 
     const hero = makeToken('hero', { kind: 'cell', x: 0, y: 0, z: 0 }, { colour: 0 });
     const enemy = makeToken('enemy', { kind: 'cell', x: 4, y: 0, z: 0 }, { colour: 2 });
-    const gmNote = { id: 'n-gm', position: { x: 0, y: 0, z: 1 }, colour: 0, text: 'Secret', visibleToPlayers: false };
-    const playerNote = { id: 'n-pub', position: { x: 0, y: 0, z: 2 }, colour: 0, text: 'Public', visibleToPlayers: true };
     sm.applyIncomingChanges(
       makeBaseChanges([
         createToken3DAdd(hero),
         createToken3DAdd(enemy),
-        createNote3DAdd(gmNote),
-        createNote3DAdd(playerNote),
       ])
     );
 
-    // 1. Owner in Show whole map + no token selected -> losMode 'all', all notes & tokens present
+    // 1. Owner in Show whole map + no token selected -> losMode 'all', all tokens present
     expect(fake.lastSnapshot?.losMode).toBe('all');
     expect(fake.lastSnapshot?.viewers).toEqual([]);
-    expect(fake.lastSnapshot?.notes.map((n) => n.id)).toEqual(['n-gm', 'n-pub']);
     expect(fake.lastSnapshot?.tokens).toHaveLength(2);
     expect(sm.snapshot.hasAnyVisibleSource).toBe(true);
 
-    // 2. Owner in Show whole map + token selected -> losMode 'dim', all tokens & notes remain visible
+    // 2. Owner in Show whole map + token selected -> losMode 'dim', all tokens remain visible
     sm.selectTokens(['hero']);
     expect(fake.lastSnapshot?.losMode).toBe('dim');
     expect(fake.lastSnapshot?.viewers).toHaveLength(1);
-    expect(fake.lastSnapshot?.notes.map((n) => n.id)).toEqual(['n-gm', 'n-pub']);
     expect(fake.lastSnapshot?.tokens).toHaveLength(2);
 
-    // 3. Owner in Group vision -> losMode 'los', non-player notes culled (true player-eye preview!)
+    // 3. Owner in Group vision -> losMode 'los' (true player-eye preview!)
     sm.clearSelection();
     sm.setVisionMode('groupVision', new Set([0]));
     expect(fake.lastSnapshot?.losMode).toBe('los');
     expect(fake.lastSnapshot?.viewers).toHaveLength(1);
-    expect(fake.lastSnapshot?.notes.map((n) => n.id)).toEqual(['n-pub']);
 
     // 4. Owner in Group vision with no matching colours -> empty viewer list & hasAnyVisibleSource === false
     sm.setVisionMode('groupVision', new Set([9]));
@@ -812,8 +839,6 @@ describe('Map3DStateMachine — owner dimming, group vision, zero-source player 
     sm.applyIncomingChanges(
       makeBaseChanges([
         createToken3DAdd(enemy),
-        createNote3DAdd({ id: 'secret', position: { x: 0, y: 0, z: 0 }, colour: 0, text: 'GM', visibleToPlayers: false }),
-        createNote3DAdd({ id: 'pub', position: { x: 0, y: 0, z: 1 }, colour: 0, text: 'Hi', visibleToPlayers: true }),
       ])
     );
 
@@ -823,7 +848,6 @@ describe('Map3DStateMachine — owner dimming, group vision, zero-source player 
     expect(sm.getActiveViewerEyes()).toEqual([]);
     expect(fake.lastSnapshot?.losMode).toBe('los');
     expect(fake.lastSnapshot?.viewers).toEqual([]);
-    expect(fake.lastSnapshot?.notes.map((n) => n.id)).toEqual(['pub']);
     expect(sm.canPlayerMoveTokenTo(enemy, { kind: 'cell', x: 1, y: 0, z: 0 })).toBe(false);
 
     sm.dispose();
@@ -1252,9 +1276,10 @@ describe('Map3DUi — 2D-matched mouse & keyboard bindings', () => {
     expect(getState().editMode).toBe('token');
     ui.keyUp({ key: 'c' }, true);
     expect(getState().editMode).toBe('characterToken');
-    ui.keyUp({ key: 'n' }, true);
-    expect(getState().editMode).toBe('notes');
     ui.keyUp({ key: 's' }, true);
+    expect(getState().editMode).toBe('select');
+    // 'n' no longer switches to a notes mode on 3D maps
+    ui.keyUp({ key: 'n' }, true);
     expect(getState().editMode).toBe('select');
     // Non-owner cannot enter wall mode
     ui.keyUp({ key: 'w' }, false);

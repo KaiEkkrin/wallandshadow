@@ -5,14 +5,14 @@ import { v7 as uuidv7 } from 'uuid';
 import {
   CHANGES_3D_VERSION,
   DEFAULT_LIGHT_RADIUS_3D,
+  MAP_EXPORT_FORMAT,
+  MAP_EXPORT_VERSION,
   MAX_CHANGES_3D_BATCH,
   MapType,
   createFace3DAdd,
   createFace3DRemove,
   createLight3DAdd,
   createLight3DRemove,
-  createNote3DAdd,
-  createNote3DRemove,
   createToken3DAdd,
   createToken3DMove,
   type Change3D,
@@ -134,8 +134,6 @@ function makeToken3D(
     players: [playerUid],
     size: 1,
     text: 'T1',
-    note: 'A 3D token',
-    noteVisibleToPlayers: true,
     characterId: '',
     sprites: [],
     modelId: 'pawn',
@@ -302,7 +300,7 @@ describe('3D Maps server integration (square3d & hex3d)', () => {
         const errAck = await errAckPromise;
         expect(errAck.error).toBeDefined();
 
-        // Owner sends valid walls, a Y=0 floor hole, a token, and a 3D note over WS
+        // Owner sends valid walls, a Y=0 floor hole, and a token over WS
         const wallFace = ty === MapType.Hex3D ? 'f2' as const : 'f0' as const;
         const tokAnchor = ty === MapType.Hex3D
           ? { kind: 'vertex' as const, x: 2, y: 0, z: 2, v: 1 }
@@ -320,13 +318,6 @@ describe('3D Maps server integration (square3d & hex3d)', () => {
             modelId: 'sentinel',
             flags: ['flying'],
           })),
-          createNote3DAdd({
-            id: 'note-3d',
-            position: { x: 0, y: 1, z: 0 },
-            colour: 3,
-            text: 'Balcony lookout',
-            visibleToPlayers: true,
-          }),
         ];
 
         const playerBroadcastPromise = waitForFrame(
@@ -349,7 +340,7 @@ describe('3D Maps server integration (square3d & hex3d)', () => {
         const broadcast = await playerBroadcastPromise;
         const broadcastDoc = (broadcast.data as { changes: Changes3D }).changes;
         expect(broadcastDoc.v).toBe(CHANGES_3D_VERSION);
-        expect(broadcastDoc.chs).toHaveLength(4);
+        expect(broadcastDoc.chs).toHaveLength(3);
 
         // Player moves their assigned token via REST POST /changes
         const moveRes = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
@@ -380,13 +371,11 @@ describe('3D Maps server integration (square3d & hex3d)', () => {
         expect(base!.resync).toBe(true);
         expect(base!.user).toBe(owner.uid);
 
-        // Wall survived unauthorised removal, Y=0 hole preserved, token is at movedAnchor, note preserved
+        // Wall survived unauthorised removal, Y=0 hole preserved, token is at movedAnchor
         const faceAdds = base!.chs.filter(c => c.kind === 'faceAdd');
         const tokenAdds = base!.chs.filter(c => c.kind === 'tokenAdd');
-        const noteAdds = base!.chs.filter(c => c.kind === 'noteAdd');
         expect(faceAdds).toHaveLength(2);
         expect(tokenAdds).toHaveLength(1);
-        expect(noteAdds).toHaveLength(1);
         if (tokenAdds[0]?.kind === 'tokenAdd') {
           expect(tokenAdds[0].feature.anchor).toEqual(movedAnchor);
           expect(tokenAdds[0].feature.modelId).toBe('sentinel');
@@ -499,14 +488,14 @@ describe('3D Maps server integration (square3d & hex3d)', () => {
 
     // Malformed idempotencyKey returns 400 instead of 500
     const badKeyRes = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
-      chs: [createNote3DRemove({ x: 0, y: 0, z: 0 })],
+      chs: [createFace3DRemove({ x: 0, y: 0, z: 0, face: 'f0' })],
       idempotencyKey: 'not-a-uuid',
     }, owner.token);
     expect(badKeyRes.status).toBe(400);
 
     // Oversized chs array returns 400
     const hugeBatch = Array.from({ length: MAX_CHANGES_3D_BATCH + 1 }, () =>
-      createNote3DRemove({ x: 0, y: 0, z: 0 }),
+      createFace3DRemove({ x: 0, y: 0, z: 0, face: 'f0' }),
     );
     const hugeRes = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
       chs: hugeBatch,
@@ -996,4 +985,163 @@ describe('3D placed lights', () => {
       expect(base!.chs).toEqual([createLight3DAdd(ownerLight)]);
     },
   );
+
+  test('rejects new live 3D note changes and cleanly consolidates, exports, and imports legacy 3D maps containing note changes and token note fields', async () => {
+    const owner = await registerUser(app, 'Legacy Notes Owner');
+    const advId = await createAdventure(app, owner.token, 'Legacy Notes Adv');
+    const mapRes = await apiPost(app, `/api/adventures/${advId}/maps`, {
+      name: 'Legacy 3D Map', ty: MapType.Square3D, options3d: { defaultFloor: true },
+    }, owner.token);
+    expect(mapRes.status).toBe(201);
+    const { id: mapId } = (await mapRes.json()) as { id: string };
+
+    const legacyNoteAdd = {
+      kind: 'noteAdd',
+      feature: {
+        id: 'legacy-note-1',
+        position: { x: 0, y: 0, z: 0 },
+        colour: 1,
+        text: 'Old note',
+        visibleToPlayers: true,
+      },
+    };
+    const legacyNoteRemove = {
+      kind: 'noteRemove',
+      position: { x: 0, y: 0, z: 0 },
+    };
+
+    // 1. Live REST and WS writes reject noteAdd / noteRemove
+    const restNoteAdd = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
+      chs: [legacyNoteAdd],
+    }, owner.token);
+    expect(restNoteAdd.status).toBe(400);
+
+    const restNoteRemove = await apiPost(app, `/api/adventures/${advId}/maps/${mapId}/changes`, {
+      chs: [legacyNoteRemove],
+    }, owner.token);
+    expect(restNoteRemove.status).toBe(400);
+
+    const wsOwner = await connectWs(port, owner.token);
+    try {
+      const ackPromise = waitForFrame(wsOwner, f => f.type === 'mapChangeAck' && f.ackId === 901);
+      send(wsOwner, {
+        type: 'mapChange',
+        ackId: 901,
+        adventureId: advId,
+        mapId,
+        chs: [legacyNoteAdd],
+      });
+      const ack = await ackPromise;
+      expect(ack.error).toBeDefined();
+    } finally {
+      wsOwner.close();
+    }
+
+    // 2. Directly insert a legacy base row with a faceAdd, noteAdd, and token carrying note fields
+    const face1 = createFace3DAdd({ position: { x: 0, y: 0, z: 0, face: 'f0' }, colour: 2, kind: 'solid' });
+    const face2 = createFace3DAdd({ position: { x: 1, y: 0, z: 0, face: 'f0' }, colour: 3, kind: 'solid' });
+    const legacyTokenAdd = {
+      kind: 'tokenAdd',
+      feature: {
+        ...makeToken3D('legacy-tok', owner.uid),
+        note: 'Old token note',
+        noteVisibleToPlayers: true,
+      },
+    };
+    const legacyBase = {
+      v: CHANGES_3D_VERSION,
+      chs: [face1, legacyNoteAdd, legacyTokenAdd],
+      incremental: false,
+      resync: false,
+      user: owner.uid,
+    };
+    await db.insert(mapChanges).values({
+      id: uuidv7(),
+      mapId,
+      changes: legacyBase as unknown as object,
+      isBase: true,
+      resync: false,
+      userId: owner.uid,
+    });
+
+    // 3. GET /export BEFORE any incremental rows exist (incrementalRows.length === 0 path)
+    const exportRes = await apiGet(app, `/api/adventures/${advId}/maps/${mapId}/export`, owner.token);
+    expect(exportRes.status).toBe(200);
+    const exported = (await exportRes.json()) as { chs: Array<Record<string, unknown>> };
+    expect(exported.chs).toHaveLength(2);
+    expect(exported.chs.some(c => c.kind === 'noteAdd' || c.kind === 'noteRemove')).toBe(false);
+    const exportedToken = exported.chs.find(c => c.kind === 'tokenAdd');
+    expect(exportedToken).toBeDefined();
+    const exportedTokenFeature = exportedToken?.feature as Record<string, unknown>;
+    expect('note' in exportedTokenFeature).toBe(false);
+    expect('noteVisibleToPlayers' in exportedTokenFeature).toBe(false);
+
+    // 4. Insert a legacy incremental row with noteRemove + face2, then consolidate
+    const legacyInc = {
+      v: CHANGES_3D_VERSION,
+      chs: [legacyNoteRemove, face2],
+      incremental: true,
+      resync: false,
+      user: owner.uid,
+    };
+    await db.insert(mapChanges).values({
+      id: uuidv7(),
+      mapId,
+      changes: legacyInc as unknown as object,
+      isBase: false,
+      resync: false,
+      userId: owner.uid,
+    });
+
+    const consRes = await apiPost(
+      app,
+      `/api/adventures/${advId}/maps/${mapId}/consolidate`,
+      { resync: false },
+      owner.token,
+    );
+    expect(consRes.status).toBe(204);
+
+    const consolidatedBase = await getBaseChange3D(mapId);
+    expect(consolidatedBase).toBeDefined();
+    expect(consolidatedBase!.chs.filter(c => c.kind === 'faceAdd')).toHaveLength(2);
+    const consTokens = consolidatedBase!.chs.filter(c => c.kind === 'tokenAdd');
+    expect(consTokens).toHaveLength(1);
+    expect('note' in consTokens[0].feature).toBe(false);
+    expect('noteVisibleToPlayers' in consTokens[0].feature).toBe(false);
+    expect(
+      consolidatedBase!.chs.some(c => (c as { kind: string }).kind === 'noteAdd' || (c as { kind: string }).kind === 'noteRemove'),
+    ).toBe(false);
+
+    // 5. POST /import with a legacy .was-map.json skips legacy noteAdd and strips token note fields
+    const importRes = await apiPost(app, `/api/adventures/${advId}/maps/import`, {
+      file: {
+        format: MAP_EXPORT_FORMAT,
+        version: MAP_EXPORT_VERSION,
+        exportedAt: '2027-01-01T00:00:00.000Z',
+        map: {
+          name: 'Imported Legacy 3D',
+          description: 'Contains legacy note',
+          ty: MapType.Square3D,
+          ffa: false,
+          enableGroupVision: false,
+          options3d: { defaultFloor: true },
+        },
+        chs: [face1, legacyNoteAdd, legacyTokenAdd],
+      },
+    }, owner.token);
+    expect(importRes.status).toBe(201);
+    const imported = (await importRes.json()) as { id: string; skipped: number };
+    expect(imported.skipped).toBe(1);
+
+    const importedBase = await getBaseChange3D(imported.id);
+    expect(importedBase).toBeDefined();
+    expect(importedBase!.chs).toHaveLength(2);
+    expect(importedBase!.chs.filter(c => c.kind === 'faceAdd')).toHaveLength(1);
+    const impToken = importedBase!.chs.find(c => c.kind === 'tokenAdd');
+    expect(impToken).toBeDefined();
+    if (impToken?.kind === 'tokenAdd') {
+      expect('note' in impToken.feature).toBe(false);
+      expect('noteVisibleToPlayers' in impToken.feature).toBe(false);
+    }
+  });
 });

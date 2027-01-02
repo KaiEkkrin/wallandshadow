@@ -197,7 +197,7 @@ describe('HonoLiveData 3D methods', () => {
   test('sendMapChange3D forwards adventureId, mapId, and Change3D[] to the socket', async () => {
     const live = new HonoLiveData(makeApiClient(), vi.fn());
     const changes: Change3D[] = [
-      { kind: 'noteRemove', position: { x: 1, y: 0, z: 2 } },
+      { kind: 'faceRemove', position: { x: 1, y: 0, z: 2, face: 'f0' } },
     ];
 
     await live.sendMapChange3D('adv-1', 'map-1', changes);

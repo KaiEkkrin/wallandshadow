@@ -295,14 +295,12 @@ function prepare3DImport(
     switch (validated.value.kind) {
       case 'faceAdd':
       case 'tokenAdd':
-      case 'noteAdd':
       case 'lightAdd':
         adds.push(validated.value);
         break;
       case 'faceRemove':
       case 'tokenRemove':
       case 'tokenMove':
-      case 'noteRemove':
       case 'lightRemove':
         skipped++;
         break;
@@ -321,7 +319,6 @@ function prepare3DImport(
   const absentFaces: Change3D[] = [];
   const solidFaces: Change3D[] = [];
   const tokens: Change3D[] = [];
-  const notes: Change3D[] = [];
   const lights: Change3D[] = [];
 
   for (const ch of stripped.chs) {
@@ -336,16 +333,12 @@ function prepare3DImport(
       case 'tokenAdd':
         tokens.push(ch);
         break;
-      case 'noteAdd':
-        notes.push(ch);
-        break;
       case 'lightAdd':
         lights.push(ch);
         break;
       case 'faceRemove':
       case 'tokenRemove':
       case 'tokenMove':
-      case 'noteRemove':
       case 'lightRemove':
         skipped++;
         break;
@@ -371,7 +364,7 @@ function prepare3DImport(
     options3d: meta.options3d,
   };
 
-  for (const ch of [...absentFaces, ...solidFaces, ...tokens, ...notes, ...lights]) {
+  for (const ch of [...absentFaces, ...solidFaces, ...tokens, ...lights]) {
     if (!trackChanges3D(map, tracker, [ch], owner)) {
       skipped++;
     }

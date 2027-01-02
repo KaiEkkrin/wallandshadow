@@ -43,7 +43,7 @@ interface DbMapChangeRow {
 
 /**
  * Reads all persisted 3D map change entries for `mapId` directly from PostgreSQL
- * so tests can assert exact multi-level geometry/token/note persistence alongside UI state.
+ * so tests can assert exact multi-level geometry/token persistence alongside UI state.
  */
 async function readAllChanges3D(mapId: string): Promise<StoredChange3D[]> {
   const pool = new pg.Pool({ connectionString: DB_URL });
@@ -335,7 +335,7 @@ test.describe('3D Maps vertical slice E2E (#444-#450)', () => {
     await page.locator('.modal button:has-text("Close")').click();
     await waitForModalClosed(page);
 
-    // ── 3. Paint multi-level geometry, note, regular tokens, and character token ──
+    // ── 3. Paint multi-level geometry, regular tokens, and character token ──
 
     // Enter wall paint mode and bump wall height to 2 so cell (2, 0, 0) becomes a sealed 2-tall vault.
     await page.locator('label[for="map3d-mode-wall"]').click();
@@ -375,24 +375,20 @@ test.describe('3D Maps vertical slice E2E (#444-#450)', () => {
     const holePt = await projectWorldToScreen(page, { x: 0.5, y: 0, z: 2.5 }, 0);
     await page.mouse.click(holePt.x, holePt.y);
 
-    // Restore positive colour 0 for subsequent notes/tokens.
+    // Restore positive colour 0 for subsequent tokens.
     await page.locator('label[for="map3dColourSelect-0"]').click();
 
-    // Add a GM-only cell note at (0, 0, -1) inside the future player's LoS cone.
-    await page.locator('label[for="map3d-mode-notes"]').click();
-    const notePt = await projectWorldToScreen(page, { x: 0.5, y: 0, z: -0.5 }, 0);
-    await page.mouse.click(notePt.x, notePt.y);
-    await expect(page.locator('#noteText')).toBeVisible();
-    await page.fill('#noteText', 'GM Secret');
-    await page.locator('.modal button:has-text("Save")').click();
-    await waitForModalClosed(page);
-    await expect(page.locator('.popover-body', { hasText: 'GM Secret' })).toBeVisible({ timeout: 10000 });
+    // Verify HTML map-note tool and notes visibility filter are absent on 3D maps.
+    await expect(page.locator('#map3d-mode-notes')).toHaveCount(0);
+    await expect(page.locator('#map3d-notes-filter')).toHaveCount(0);
 
-    // Place a regular unassigned enemy token ("FOE") inside the sealed height-2 vault (2, 0, 0).
+    // Place a regular unassigned enemy token ("FOE") inside the sealed height-2 vault (2, 0, 0)
+    // and confirm token note inputs are absent from the 3D token editor.
     await page.locator('label[for="map3d-mode-token"]').click();
     const foePt = await projectWorldToScreen(page, { x: 2.5, y: FLOOR_TOP_Y_OFFSET, z: 0.5 }, 0);
     await page.mouse.click(foePt.x, foePt.y);
     await expect(page.locator('#tokenLabel')).toBeVisible();
+    await expect(page.locator('#tokenNoteText')).toHaveCount(0);
     await page.fill('#tokenLabel', 'FOE');
     await page.locator('.modal button:has-text("Save")').click();
     await waitForModalClosed(page);
@@ -409,11 +405,13 @@ test.describe('3D Maps vertical slice E2E (#444-#450)', () => {
     await waitForModalClosed(page);
     await expect(tokenOverlay(page, 'PLR')).toBeVisible({ timeout: 10000 });
 
-    // Place a character token ("HRO") at (-1, 0, -1), visible from (0, 0, 0).
+    // Place a character token ("HRO") at (-1, 0, -1), visible from (0, 0, 0),
+    // and confirm token note inputs are absent from the 3D character token editor.
     await page.locator('label[for="map3d-mode-characterToken"]').click();
     const hroPt = await projectWorldToScreen(page, { x: -0.5, y: FLOOR_TOP_Y_OFFSET, z: -0.5 }, 0);
     await page.mouse.click(hroPt.x, hroPt.y);
     await expect(page.locator('.modal-title', { hasText: 'Character token' })).toBeVisible();
+    await expect(page.locator('#tokenNoteText')).toHaveCount(0);
     await page.locator('.modal .list-group-item', { hasText: 'Hero' }).click();
     await page.locator('.modal button:has-text("Save")').click();
     await waitForModalClosed(page);
@@ -448,12 +446,6 @@ test.describe('3D Maps vertical slice E2E (#444-#450)', () => {
             c.feature.position?.y === 0 &&
             c.feature.position?.z === 2
         );
-        const hasGmNote = chs.some(
-          (c) =>
-            c.kind === 'noteAdd' &&
-            c.feature?.text === 'GM Secret' &&
-            c.feature.visibleToPlayers === false
-        );
         const hasFoe = chs.some((c) => c.kind === 'tokenAdd' && c.feature?.text === 'FOE');
         const hasPlr = chs.some((c) => c.kind === 'tokenAdd' && c.feature?.text === 'PLR');
         const hasHeroChar = chs.some(
@@ -463,7 +455,6 @@ test.describe('3D Maps vertical slice E2E (#444-#450)', () => {
           wallY1Count,
           hasBalcony,
           hasFloorHole,
-          hasGmNote,
           hasFoe,
           hasPlr,
           hasHeroChar,
@@ -473,7 +464,6 @@ test.describe('3D Maps vertical slice E2E (#444-#450)', () => {
         wallY1Count: 4,
         hasBalcony: true,
         hasFloorHole: true,
-        hasGmNote: true,
         hasFoe: true,
         hasPlr: true,
         hasHeroChar: true,
@@ -515,11 +505,10 @@ test.describe('3D Maps vertical slice E2E (#444-#450)', () => {
       await playerPage.locator('.modal button:has-text("Close")').click();
       await waitForModalClosed(playerPage);
 
-      // Verify enemy token, unassigned tokens, and GM-only note are NOT rendered.
+      // Verify enemy token and unassigned tokens are NOT rendered.
       await expect(tokenOverlay(playerPage, 'FOE')).toHaveCount(0);
       await expect(tokenOverlay(playerPage, 'PLR')).toHaveCount(0);
       await expect(tokenOverlay(playerPage, 'HRO')).toHaveCount(0);
-      await expect(playerPage.locator('.popover-body', { hasText: 'GM Secret' })).toHaveCount(0);
 
       // Switch GM back to select mode, right-click PLR at (0, 0, 0), and assign it to the player.
       await page.locator('label[for="map3d-mode-select"]').click();
@@ -531,14 +520,13 @@ test.describe('3D Maps vertical slice E2E (#444-#450)', () => {
       await page.locator('.modal button:has-text("Save")').click();
       await waitForModalClosed(page);
 
-      // Player receives live sync: toast clears, PLR and visible HRO appear, while FOE & GM note remain culled.
+      // Player receives live sync: toast clears, PLR and visible HRO appear, while FOE remains culled.
       await expect(
         playerPage.locator('.toast-header', { hasText: 'No tokens available' })
       ).toHaveCount(0, { timeout: 15000 });
       await expect(tokenOverlay(playerPage, 'PLR')).toBeVisible({ timeout: 15000 });
       await expect(tokenOverlay(playerPage, 'HRO')).toBeVisible({ timeout: 15000 });
       await expect(tokenOverlay(playerPage, 'FOE')).toHaveCount(0);
-      await expect(playerPage.locator('.popover-body', { hasText: 'GM Secret' })).toHaveCount(0);
 
       // Attempt to drag PLR into the darkened sealed vault cell (2, 0, 0) — move must be rejected.
       const playerPlrPt = await tokenOverlayCenter(playerPage, 'PLR');
